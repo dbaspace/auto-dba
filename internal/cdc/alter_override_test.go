@@ -50,8 +50,14 @@ func TestMapPGColumnToSRAlterOverride(t *testing.T) {
 	}
 	v := ColumnInfo{DataType: "varchar"}
 	v.applyTypmod(64 + 4)
-	if got := MapPGColumnToSR(v); got != "VARCHAR(64)" {
+	if got := MapPGColumnToSR(v); got != "VARCHAR(192)" {
 		t.Fatalf("varchar %s", got)
+	}
+	if got := MapPGColumnToSR(ColumnInfo{DataType: "varchar", CharMaxLen: 30000}); got != "VARCHAR(65533)" {
+		t.Fatalf("varchar cap %s", got)
+	}
+	if got := MapPGColumnToSR(ColumnInfo{DataType: "bpchar", CharMaxLen: 10}); got != "VARCHAR(10)" {
+		t.Fatalf("char %s", got)
 	}
 	if got := MapPGColumnToSR(ColumnInfo{DataType: "numeric"}); got != "DECIMAL(38,10)" {
 		t.Fatalf("numeric default %s", got)

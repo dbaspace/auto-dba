@@ -862,10 +862,21 @@ export default function CdcDetail() {
     setApproving(true)
     try {
       await api.put(`/tickets/${issueID}/approve`, { comment: approveComment || undefined })
-      message.success(isDeleteApproval ? '删除审批已通过，任务已清理' : '已通过审批')
+      const alterAsync = !isDeleteApproval && task?.task_type === 'alter_schema'
+      message.success(
+        isDeleteApproval
+          ? '删除审批已通过，任务已清理'
+          : alterAsync
+            ? '已通过审批，加列任务在后台执行，可在操作日志查看进度'
+            : '已通过审批',
+      )
       setApproveOpen(false)
       if (isDeleteApproval) {
         backToCdcList()
+        return
+      }
+      if (alterAsync) {
+        void load()
         return
       }
       backToCdcList({ tab: 'approval_result' })

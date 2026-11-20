@@ -16,6 +16,10 @@ type ColumnInfo struct {
 	Precision    int    `json:"num_precision,omitempty"`
 	Scale        int    `json:"num_scale,omitempty"`
 	CharMaxLen   int    `json:"char_max_len,omitempty"`
+	DefaultExpr  string `json:"default_expr,omitempty"`
+	IsIdentity   bool   `json:"is_identity,omitempty"`
+
+	defaultConflict bool
 }
 
 // applyTypmod 按 pg_attribute.atttypmod 解出 numeric 精度和 varchar 长度。
@@ -122,12 +126,14 @@ func listPGColumnsSchema(ctx context.Context, db *sql.DB, schema string, tables 
 		}
 		in := strings.Join(ph, ",")
 		rows, err := db.QueryContext(ctx, `
-			SELECT c.relname, a.attname, COALESCE(t.typname, ''), NOT a.attnotnull, COALESCE(d.description, ''), a.atttypmod
+			SELECT c.relname, a.attname, COALESCE(t.typname, ''), NOT a.attnotnull, COALESCE(d.description, ''), a.atttypmod,
+			       COALESCE(pg_catalog.pg_get_expr(ad.adbin, ad.adrelid), ''), COALESCE(a.attidentity::text, '') <> ''
 			FROM pg_catalog.pg_class c
 			JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
 			JOIN pg_catalog.pg_attribute a ON a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped
 			JOIN pg_catalog.pg_type t ON t.oid = a.atttypid
-			LEFT JOIN pg_catalog.pg_description d ON d.objoid = c.oid AND d.objsubid = a.attnum
+			LEFT JOIN pg_catalog.pg_description d ON d.objoid = c.oid AND d.objsubid = a.attnum AND d.classoid = 'pg_catalog.pg_class'::regclass
+			LEFT JOIN pg_catalog.pg_attrdef ad ON ad.adrelid = c.oid AND ad.adnum = a.attnum
 			WHERE n.nspname = $1 AND c.relname IN (`+in+`)
 			ORDER BY c.relname, a.attnum`, args...)
 		if err != nil {
@@ -138,7 +144,7 @@ func listPGColumnsSchema(ctx context.Context, db *sql.DB, schema string, tables 
 			var c ColumnInfo
 			var nullable bool
 			var typmod int
-			if err := rows.Scan(&rel, &c.Name, &c.DataType, &nullable, &c.Comment, &typmod); err != nil {
+			if err := rows.Scan(&rel, &c.Name, &c.DataType, &nullable, &c.Comment, &typmod, &c.DefaultExpr, &c.IsIdentity); err != nil {
 				rows.Close()
 				return nil, err
 			}

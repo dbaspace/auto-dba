@@ -7,6 +7,7 @@
 import {
   CDC_INFRA_DEFAULTS,
   PAGE_TITLES,
+  alterSubmitColumn,
   buildSrDynamicPartitionObject,
   collectSqlOverrides,
   decodeCdcExtra,
@@ -355,7 +356,7 @@ export function extraPayload(deps: PayloadDeps): Record<string, any> {
     source_tables: parentMappings.find((m) => m.target_table === tgt)?.source_tables || [tgt],
     columns: selectedCols
       .filter((c) => c.target_table === tgt)
-      .map((c) => ({ name: c.name, pg_type: c.pg_type, sr_type: c.sr_type, selected: true })),
+      .map(alterSubmitColumn),
   }))
   const overrides = collectSqlOverrides(sqlPreviews)
   return {

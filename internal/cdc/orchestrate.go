@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"net/http"
 	"strconv"
 	"strings"
@@ -128,6 +129,53 @@ func (o *Orchestrator) markOrchestrating(t *store.CDCTask, on bool) {
 	if on && t.Status != "" {
 		_ = o.Store.UpdateCDCStatus(t.ID, t.Status, t.ApprovalStatus)
 	}
+}
+
+// AlterSchemaApplyTimeout 后台执行加列任务的总超时：等待加列完成最长 SRAlterWaitTimeout，余下留给重建 Routine Load。
+const AlterSchemaApplyTimeout = SRAlterWaitTimeout + 5*time.Minute
+
+var cdcBackgroundApply sync.Map
+
+// ApplyInBackground 在后台执行任务，不受调用方请求超时影响。同一任务已在后台执行时返回 false，不重复执行。
+// done 在执行结束后调用（可为 nil）。
+func (o *Orchestrator) ApplyInBackground(taskID string, timeout time.Duration, done func(error)) bool {
+	taskID = strings.TrimSpace(taskID)
+	if taskID == "" {
+		return false
+	}
+	if _, running := cdcBackgroundApply.LoadOrStore(taskID, struct{}{}); running {
+		return false
+	}
+	if timeout <= 0 {
+		timeout = AlterSchemaApplyTimeout
+	}
+	go func() {
+		defer cdcBackgroundApply.Delete(taskID)
+		ctx, cancel := context.WithTimeout(context.Background(), timeout)
+		defer cancel()
+		var err error
+		func() {
+			defer func() {
+				if r := recover(); r != nil {
+					err = fmt.Errorf("后台执行异常: %v", r)
+				}
+			}()
+			err = o.Apply(ctx, taskID, "")
+		}()
+		if err != nil {
+			log.Printf("cdc background apply task=%s err=%v", taskID, err)
+		}
+		if done != nil {
+			done(err)
+		}
+	}()
+	return true
+}
+
+// ApplyingInBackground 任务是否正在后台执行。
+func (o *Orchestrator) ApplyingInBackground(taskID string) bool {
+	_, ok := cdcBackgroundApply.Load(strings.TrimSpace(taskID))
+	return ok
 }
 
 func (o *Orchestrator) Apply(ctx context.Context, taskID, fromStep string) error {

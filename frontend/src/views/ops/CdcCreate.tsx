@@ -139,9 +139,10 @@ const SR_TYPE_PRESETS = [
 ]
 
 const MIGRATE_STEP_LABELS: Record<string, string> = {
+  alter: 'ALTER TABLE 新增列',
+  check: '确认加列完成（State=FINISHED）',
   pause: '暂停 Routine Load',
   stop: '停止 Routine Load',
-  alter: 'ALTER TABLE 新增列',
   create: '重建 Routine Load',
 }
 
@@ -173,24 +174,27 @@ function copyText(text: string, label: string) {
   )
 }
 
-/** 迁移 SQL 步骤：分库合并时各 Routine Load 先暂停、停止，ALTER 一次，再逐个重建。 */
+/** 迁移 SQL 步骤：先 ALTER 并确认加列完成，再暂停、停止、重建各 Routine Load。 */
 function migrateSteps(it: any): { key: string; label: string; sql: string }[] {
+  const head = ['alter', 'check'].map((k) => ({
+    key: k,
+    label: MIGRATE_STEP_LABELS[k],
+    sql: it?.sqls?.[`${k}_sql`] || '',
+  }))
   const rls: any[] = it?.routine_loads || []
   if (!rls.length) {
-    return (it?.execution_order || ['pause', 'stop', 'alter', 'create']).map((k: string) => ({
-      key: k,
-      label: MIGRATE_STEP_LABELS[k] || k,
-      sql: it?.sqls?.[`${k}_sql`] || '',
-    }))
+    return [
+      ...head.filter((s) => s.key === 'alter' || s.sql),
+      ...['pause', 'stop', 'create'].map((k) => ({
+        key: k,
+        label: MIGRATE_STEP_LABELS[k],
+        sql: it?.sqls?.[`${k}_sql`] || '',
+      })),
+    ]
   }
   const per = (k: 'pause' | 'stop' | 'create') =>
     rls.map((rl) => ({ key: `${k}-${rl.name}`, label: `${MIGRATE_STEP_LABELS[k] || k} ${rl.name}`, sql: rl[`${k}_sql`] || '' }))
-  return [
-    ...per('pause'),
-    ...per('stop'),
-    { key: 'alter', label: MIGRATE_STEP_LABELS.alter || 'alter', sql: it?.sqls?.alter_sql || '' },
-    ...per('create'),
-  ]
+  return [...head, ...per('pause'), ...per('stop'), ...per('create')]
 }
 
 function catalogEnvOptions(envs: any[]) {
@@ -3703,7 +3707,7 @@ export default function CdcCreate() {
                 className="cdc-card small"
                 title={
                   <div className="card-head">
-                    <span className="card-title">迁移 SQL（PAUSE / STOP / ALTER / 重建 RL）</span>
+                    <span className="card-title">迁移 SQL（ALTER / 确认完成 / PAUSE / STOP / 重建 RL）</span>
                     <Button type="link" loading={migrateLoading} onClick={() => void loadAlterMigrateSQL()}>
                       重新生成
                     </Button>
@@ -3716,8 +3720,8 @@ export default function CdcCreate() {
                   className="mb"
                   message={
                     form.alter_schema_exec_mode === 'auto'
-                      ? '可直接修改 SQL：自动执行时按修改后的 SQL 执行；未修改的父任务审批后按目标端实际结构重新生成。'
-                      : '请按顺序在 StarRocks 手动执行；可修改后复制使用。'
+                      ? '可直接修改 SQL：自动执行时按修改后的 SQL 执行；未修改的父任务审批后按目标端实际结构重新生成。平台会等待 StarRocks 加列完成（最长 10 分钟）后再重建 Routine Load，审批通过后在后台执行。'
+                      : '请按顺序在 StarRocks 手动执行：执行 ALTER 后，确认 State=FINISHED 且新列可见再重建 Routine Load；可修改后复制使用。'
                   }
                 />
                 <Collapse
@@ -4266,7 +4270,40 @@ export default function CdcCreate() {
                       },
                       { title: '目标表', dataIndex: 'target_table' },
                       { title: '列名', dataIndex: 'name' },
-                      { title: 'PG 类型', dataIndex: 'pg_type', width: 120 },
+                      {
+                        title: '源端类型',
+                        dataIndex: 'pg_type',
+                        width: 150,
+                        render: (v: string, row: any) => row.pg_type_full || v,
+                      },
+                      {
+                        title: '约束',
+                        width: 90,
+                        render: (_: any, row: any) =>
+                          row.not_null ? <Tag color="orange">NOT NULL</Tag> : <span className="muted">NULL</span>,
+                      },
+                      {
+                        title: '默认值',
+                        width: 140,
+                        render: (_: any, row: any) => {
+                          const v = row.sr_default ? <code>{row.sr_default}</code> : <span className="muted">—</span>
+                          return row.note ? (
+                            <Tooltip title={row.note}>
+                              <span>
+                                {v} <Tag color="warning">注意</Tag>
+                              </span>
+                            </Tooltip>
+                          ) : (
+                            v
+                          )
+                        },
+                      },
+                      {
+                        title: '注释',
+                        dataIndex: 'comment',
+                        ellipsis: true,
+                        render: (v: string) => v || <span className="muted">—</span>,
+                      },
                       {
                         title: 'SR 类型',
                         dataIndex: 'sr_type',

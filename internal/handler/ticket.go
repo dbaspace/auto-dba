@@ -10,6 +10,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/gin-gonic/gin"
@@ -1641,6 +1642,7 @@ func (h *TicketHandler) syncCDCAfterIssue(it *store.Issue, issueStatus string) e
 	}
 	var last error
 	started := 0
+	var background []string
 	for i := range list {
 		t := &list[i]
 		switch issueStatus {
@@ -1670,6 +1672,11 @@ func (h *TicketHandler) syncCDCAfterIssue(it *store.Issue, issueStatus string) e
 					TaskID: t.ID, Level: "INFO", Step: "orchestrate",
 					Message: "approval passed, start execution",
 				})
+				// 加列要等 StarRocks schema change 完成，耗时可能超过审批请求超时，改为后台执行。
+				if t.TaskType == "alter_schema" {
+					background = append(background, t.ID)
+					continue
+				}
 				ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
 				err := h.CDC.Apply(ctx, t.ID, "")
 				cancel()
@@ -1679,6 +1686,16 @@ func (h *TicketHandler) syncCDCAfterIssue(it *store.Issue, issueStatus string) e
 			}
 		}
 	}
+	if len(background) > 0 {
+		if last == nil {
+			h.applyCDCInBackground(it.ID, background)
+		} else {
+			for _, id := range background {
+				h.CDC.ApplyInBackground(id, cdc.AlterSchemaApplyTimeout, nil)
+			}
+		}
+		return last
+	}
 	// 任务已全部触发且执行没有报错时，工单不再停在「已通过」，避免待执行超时邮件。
 	if issueStatus == store.StatusApproved && started > 0 && last == nil {
 		if err := h.Store.UpdateIssueStatus(it.ID, store.StatusExecuted, ""); err != nil {
@@ -1687,6 +1704,39 @@ func (h *TicketHandler) syncCDCAfterIssue(it *store.Issue, issueStatus string) e
 		it.Status = store.StatusExecuted
 	}
 	return last
+}
+
+// applyCDCInBackground 后台执行工单下的任务，全部成功后工单仍为「已通过」时改为「已执行」；任一失败则保留「已通过」。
+func (h *TicketHandler) applyCDCInBackground(issueID string, taskIDs []string) {
+	var mu sync.Mutex
+	remaining := len(taskIDs)
+	failed := false
+	finish := func(err error) {
+		mu.Lock()
+		remaining--
+		if err != nil {
+			failed = true
+		}
+		done := remaining == 0 && !failed
+		mu.Unlock()
+		if !done {
+			return
+		}
+		cur, gerr := h.Store.GetIssue(issueID)
+		if gerr != nil || cur == nil || cur.Status != store.StatusApproved {
+			return
+		}
+		_ = h.Store.UpdateIssueStatus(issueID, store.StatusExecuted, "")
+	}
+	for _, id := range taskIDs {
+		if !h.CDC.ApplyInBackground(id, cdc.AlterSchemaApplyTimeout, finish) {
+			_ = h.Store.InsertCDCLog(&store.CDCSyncLog{
+				TaskID: id, Level: "WARN", Step: "orchestrate",
+				Message: "任务已在后台执行，本次不重复触发",
+			})
+			finish(errors.New("already running"))
+		}
+	}
 }
 
 func (h *TicketHandler) migEngine() *dbmig.Engine {

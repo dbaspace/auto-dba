@@ -1236,10 +1236,35 @@ export function mergeAlterDiffItems(lists: AlterDiffItem[][]): AlterDiffItem[] {
       for (const c of it.columns_to_add || []) {
         const i = cols.findIndex((x: any) => String(x.name).toLowerCase() === String(c.name).toLowerCase())
         if (i < 0) cols.push({ ...c })
-        else if (!alterColumnSelectable(c) && alterColumnSelectable(cols[i])) cols[i] = { ...cols[i], ...pickShard(c), selected: false }
+        else {
+          cols[i] = mergeAlterColumnDef(cols[i], c)
+          if (!alterColumnSelectable(c) && alterColumnSelectable(cols[i])) cols[i] = { ...cols[i], ...pickShard(c), selected: false }
+        }
       }
       cur.columns_to_add = cols
     }
+  }
+  return out
+}
+
+/** 提交给 alter_schema 的字段：带上源端约束、默认值、注释，执行时按它们生成 ADD COLUMN。 */
+export function alterSubmitColumn(c: any) {
+  const out: Record<string, any> = { name: c.name, pg_type: c.pg_type, sr_type: c.sr_type, selected: true }
+  if (c.pg_type_full) out.pg_type_full = c.pg_type_full
+  if (c.not_null) out.not_null = true
+  if (c.pg_default) out.pg_default = c.pg_default
+  if (c.comment) out.comment = c.comment
+  return out
+}
+
+/** 同一列在多个父任务里定义不一致时：NOT NULL 需全部一致，注释取首个非空，默认值不一致则去掉。 */
+function mergeAlterColumnDef(a: any, b: any) {
+  const out = { ...a }
+  out.not_null = !!a.not_null && !!b.not_null
+  if (!out.comment && b.comment) out.comment = b.comment
+  if ((a.pg_default || '') !== (b.pg_default || '')) {
+    delete out.pg_default
+    delete out.sr_default
   }
   return out
 }
@@ -1331,7 +1356,7 @@ export function buildBatchAlterSchemaPlan(opts: {
       alterTables.push({
         target_table: t,
         source_tables: sources,
-        columns: cols.map((c: any) => ({ name: c.name, pg_type: c.pg_type, sr_type: c.sr_type, selected: true })),
+        columns: cols.map(alterSubmitColumn),
       })
     }
     let childName = base || `${p.name || p.id}_加列`

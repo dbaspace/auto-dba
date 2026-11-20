@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { alterColumnSelectable, buildBatchAlterSchemaPlan, groupBatchAlterSchemaPlan, mergeAlterDiffItems, normSql } from './cdc'
+import { alterColumnSelectable, alterSubmitColumn, buildBatchAlterSchemaPlan, groupBatchAlterSchemaPlan, mergeAlterDiffItems, normSql } from './cdc'
 
 const col = (name: string, extra: Record<string, any> = {}) => ({ name, pg_type: 'int4', sr_type: 'INT', selected: true, ...extra })
 
@@ -92,5 +92,35 @@ describe('mergeAlterDiffItems', () => {
     expect(merged).toHaveLength(1)
     expect(merged[0].columns_to_add!.map((c: any) => c.name)).toEqual(['a', 'b'])
     expect(alterColumnSelectable(merged[0].columns_to_add![0])).toBe(false)
+  })
+})
+
+describe('alter column definition', () => {
+  it('submit keeps source constraint, default and comment', () => {
+    expect(
+      alterSubmitColumn(col('doc_no', { pg_type_full: 'varchar(100)', not_null: true, pg_default: "''::character varying", comment: '单号', note: 'x' })),
+    ).toEqual({
+      name: 'doc_no',
+      pg_type: 'int4',
+      sr_type: 'INT',
+      selected: true,
+      pg_type_full: 'varchar(100)',
+      not_null: true,
+      pg_default: "''::character varying",
+      comment: '单号',
+    })
+    expect(alterSubmitColumn(col('a'))).toEqual({ name: 'a', pg_type: 'int4', sr_type: 'INT', selected: true })
+  })
+
+  it('merge across parents: NOT NULL only when all agree, first comment, conflicting default dropped', () => {
+    const out = mergeAlterDiffItems([
+      [{ target_table: 't', columns_to_add: [col('a', { not_null: true, pg_default: '0', sr_default: '"0"' })] }],
+      [{ target_table: 't', columns_to_add: [col('a', { not_null: false, pg_default: '1', comment: '备注' })] }],
+    ])
+    const a = out[0].columns_to_add![0]
+    expect(a.not_null).toBe(false)
+    expect(a.comment).toBe('备注')
+    expect(a.pg_default).toBeUndefined()
+    expect(a.sr_default).toBeUndefined()
   })
 })

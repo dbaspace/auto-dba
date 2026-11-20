@@ -783,8 +783,12 @@ func (h *CDCHandler) persistCDCTaskShared(c *gin.Context, t *store.CDCTask, shar
 	})
 	if !needApproval {
 		taskID := t.ID
+		timeout := 10 * time.Minute
+		if t.TaskType == "alter_schema" {
+			timeout = cdc.AlterSchemaApplyTimeout
+		}
 		go func() {
-			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
+			ctx, cancel := context.WithTimeout(context.Background(), timeout)
 			defer cancel()
 			if err := h.orch().Apply(ctx, taskID, ""); err != nil {
 				_ = h.Store.InsertCDCLog(&store.CDCSyncLog{
@@ -866,6 +870,15 @@ func (h *CDCHandler) Action(status, approval string) gin.HandlerFunc {
 		case status == store.StatusPaused:
 			action = "pause"
 			actErr = h.orch().Pause(ctx, t.ID)
+		case strings.Contains(c.Request.URL.Path, "/retry") && t.TaskType == "alter_schema":
+			// 加列要等 StarRocks schema change 完成，可能超过请求超时，改为后台执行。
+			h.logCDCUserAction(t.ID, "retry", op, nil)
+			if !h.orch().ApplyInBackground(t.ID, cdc.AlterSchemaApplyTimeout, nil) {
+				c.JSON(http.StatusOK, gin.H{"ok": true, "background": true, "message": "任务已在后台执行中，可在操作日志查看进度"})
+				return
+			}
+			c.JSON(http.StatusOK, gin.H{"ok": true, "background": true, "message": "已在后台执行，可在操作日志查看进度"})
+			return
 		case strings.Contains(c.Request.URL.Path, "/retry"):
 			action = "retry"
 			actErr = h.orch().Apply(ctx, t.ID, "")

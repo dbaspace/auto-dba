@@ -2,6 +2,7 @@ package handler
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -182,35 +183,27 @@ func (h *CDCHandler) SchemaMigrateSQL(c *gin.Context) {
 	// 重建 Routine Load 的列清单要包含目标表已有列，连不上目标端时只能按新增列生成并提示。
 	ctx, cancel := context.WithTimeout(c.Request.Context(), 20*time.Second)
 	defer cancel()
-	var srCols func(target string) ([]string, error)
+	var srDB *sql.DB
 	srWarn := ""
 	if init.TargetID != "" && targetDB != "" {
 		if tgt, _ := resolveTaskInstance(h.Store, c, init, init.TargetID); tgt != nil {
 			if db, oerr := dbmig.OpenInstance(ctx, tgt, h.Secret, targetDB); oerr == nil {
 				defer db.Close()
-				srCols = func(target string) ([]string, error) { return cdc.ListSRColumns(ctx, db, targetDB, target) }
+				srDB = db
 			} else {
-				srWarn = "目标端 StarRocks 暂不可用，Routine Load 列清单只含新增列，执行前请核对：" + oerr.Error()
+				srWarn = "目标端 StarRocks 暂不可用，Routine Load 列清单只含新增列、名称未核对实际存在的任务，执行前请核对：" + oerr.Error()
 			}
 		}
 	} else {
 		srWarn = "未配置目标端，Routine Load 列清单只含新增列，执行前请核对"
 	}
 
-	type migrateRL struct {
-		ParentID  string `json:"parent_id"`
-		SourceDB  string `json:"source_db"`
-		Name      string `json:"name"`
-		PauseSQL  string `json:"pause_sql"`
-		StopSQL   string `json:"stop_sql"`
-		CreateSQL string `json:"create_sql"`
-	}
 	type migrateItem struct {
 		TargetTable     string            `json:"target_table"`
 		RoutineLoadName string            `json:"routine_load_name,omitempty"`
 		ExecutionOrder  []string          `json:"execution_order"`
 		SQLs            map[string]string `json:"sqls"`
-		RoutineLoads    []migrateRL       `json:"routine_loads,omitempty"`
+		RoutineLoads    []cdc.AlterRLPlan `json:"routine_loads,omitempty"`
 		Warnings        []string          `json:"warnings,omitempty"`
 	}
 	var items []migrateItem
@@ -225,63 +218,52 @@ func (h *CDCHandler) SchemaMigrateSQL(c *gin.Context) {
 			warns = append(warns, srWarn)
 		}
 		var existing []string
-		if srCols != nil {
-			got, serr := srCols(target)
+		if srDB != nil {
+			got, serr := cdc.ListSRColumns(ctx, srDB, targetDB, target)
 			if serr != nil {
 				warns = append(warns, "读取目标表列失败："+serr.Error())
 			} else {
 				existing = got
 			}
 		}
-		plan := primary.plan(targetDB, target, sources, existing, cols, offset)
-		item := migrateItem{
-			TargetTable:     target,
-			RoutineLoadName: primary.rlName(target),
-			ExecutionOrder:  []string{"pause", "stop", "alter", "create"},
-			SQLs:            plan,
-			Warnings:        warns,
-		}
-		if len(members) == 0 {
-			items = append(items, item)
-			for _, k := range []string{"pause_sql", "stop_sql", "alter_sql", "create_sql"} {
-				if plan[k] != "" {
-					sqls = append(sqls, plan[k])
-				}
-			}
-			return
-		}
-		// 分库共用目标表：ALTER 只出现一次，各分库的 Routine Load 各自暂停、停止、重建。
-		seen := map[string]struct{}{}
-		addRL := func(s migrateRLSource, p map[string]string) {
-			name := s.rlName(target)
-			if _, dup := seen[strings.ToLower(name)]; dup {
-				return
-			}
-			seen[strings.ToLower(name)] = struct{}{}
-			item.RoutineLoads = append(item.RoutineLoads, migrateRL{
-				ParentID: s.task.ID, SourceDB: s.task.SourceDB, Name: name,
-				PauseSQL: p["pause_sql"], StopSQL: p["stop_sql"], CreateSQL: p["create_sql"],
-			})
-		}
-		addRL(primary, plan)
+		inputs := []cdc.AlterRLInput{primary.input(target, sources)}
 		for _, m := range members {
-			addRL(m, m.plan(targetDB, target, sources, existing, cols, offset))
+			inputs = append(inputs, m.input(target, sources))
+		}
+		// 先 ALTER 并确认加列完成，再暂停、停止、重建各分库的 Routine Load；分库共用目标表时 ALTER 只出现一次。
+		rls, rlWarns := cdc.PlanAlterRoutineLoads(ctx, srDB, targetDB, target, existing, cols, offset, inputs)
+		warns = append(warns, rlWarns...)
+		alter := cdc.BuildAlterAddColumnSQL(targetDB, target, cols)
+		check := cdc.AlterCheckSQL(targetDB, target)
+		plan := map[string]string{"alter_sql": alter, "check_sql": check}
+		if len(rls) > 0 {
+			plan["pause_sql"], plan["stop_sql"], plan["create_sql"] = rls[0].PauseSQL, rls[0].StopSQL, rls[0].CreateSQL
+		}
+		item := migrateItem{
+			TargetTable:    target,
+			ExecutionOrder: []string{"alter", "check", "pause", "stop", "create"},
+			SQLs:           plan,
+			RoutineLoads:   rls,
+			Warnings:       warns,
+		}
+		if len(rls) > 0 {
+			item.RoutineLoadName = rls[0].Name
 		}
 		items = append(items, item)
-		for _, rl := range item.RoutineLoads {
+		if alter != "" {
+			sqls = append(sqls, alter, "-- 确认加列完成（State=FINISHED）后再执行下面的 Routine Load 语句：", "-- "+check)
+		}
+		for _, rl := range rls {
 			if rl.PauseSQL != "" {
 				sqls = append(sqls, rl.PauseSQL)
 			}
 		}
-		for _, rl := range item.RoutineLoads {
+		for _, rl := range rls {
 			if rl.StopSQL != "" {
 				sqls = append(sqls, rl.StopSQL)
 			}
 		}
-		if plan["alter_sql"] != "" {
-			sqls = append(sqls, plan["alter_sql"])
-		}
-		for _, rl := range item.RoutineLoads {
+		for _, rl := range rls {
 			if rl.CreateSQL != "" {
 				sqls = append(sqls, rl.CreateSQL)
 			}
@@ -330,11 +312,7 @@ func newMigrateRLSource(t *store.CDCTask) migrateRLSource {
 	return s
 }
 
-func (s migrateRLSource) rlName(target string) string {
-	return cdc.RoutineLoadNameFor(s.extra["env"], s.task.SourceDB, s.prefix, target)
-}
-
-func (s migrateRLSource) plan(targetDB, target string, sources, existing []string, cols []cdc.SchemaDiffColumn, offset string) map[string]string {
+func (s migrateRLSource) input(target string, sources []string) cdc.AlterRLInput {
 	src := uniqueNonEmpty(sources)
 	if len(src) == 0 {
 		for _, m := range s.maps {
@@ -344,15 +322,21 @@ func (s migrateRLSource) plan(targetDB, target string, sources, existing []strin
 			}
 		}
 	}
-	topicTable := target
-	if len(src) > 0 {
-		topicTable = src[0]
+	if len(src) == 0 {
+		src = []string{target}
 	}
-	topic := s.prefix
-	if topic != "" {
-		topic = s.prefix + "." + s.schema + "." + topicTable
+	return cdc.AlterRLInput{
+		ParentID:     s.task.ID,
+		SourceDB:     s.task.SourceDB,
+		Env:          s.extra["env"],
+		TopicPrefix:  s.prefix,
+		Schema:       s.schema,
+		Brokers:      s.brokers,
+		Mode:         s.mode,
+		SchemaMode:   s.extra["message_schema_mode"],
+		Conc:         s.conc,
+		SourceTables: src,
 	}
-	return cdc.BuildAlterMigratePlanOpts(targetDB, target, s.brokers, topic, s.mode, existing, cols, s.conc, offset, s.extra["message_schema_mode"], s.extra["env"], s.task.SourceDB, s.prefix)
 }
 
 func (h *CDCHandler) BatchAddTablePrecheck(c *gin.Context) {

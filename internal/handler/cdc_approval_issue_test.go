@@ -193,4 +193,32 @@ func TestSyncCDCAfterIssueApplyFailureKeepsApproved(t *testing.T) {
 	if after == nil || after.Status != store.StatusApproved {
 		t.Fatalf("issue status=%v", after)
 	}
+
+	alter := &store.CDCTask{
+		TenantID: tid, Name: "cdcfail-alter-" + suf, TaskType: "alter_schema",
+		Status: store.StatusPending, ApprovalStatus: store.StatusPending,
+		IssueID: issue.ID, SourceDB: "db_bill",
+	}
+	if err := db.CreateCDC(alter); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_, _ = db.Exec(`DELETE FROM tbl_cdc_sync_logs WHERE task_id=?`, alter.ID)
+		_, _ = db.Exec(`DELETE FROM tbl_cdc_tasks WHERE id=?`, alter.ID)
+	})
+	_, _ = db.Exec(`DELETE FROM tbl_cdc_tasks WHERE id=?`, task.ID)
+	if err := h.syncCDCAfterIssue(issue, store.StatusApproved); err != nil {
+		t.Fatalf("alter_schema should run in background, got %v", err)
+	}
+	deadline := time.Now().Add(10 * time.Second)
+	for h.CDC.ApplyingInBackground(alter.ID) && time.Now().Before(deadline) {
+		time.Sleep(50 * time.Millisecond)
+	}
+	if h.CDC.ApplyingInBackground(alter.ID) {
+		t.Fatal("background apply did not finish")
+	}
+	after, _ = db.GetIssue(issue.ID)
+	if after == nil || after.Status != store.StatusApproved {
+		t.Fatalf("failed background apply should keep approved, status=%v", after)
+	}
 }
