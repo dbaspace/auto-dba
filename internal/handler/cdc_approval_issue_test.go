@@ -10,6 +10,8 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
 
+	"auto-dba/internal/cdc"
+	"auto-dba/internal/config"
 	"auto-dba/internal/middleware"
 	"auto-dba/internal/store"
 )
@@ -137,7 +139,58 @@ func TestReconcileCDCApprovalIssueRebindsPendingTicket(t *testing.T) {
 		t.Fatalf("pending approve code=%d body=%s", w.Code, w.Body.String())
 	}
 	after, _ := db.GetIssue(pending.ID)
-	if after == nil || after.Status != store.StatusApproved {
+	if after == nil || after.Status != store.StatusExecuted {
 		t.Fatalf("issue after=%+v", after)
+	}
+}
+
+func TestSyncCDCAfterIssueApplyFailureKeepsApproved(t *testing.T) {
+	dsn := testingDSN(t)
+	if dsn == "" {
+		t.Skip("set AUTO_DBA_TEST_DSN or config dsn")
+	}
+	db, err := store.OpenWithoutMigrate("postgres", dsn)
+	if err != nil {
+		t.Skip(err.Error())
+	}
+	t.Cleanup(func() { db.Close() })
+
+	suf := strings.ReplaceAll(uuid.NewString()[:8], "-", "")
+	tid := "tenant-cdcfail-" + suf
+	now := time.Now().UTC().Format(time.RFC3339)
+	if _, err := db.Exec(`INSERT INTO tbl_tenants(id, code, name, status, created_at, updated_at) VALUES(?,?,?,?,?,?)`,
+		tid, "cdcfail"+suf, "cdcfail"+suf, store.TenantStatusActive, now, now); err != nil {
+		t.Fatal(err)
+	}
+	issue := &store.Issue{
+		IssueType: store.IssueTypeCDC, Type: store.IssueTypeCDC, Status: store.StatusApproved,
+		DBName: "db_bill", SQLContent: "cdc_sync add_table fail",
+		Submitter: "wangxiaotai", AssignedTo: "admin", TenantID: tid,
+	}
+	if err := db.CreateIssue(issue); err != nil {
+		t.Fatal(err)
+	}
+	task := &store.CDCTask{
+		TenantID: tid, Name: "cdcfail-" + suf, TaskType: "add_table",
+		Status: store.StatusPending, ApprovalStatus: store.StatusPending,
+		IssueID: issue.ID, SourceDB: "db_bill",
+	}
+	if err := db.CreateCDC(task); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_, _ = db.Exec(`DELETE FROM tbl_cdc_sync_logs WHERE task_id=?`, task.ID)
+		_, _ = db.Exec(`DELETE FROM tbl_cdc_tasks WHERE id=?`, task.ID)
+		_, _ = db.Exec(`DELETE FROM tbl_issues WHERE id=?`, issue.ID)
+		_, _ = db.Exec(`DELETE FROM tbl_tenants WHERE id=?`, tid)
+	})
+
+	h := &TicketHandler{Store: db, CDC: cdc.NewOrchestrator(db, "", config.CDCConfig{})}
+	if err := h.syncCDCAfterIssue(issue, store.StatusApproved); err == nil {
+		t.Fatal("apply should fail without parent")
+	}
+	after, _ := db.GetIssue(issue.ID)
+	if after == nil || after.Status != store.StatusApproved {
+		t.Fatalf("issue status=%v", after)
 	}
 }

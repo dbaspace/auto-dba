@@ -1269,6 +1269,8 @@ export type BatchAlterSchemaPlanRow = {
   publication_name: string
   connector_name: string
   slot_name: string
+  target_instance_id: string
+  target_db: string
   /** 提交给该父任务的 alter_schema_tables */
   alter_tables: { target_table: string; source_tables: string[]; columns: any[] }[]
 }
@@ -1348,9 +1350,85 @@ export function buildBatchAlterSchemaPlan(opts: {
       publication_name: String(extra.publication_name || '').trim(),
       connector_name: String(extra.connector_name || '').trim(),
       slot_name: String(extra.slot_name || '').trim(),
+      target_instance_id: String(p.target_instance_id || ''),
+      target_db: String(p.target_db || ''),
       alter_tables: alterTables,
     }
   })
+}
+
+export type AlterPlanGroup = {
+  key: string
+  primary_parent_id: string
+  parent_ids: string[]
+  parent_names: string[]
+  source_dbs: string[]
+  child_name: string
+  tables_to_alter: string[]
+  columns_to_add: string[]
+  alter_tables: BatchAlterSchemaPlanRow['alter_tables']
+}
+
+/** 与后端分组规则一致：目标实例、目标库、待补字段的目标表都相同的父任务（分库）合并。 */
+function alterGroupKey(r: BatchAlterSchemaPlanRow): string {
+  const tid = r.target_instance_id.trim().toLowerCase()
+  const tdb = r.target_db.trim().toLowerCase()
+  const tables = [...new Set(r.alter_tables.map((t) => t.target_table.trim().toLowerCase()).filter(Boolean))].sort()
+  if (!tid || !tdb || !tables.length) return ''
+  return `${tid}\u0000${tdb}\u0000${tables.join(',')}`
+}
+
+/**
+ * 分库父任务共用同一张 StarRocks 目标表时合并为一组：只建一个任务、ALTER 一次，
+ * 各分库的 Routine Load 在该任务里逐个重建。组内第一个父任务为主父任务。跳过的父任务不参与。
+ */
+export function groupBatchAlterSchemaPlan(rows: BatchAlterSchemaPlanRow[]): AlterPlanGroup[] {
+  const groups: AlterPlanGroup[] = []
+  const index = new Map<string, AlterPlanGroup>()
+  for (const r of rows || []) {
+    if (r.skipped) continue
+    const key = alterGroupKey(r)
+    const cur = key ? index.get(key) : undefined
+    if (!cur) {
+      const g: AlterPlanGroup = {
+        key: key || r.parent_id,
+        primary_parent_id: r.parent_id,
+        parent_ids: [r.parent_id],
+        parent_names: [r.parent_name],
+        source_dbs: [r.source_db],
+        child_name: r.child_name,
+        tables_to_alter: [...r.tables_to_alter],
+        columns_to_add: [...r.columns_to_add],
+        alter_tables: r.alter_tables.map((t) => ({ ...t, source_tables: [...t.source_tables], columns: [...t.columns] })),
+      }
+      groups.push(g)
+      if (key) index.set(key, g)
+      continue
+    }
+    cur.parent_ids.push(r.parent_id)
+    cur.parent_names.push(r.parent_name)
+    cur.source_dbs.push(r.source_db)
+    for (const t of r.tables_to_alter) if (!cur.tables_to_alter.includes(t)) cur.tables_to_alter.push(t)
+    for (const c of r.columns_to_add) if (!cur.columns_to_add.includes(c)) cur.columns_to_add.push(c)
+    for (const t of r.alter_tables) {
+      const hit = cur.alter_tables.find((x) => x.target_table.toLowerCase() === t.target_table.toLowerCase())
+      if (!hit) {
+        cur.alter_tables.push({ ...t, source_tables: [...t.source_tables], columns: [...t.columns] })
+        continue
+      }
+      for (const s of t.source_tables) if (!hit.source_tables.includes(s)) hit.source_tables.push(s)
+      for (const c of t.columns) {
+        const name = String(c.name).toLowerCase()
+        if (!hit.columns.some((x: any) => String(x.name).toLowerCase() === name)) hit.columns.push(c)
+      }
+    }
+  }
+  return groups
+}
+
+/** 比较迁移 SQL 是否被改过时忽略换行符差异和首尾空白。 */
+export function normSql(s: string): string {
+  return String(s || '').replace(/\r\n?/g, '\n').trim()
 }
 
 export function pgTypeToStarRocksType(col: any): string {

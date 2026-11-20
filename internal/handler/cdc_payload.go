@@ -2,6 +2,7 @@ package handler
 
 import (
 	"encoding/json"
+	"sort"
 	"strings"
 
 	"auto-dba/internal/cdc"
@@ -68,6 +69,146 @@ func alterSchemaParentHasColumns(raw map[string]any, parentID string) bool {
 		}
 	}
 	return false
+}
+
+type alterParentGroup struct {
+	Primary *store.CDCTask
+	Members []*store.CDCTask
+}
+
+// alterParentTargetTables 该父任务要补字段的目标表；没带分组数据时用公共的 alter_schema_tables。
+func alterParentTargetTables(raw map[string]any, parentID string, common []string) []string {
+	byParent, ok := raw["alter_schema_tables_by_parent"].(map[string]any)
+	if !ok || byParent == nil {
+		return common
+	}
+	var out []string
+	for _, it := range jsonAnySlice(byParent[parentID]) {
+		m, _ := it.(map[string]any)
+		if len(jsonAnySlice(m["columns"])) == 0 {
+			continue
+		}
+		out = append(out, jsonAnyString(m["target_table"]))
+	}
+	return out
+}
+
+// groupAlterParentsByTarget 目标实例、目标库和待补字段的目标表都相同的父任务（分库）合并为一组，
+// 组内第一个为主父任务。目标信息不全的父任务单独成组。
+func groupAlterParentsByTarget(parents []*store.CDCTask, tablesOf func(p *store.CDCTask) []string) []alterParentGroup {
+	var groups []alterParentGroup
+	index := map[string]int{}
+	for _, p := range parents {
+		key := alterGroupKey(p, tablesOf(p))
+		if key == "" {
+			groups = append(groups, alterParentGroup{Primary: p})
+			continue
+		}
+		if i, ok := index[key]; ok {
+			groups[i].Members = append(groups[i].Members, p)
+			continue
+		}
+		index[key] = len(groups)
+		groups = append(groups, alterParentGroup{Primary: p})
+	}
+	return groups
+}
+
+func alterGroupKey(p *store.CDCTask, tables []string) string {
+	tid := strings.ToLower(strings.TrimSpace(p.TargetID))
+	tdb := strings.ToLower(strings.TrimSpace(p.TargetDB))
+	if tid == "" || tdb == "" {
+		return ""
+	}
+	names := make([]string, 0, len(tables))
+	for _, t := range tables {
+		if s := strings.ToLower(strings.TrimSpace(t)); s != "" {
+			names = append(names, s)
+		}
+	}
+	if len(names) == 0 {
+		return ""
+	}
+	sort.Strings(names)
+	return tid + "\x00" + tdb + "\x00" + strings.Join(uniqueNonEmpty(names), ",")
+}
+
+// mergeAlterShardDesc 把同组成员的待补字段合并到主父任务名下，并记下成员父任务，
+// 执行时 ALTER 只做一次，各成员的 Routine Load 在同一任务里逐个重建。
+func mergeAlterShardDesc(desc, primaryID string, members []*store.CDCTask) string {
+	if len(members) == 0 {
+		return desc
+	}
+	text, extra := splitCDCDescMap(desc)
+	byParent, _ := extra["alter_schema_tables_by_parent"].(map[string]any)
+	shards := make([]any, 0, len(members))
+	if byParent != nil {
+		lists := []any{byParent[primaryID]}
+		for _, m := range members {
+			lists = append(lists, byParent[m.ID])
+		}
+		byParent[primaryID] = mergeAlterTableEntries(lists...)
+		extra["alter_schema_tables_by_parent"] = byParent
+	}
+	for _, m := range members {
+		entry := map[string]any{"parent_id": m.ID, "source_db": m.SourceDB}
+		if byParent != nil {
+			entry["tables"] = jsonAnySlice(byParent[m.ID])
+		}
+		shards = append(shards, entry)
+	}
+	extra["alter_schema_shard_parents"] = shards
+	return encodeCDCExtraJSON(text, extra)
+}
+
+// mergeAlterTableEntries 按目标表合并待补字段条目：列按名字去重，源表取并集。
+func mergeAlterTableEntries(lists ...any) []any {
+	var out []any
+	byTable := map[string]map[string]any{}
+	for _, list := range lists {
+		for _, it := range jsonAnySlice(list) {
+			m, _ := it.(map[string]any)
+			if m == nil {
+				continue
+			}
+			key := strings.ToLower(strings.TrimSpace(jsonAnyString(m["target_table"])))
+			cur, ok := byTable[key]
+			if !ok {
+				cur = map[string]any{}
+				for k, v := range m {
+					cur[k] = v
+				}
+				cur["columns"] = []any{}
+				cur["source_tables"] = []any{}
+				byTable[key] = cur
+				out = append(out, cur)
+			}
+			seen := map[string]struct{}{}
+			for _, c := range jsonAnySlice(cur["columns"]) {
+				cm, _ := c.(map[string]any)
+				seen[strings.ToLower(jsonAnyString(cm["name"]))] = struct{}{}
+			}
+			cols := jsonAnySlice(cur["columns"])
+			for _, c := range jsonAnySlice(m["columns"]) {
+				cm, _ := c.(map[string]any)
+				name := strings.ToLower(jsonAnyString(cm["name"]))
+				if _, dup := seen[name]; dup || name == "" {
+					continue
+				}
+				seen[name] = struct{}{}
+				cols = append(cols, c)
+			}
+			cur["columns"] = cols
+			srcs := jsonAnyStringSlice(cur["source_tables"])
+			srcs = uniqueNonEmpty(append(srcs, jsonAnyStringSlice(m["source_tables"])...))
+			anySrcs := make([]any, 0, len(srcs))
+			for _, s := range srcs {
+				anySrcs = append(anySrcs, s)
+			}
+			cur["source_tables"] = anySrcs
+		}
+	}
+	return out
 }
 
 func splitCDCDescMap(desc string) (text string, extra map[string]any) {

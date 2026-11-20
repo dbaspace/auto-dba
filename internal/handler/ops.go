@@ -348,7 +348,7 @@ func slimCDCDescriptionForList(desc string) string {
 		_ = normalizeCDCExtraArray(extra, key)
 	}
 	extra["list_table_counts"] = cdcListTableCounts(extra)
-	for _, key := range []string{"mappings", "tables", "table_map", "alter_schema_tables", "sql_overrides", "alter_schema_sql_override"} {
+	for _, key := range []string{"mappings", "tables", "table_map", "alter_schema_tables", "sql_overrides", "alter_schema_sql_override", "alter_schema_shard_parents"} {
 		delete(extra, key)
 	}
 	text := desc

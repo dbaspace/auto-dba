@@ -210,3 +210,41 @@ func TestAlterSchemaForParent(t *testing.T) {
 		t.Fatal("has columns")
 	}
 }
+
+func TestGroupAlterParentsByTarget(t *testing.T) {
+	t.Parallel()
+	p1 := &store.CDCTask{ID: "p1", SourceDB: "inv_1", TargetID: "sr", TargetDB: "db_supply"}
+	p0 := &store.CDCTask{ID: "p0", SourceDB: "inv_0", TargetID: "SR", TargetDB: "DB_SUPPLY"}
+	p2 := &store.CDCTask{ID: "p2", SourceDB: "other", TargetID: "sr2", TargetDB: "db_supply"}
+	p3 := &store.CDCTask{ID: "p3", SourceDB: "noinfo"}
+	raw := map[string]any{"alter_schema_tables_by_parent": map[string]any{
+		"p1": []any{map[string]any{"target_table": "tbl_inout", "source_tables": []any{"tbl_inout"}, "columns": []any{map[string]any{"name": "a"}}}},
+		"p0": []any{map[string]any{"target_table": "tbl_inout", "source_tables": []any{"tbl_inout"}, "columns": []any{map[string]any{"name": "a"}, map[string]any{"name": "b"}}}},
+		"p2": []any{map[string]any{"target_table": "tbl_inout", "columns": []any{map[string]any{"name": "a"}}}},
+		"p3": []any{map[string]any{"target_table": "tbl_inout", "columns": []any{map[string]any{"name": "a"}}}},
+	}}
+	groups := groupAlterParentsByTarget([]*store.CDCTask{p1, p0, p2, p3}, func(p *store.CDCTask) []string {
+		return alterParentTargetTables(raw, p.ID, nil)
+	})
+	if len(groups) != 3 || groups[0].Primary.ID != "p1" || len(groups[0].Members) != 1 || groups[0].Members[0].ID != "p0" {
+		t.Fatalf("groups %#v", groups)
+	}
+
+	desc := encodeCDCExtraJSON("", map[string]any{"alter_schema_tables_by_parent": raw["alter_schema_tables_by_parent"]})
+	extra := parseCDCExtraMap(alterSchemaForParent(mergeAlterShardDesc(desc, "p1", groups[0].Members), "p1"))
+	tables := jsonAnySlice(extra["alter_schema_tables"])
+	if len(tables) != 1 {
+		t.Fatalf("tables %#v", extra["alter_schema_tables"])
+	}
+	cols := jsonAnySlice(tables[0].(map[string]any)["columns"])
+	if len(cols) != 2 {
+		t.Fatalf("merged columns %#v", cols)
+	}
+	shards := jsonAnySlice(extra["alter_schema_shard_parents"])
+	if len(shards) != 1 || shards[0].(map[string]any)["parent_id"] != "p0" {
+		t.Fatalf("shards %#v", shards)
+	}
+	if got := mergeAlterShardDesc("plain", "p1", nil); got != "plain" {
+		t.Fatalf("no members %q", got)
+	}
+}

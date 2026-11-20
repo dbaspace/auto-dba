@@ -57,3 +57,15 @@ func TestMapPGColumnToSRAlterOverride(t *testing.T) {
 		t.Fatalf("numeric default %s", got)
 	}
 }
+
+func TestParseAlterShardParents(t *testing.T) {
+	t.Parallel()
+	desc := `-- auto-dba-cdc:{"alter_schema_shard_parents":[{"parent_id":"p0","source_db":"inv_0","tables":[{"target_table":"tbl_inout","source_tables":["tbl_inout"],"columns":[{"name":"a","sr_type":"INT","selected":true}]}]}]}`
+	got := parseAlterShardParents(parseTaskExtra(desc))
+	if len(got) != 1 || got[0].ParentID != "p0" || got[0].SourceDB != "inv_0" || len(got[0].Tables) != 1 || got[0].Tables[0].Columns[0].Name != "a" {
+		t.Fatalf("got %#v", got)
+	}
+	if parseAlterShardParents(map[string]string{}) != nil {
+		t.Fatal("empty should be nil")
+	}
+}

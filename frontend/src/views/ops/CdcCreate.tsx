@@ -71,6 +71,9 @@ import {
   resolveEffectivePartitionColumn,
   buildBatchAddTablePlan,
   buildBatchAlterSchemaPlan,
+  groupBatchAlterSchemaPlan,
+  normSql,
+  type AlterPlanGroup,
   mergeAlterDiffItems,
   alterColumnSelectable,
   type AlterDiffItem,
@@ -168,6 +171,26 @@ function copyText(text: string, label: string) {
     () => message.success(`已复制${label}`),
     () => message.error('复制失败'),
   )
+}
+
+/** 迁移 SQL 步骤：分库合并时各 Routine Load 先暂停、停止，ALTER 一次，再逐个重建。 */
+function migrateSteps(it: any): { key: string; label: string; sql: string }[] {
+  const rls: any[] = it?.routine_loads || []
+  if (!rls.length) {
+    return (it?.execution_order || ['pause', 'stop', 'alter', 'create']).map((k: string) => ({
+      key: k,
+      label: MIGRATE_STEP_LABELS[k] || k,
+      sql: it?.sqls?.[`${k}_sql`] || '',
+    }))
+  }
+  const per = (k: 'pause' | 'stop' | 'create') =>
+    rls.map((rl) => ({ key: `${k}-${rl.name}`, label: `${MIGRATE_STEP_LABELS[k] || k} ${rl.name}`, sql: rl[`${k}_sql`] || '' }))
+  return [
+    ...per('pause'),
+    ...per('stop'),
+    { key: 'alter', label: MIGRATE_STEP_LABELS.alter || 'alter', sql: it?.sqls?.alter_sql || '' },
+    ...per('create'),
+  ]
 }
 
 function catalogEnvOptions(envs: any[]) {
@@ -555,9 +578,18 @@ export default function CdcCreate() {
   }, [form.task_type, form.tables, form.name, selectedParents, syncedByParent, parentMappings, alterDiffItems, alterDiffByParent])
   const alterPlanRef = useRef(alterPlan)
   alterPlanRef.current = alterPlan
+  const alterGroups = useMemo(() => groupBatchAlterSchemaPlan(alterPlan), [alterPlan])
+  const alterGroupsRef = useRef(alterGroups)
+  alterGroupsRef.current = alterGroups
+  const alterGroupOf = useMemo(() => {
+    const m = new Map<string, AlterPlanGroup>()
+    for (const g of alterGroups) for (const id of g.parent_ids) m.set(id, g)
+    return m
+  }, [alterGroups])
   const alterPlanAllSkipped = alterPlan.length > 0 && alterPlan.every((r) => r.skipped)
-  const alterPlanCreateCount = alterPlan.filter((r) => !r.skipped).length
-  const alterPlanSkipCount = alterPlan.length - alterPlanCreateCount
+  const alterPlanParentCount = alterPlan.filter((r) => !r.skipped).length
+  const alterPlanCreateCount = alterGroups.length
+  const alterPlanSkipCount = alterPlan.length - alterPlanParentCount
   const alterPlanTableCount = new Set(alterPlan.flatMap((r) => r.tables_to_alter)).size
   const alterPlanColumnCount = alterPlan.reduce((n, r) => n + r.columns_to_add.length, 0)
 
@@ -686,7 +718,7 @@ export default function CdcCreate() {
         formRef.current.task_type === 'alter_schema'
           ? Object.fromEntries(
               Object.entries(migrateByParentRef.current)
-                .filter(([, v]) => v.sql.trim() && v.sql !== v.generated)
+                .filter(([, v]) => normSql(v.sql) && normSql(v.sql) !== normSql(v.generated))
                 .map(([k, v]) => [k, v.sql]),
             )
           : undefined,
@@ -1927,28 +1959,28 @@ export default function CdcCreate() {
     }
   }
 
-  /** 每个父任务只按它自己缺的字段生成迁移 SQL；没有差异的父任务不生成 */
+  /** 每组（单个父任务，或共用目标表的分库父任务）生成一份迁移 SQL；没有差异的父任务不生成 */
   async function loadAlterMigrateSQL() {
     const f = formRef.current
-    const rows = alterPlanRef.current.filter((r) => !r.skipped)
-    if (!f.parent_id || !f.tables.length || !rows.length) {
+    const groups = alterGroupsRef.current
+    if (!f.parent_id || !f.tables.length || !groups.length) {
       setMigrateByParent({})
       return
     }
     setMigrateLoading(true)
     try {
-      const results = await mapLimit(rows, 4, async (r) => {
+      const results = await mapLimit(groups, 4, async (g) => {
         try {
-          const { data } = await api.post(
-            `/cdc-sync/tasks/${r.parent_id}/schema-migrate-sql`,
-            { kafka_default_offsets: f.kafka_default_offsets, items: r.alter_tables },
-            { timeout: 60000 },
-          )
+          const body: Record<string, any> = { kafka_default_offsets: f.kafka_default_offsets, items: g.alter_tables }
+          if (g.parent_ids.length > 1) body.shard_parent_ids = g.parent_ids.slice(1)
+          const { data } = await api.post(`/cdc-sync/tasks/${g.primary_parent_id}/schema-migrate-sql`, body, {
+            timeout: 60000,
+          })
           const sql = String(data.data?.sql || '')
-          return [r.parent_id, { generated: sql, sql, items: data.data?.items || [] }] as const
+          return [g.primary_parent_id, { generated: sql, sql, items: data.data?.items || [] }] as const
         } catch (e: any) {
           return [
-            r.parent_id,
+            g.primary_parent_id,
             { generated: '', sql: '', items: [], error: e?.response?.data?.message || 'SQL 生成失败' },
           ] as const
         }
@@ -3415,9 +3447,21 @@ export default function CdcCreate() {
                     type="info"
                     showIcon
                     className="mb"
-                    message={`将为 ${alterPlanCreateCount} 个父任务补字段，跳过 ${alterPlanSkipCount} 个（目标 SR 已一致或未同步）`}
+                    message={`将为 ${alterPlanParentCount} 个父任务补字段，跳过 ${alterPlanSkipCount} 个（目标 SR 已一致或未同步）`}
                   />
                 ) : null}
+                {alterGroups
+                  .filter((g) => g.parent_ids.length > 1)
+                  .map((g) => (
+                    <Alert
+                      key={g.key}
+                      type="info"
+                      showIcon
+                      className="mb"
+                      message={`${g.parent_names.join(' + ')} 共用目标表 ${g.tables_to_alter.join('、')}，合并为 1 个任务`}
+                      description={`ALTER 只执行 1 次，在同一任务内重建 ${g.parent_ids.length} 个分库的 Routine Load。`}
+                    />
+                  ))}
                 <ResponsiveTable
                   size="small"
                   rowKey="parent_id"
@@ -3426,7 +3470,21 @@ export default function CdcCreate() {
                   columns={[
                     { title: '父任务', dataIndex: 'parent_name', ellipsis: true },
                     { title: '源库', dataIndex: 'source_db', width: 120 },
-                    { title: '子任务名', dataIndex: 'child_name', ellipsis: true },
+                    {
+                      title: '子任务名',
+                      ellipsis: true,
+                      render: (_: any, row: any) => {
+                        const g = alterGroupOf.get(row.parent_id)
+                        if (!g || g.parent_ids.length <= 1) return row.child_name
+                        if (g.primary_parent_id === row.parent_id)
+                          return (
+                            <span>
+                              {row.child_name} <Tag color="blue">合并 {g.parent_ids.length} 个分库</Tag>
+                            </span>
+                          )
+                        return <Tag>合并到 {g.child_name}</Tag>
+                      },
+                    },
                     { title: '涉及表', width: 80, render: (_: any, row: any) => row.tables_to_alter.length },
                     {
                       title: '待补字段',
@@ -3609,19 +3667,20 @@ export default function CdcCreate() {
                   </Descriptions.Item>
                   <Descriptions.Item label="重建位点">{form.kafka_default_offsets}</Descriptions.Item>
                   <Descriptions.Item label="父任务数">
-                    {alterPlanCreateCount}
+                    {alterPlanParentCount}
                     {alterPlanSkipCount ? <span className="muted">（跳过 {alterPlanSkipCount}）</span> : null}
+                    {alterPlanCreateCount !== alterPlanParentCount ? (
+                      <span className="muted">（合并后创建 {alterPlanCreateCount} 个任务）</span>
+                    ) : null}
                   </Descriptions.Item>
                   <Descriptions.Item label="目标表 / 字段">
                     {alterPlanTableCount} 张 / {alterPlanColumnCount} 个
                   </Descriptions.Item>
                 </Descriptions>
                 <div className="alter-plan-summary">
-                  {alterPlan
-                    .filter((r) => !r.skipped)
-                    .map((r) => (
-                      <div key={r.parent_id} className="map-summary-row">
-                        {alterPlan.length > 1 && <Tag>{r.parent_name}</Tag>}
+                  {alterGroups.map((r) => (
+                      <div key={r.primary_parent_id} className="map-summary-row">
+                        {alterPlan.length > 1 && <Tag>{r.parent_names.join(' + ')}</Tag>}
                         {r.alter_tables.map((t) => (
                           <span key={t.target_table}>
                             <code>{t.target_table}</code>{' '}
@@ -3663,17 +3722,19 @@ export default function CdcCreate() {
                 />
                 <Collapse
                   size="small"
-                  defaultActiveKey={alterPlan.length <= 1 ? alterPlan.map((r) => r.parent_id) : []}
-                  items={alterPlan
-                    .filter((r) => migrateByParent[r.parent_id])
-                    .map((r) => {
-                      const st = migrateByParent[r.parent_id]
-                      const edited = st.sql !== st.generated
+                  defaultActiveKey={alterGroups.length <= 1 ? alterGroups.map((g) => g.primary_parent_id) : []}
+                  items={alterGroups
+                    .filter((g) => migrateByParent[g.primary_parent_id])
+                    .map((g) => {
+                      const parentId = g.primary_parent_id
+                      const st = migrateByParent[parentId]
+                      const edited = normSql(st.sql) !== normSql(st.generated)
                       return {
-                        key: r.parent_id,
+                        key: parentId,
                         label: (
                           <span>
-                            {r.parent_name} <span className="muted">{r.source_db}</span>{' '}
+                            {g.parent_names.join(' + ')} <span className="muted">{g.source_dbs.join('、')}</span>{' '}
+                            {g.parent_ids.length > 1 && <Tag color="blue">合并 · ALTER 1 次</Tag>}
                             {edited && <Tag color="orange">已修改</Tag>}
                             {st.error && <Tag color="error">生成失败</Tag>}
                           </span>
@@ -3686,27 +3747,28 @@ export default function CdcCreate() {
                               <div key={it.target_table} className="mb">
                                 <div className="muted">
                                   <code>{it.target_table}</code>
-                                  {it.routine_load_name ? <> · Routine Load <code>{it.routine_load_name}</code></> : null}
+                                  {it.routine_loads?.length ? (
+                                    <> · Routine Load {it.routine_loads.map((rl: any) => <code key={rl.name}>{rl.name}</code>)}</>
+                                  ) : it.routine_load_name ? (
+                                    <> · Routine Load <code>{it.routine_load_name}</code></>
+                                  ) : null}
                                 </div>
                                 {(it.warnings || []).map((w: string) => (
                                   <Alert key={w} type="warning" showIcon className="mb-sm" message={w} />
                                 ))}
                                 <ol className="alter-sql-steps">
-                                  {(it.execution_order || ['pause', 'stop', 'alter', 'create']).map((k: string) => {
-                                    const sql = it.sqls?.[`${k}_sql`] || ''
-                                    return (
-                                      <li key={k}>
-                                        <span>{MIGRATE_STEP_LABELS[k] || k}</span>
-                                        {sql ? (
-                                          <Button type="link" size="small" onClick={() => copyText(sql, MIGRATE_STEP_LABELS[k] || k)}>
-                                            复制
-                                          </Button>
-                                        ) : (
-                                          <span className="muted"> 无 SQL</span>
-                                        )}
-                                      </li>
-                                    )
-                                  })}
+                                  {migrateSteps(it).map((s) => (
+                                    <li key={s.key}>
+                                      <span>{s.label}</span>
+                                      {s.sql ? (
+                                        <Button type="link" size="small" onClick={() => copyText(s.sql, s.label)}>
+                                          复制
+                                        </Button>
+                                      ) : (
+                                        <span className="muted"> 无 SQL</span>
+                                      )}
+                                    </li>
+                                  ))}
                                 </ol>
                               </div>
                             ))}
@@ -3714,13 +3776,13 @@ export default function CdcCreate() {
                               rows={10}
                               className="sql-box"
                               value={st.sql}
-                              onChange={(e) => editMigrateSQL(r.parent_id, e.target.value)}
+                              onChange={(e) => editMigrateSQL(parentId, e.target.value)}
                             />
                             <div className="alter-sql-actions">
                               <Button size="small" onClick={() => copyText(st.sql, '迁移 SQL')}>
                                 复制全部
                               </Button>
-                              <Button size="small" disabled={!edited} onClick={() => editMigrateSQL(r.parent_id, st.generated)}>
+                              <Button size="small" disabled={!edited} onClick={() => editMigrateSQL(parentId, st.generated)}>
                                 恢复生成
                               </Button>
                             </div>

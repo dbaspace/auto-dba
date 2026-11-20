@@ -156,26 +156,28 @@ func (h *CDCHandler) SchemaMigrateSQL(c *gin.Context) {
 			SourceTables []string               `json:"source_tables"`
 			Columns      []cdc.SchemaDiffColumn `json:"columns"`
 		} `json:"items"`
-		Columns []cdc.SchemaDiffColumn `json:"columns"`
+		Columns        []cdc.SchemaDiffColumn `json:"columns"`
+		ShardParentIDs []string               `json:"shard_parent_ids"`
 	}
 	if err := c.ShouldBindJSON(&req); err != nil && c.Request.ContentLength > 0 {
 		c.JSON(http.StatusBadRequest, gin.H{"message": "请求体无效"})
 		return
 	}
 	targetDB := init.TargetDB
-	extra := cdc.ParseTaskExtra(init.Description)
-	mode := extra["debezium_mode"]
-	brokers := extra["kafka_bootstrap_servers"]
-	prefix := extra["topic_prefix"]
-	schema := extra["source_schema"]
-	if schema == "" {
-		schema = "public"
+	primary := newMigrateRLSource(init)
+	extra := primary.extra
+	members := make([]migrateRLSource, 0, len(req.ShardParentIDs))
+	for _, id := range uniqueNonEmpty(req.ShardParentIDs) {
+		if id == init.ID {
+			continue
+		}
+		m, merr := h.resolveInitTask(id, middleware.TenantID(c))
+		if merr != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"message": "分库父任务 " + id + "：" + merr.Error()})
+			return
+		}
+		members = append(members, newMigrateRLSource(m))
 	}
-	conc := 3
-	if n, err := strconv.Atoi(strings.TrimSpace(extra["routine_load_parallelism"])); err == nil && n > 0 {
-		conc = n
-	}
-	maps := cdc.ParseMappingsJSON(extra["mappings"])
 
 	// 重建 Routine Load 的列清单要包含目标表已有列，连不上目标端时只能按新增列生成并提示。
 	ctx, cancel := context.WithTimeout(c.Request.Context(), 20*time.Second)
@@ -195,15 +197,25 @@ func (h *CDCHandler) SchemaMigrateSQL(c *gin.Context) {
 		srWarn = "未配置目标端，Routine Load 列清单只含新增列，执行前请核对"
 	}
 
+	type migrateRL struct {
+		ParentID  string `json:"parent_id"`
+		SourceDB  string `json:"source_db"`
+		Name      string `json:"name"`
+		PauseSQL  string `json:"pause_sql"`
+		StopSQL   string `json:"stop_sql"`
+		CreateSQL string `json:"create_sql"`
+	}
 	type migrateItem struct {
 		TargetTable     string            `json:"target_table"`
 		RoutineLoadName string            `json:"routine_load_name,omitempty"`
 		ExecutionOrder  []string          `json:"execution_order"`
 		SQLs            map[string]string `json:"sqls"`
+		RoutineLoads    []migrateRL       `json:"routine_loads,omitempty"`
 		Warnings        []string          `json:"warnings,omitempty"`
 	}
 	var items []migrateItem
 	var sqls []string
+	offset := firstNonEmpty(req.KafkaDefaultOffsets, extra["kafka_default_offsets"], "OFFSET_BEGINNING")
 	buildOne := func(target string, sources []string, cols []cdc.SchemaDiffColumn) {
 		if strings.TrimSpace(target) == "" {
 			return
@@ -221,35 +233,57 @@ func (h *CDCHandler) SchemaMigrateSQL(c *gin.Context) {
 				existing = got
 			}
 		}
-		src := uniqueNonEmpty(sources)
-		if len(src) == 0 {
-			for _, m := range maps {
-				if strings.EqualFold(m.TargetTable, target) {
-					src = uniqueNonEmpty(m.SourceTables)
-					break
-				}
-			}
-		}
-		topicTable := target
-		if len(src) > 0 {
-			topicTable = src[0]
-		}
-		topic := prefix
-		if topic != "" {
-			topic = prefix + "." + schema + "." + topicTable
-		}
-		offset := firstNonEmpty(req.KafkaDefaultOffsets, extra["kafka_default_offsets"], "OFFSET_BEGINNING")
-		plan := cdc.BuildAlterMigratePlanOpts(targetDB, target, brokers, topic, mode, existing, cols, conc, offset, extra["message_schema_mode"], extra["env"], init.SourceDB, prefix)
-		items = append(items, migrateItem{
+		plan := primary.plan(targetDB, target, sources, existing, cols, offset)
+		item := migrateItem{
 			TargetTable:     target,
-			RoutineLoadName: cdc.RoutineLoadNameFor(extra["env"], init.SourceDB, prefix, target),
+			RoutineLoadName: primary.rlName(target),
 			ExecutionOrder:  []string{"pause", "stop", "alter", "create"},
 			SQLs:            plan,
 			Warnings:        warns,
-		})
-		for _, k := range []string{"pause_sql", "stop_sql", "alter_sql", "create_sql"} {
-			if plan[k] != "" {
-				sqls = append(sqls, plan[k])
+		}
+		if len(members) == 0 {
+			items = append(items, item)
+			for _, k := range []string{"pause_sql", "stop_sql", "alter_sql", "create_sql"} {
+				if plan[k] != "" {
+					sqls = append(sqls, plan[k])
+				}
+			}
+			return
+		}
+		// 分库共用目标表：ALTER 只出现一次，各分库的 Routine Load 各自暂停、停止、重建。
+		seen := map[string]struct{}{}
+		addRL := func(s migrateRLSource, p map[string]string) {
+			name := s.rlName(target)
+			if _, dup := seen[strings.ToLower(name)]; dup {
+				return
+			}
+			seen[strings.ToLower(name)] = struct{}{}
+			item.RoutineLoads = append(item.RoutineLoads, migrateRL{
+				ParentID: s.task.ID, SourceDB: s.task.SourceDB, Name: name,
+				PauseSQL: p["pause_sql"], StopSQL: p["stop_sql"], CreateSQL: p["create_sql"],
+			})
+		}
+		addRL(primary, plan)
+		for _, m := range members {
+			addRL(m, m.plan(targetDB, target, sources, existing, cols, offset))
+		}
+		items = append(items, item)
+		for _, rl := range item.RoutineLoads {
+			if rl.PauseSQL != "" {
+				sqls = append(sqls, rl.PauseSQL)
+			}
+		}
+		for _, rl := range item.RoutineLoads {
+			if rl.StopSQL != "" {
+				sqls = append(sqls, rl.StopSQL)
+			}
+		}
+		if plan["alter_sql"] != "" {
+			sqls = append(sqls, plan["alter_sql"])
+		}
+		for _, rl := range item.RoutineLoads {
+			if rl.CreateSQL != "" {
+				sqls = append(sqls, rl.CreateSQL)
 			}
 		}
 	}
@@ -261,6 +295,64 @@ func (h *CDCHandler) SchemaMigrateSQL(c *gin.Context) {
 		buildOne(req.TargetTable, nil, req.Columns)
 	}
 	c.JSON(http.StatusOK, gin.H{"ok": true, "data": gin.H{"init_task_id": init.ID, "sql": strings.Join(sqls, "\n"), "items": items}})
+}
+
+// migrateRLSource 一个父任务生成 Routine Load 迁移语句所需的链路参数。
+type migrateRLSource struct {
+	task    *store.CDCTask
+	extra   map[string]string
+	maps    []cdc.TableMapping
+	mode    string
+	brokers string
+	prefix  string
+	schema  string
+	conc    int
+}
+
+func newMigrateRLSource(t *store.CDCTask) migrateRLSource {
+	extra := cdc.ParseTaskExtra(t.Description)
+	s := migrateRLSource{
+		task:    t,
+		extra:   extra,
+		maps:    cdc.ParseMappingsJSON(extra["mappings"]),
+		mode:    extra["debezium_mode"],
+		brokers: extra["kafka_bootstrap_servers"],
+		prefix:  extra["topic_prefix"],
+		schema:  extra["source_schema"],
+		conc:    3,
+	}
+	if s.schema == "" {
+		s.schema = "public"
+	}
+	if n, err := strconv.Atoi(strings.TrimSpace(extra["routine_load_parallelism"])); err == nil && n > 0 {
+		s.conc = n
+	}
+	return s
+}
+
+func (s migrateRLSource) rlName(target string) string {
+	return cdc.RoutineLoadNameFor(s.extra["env"], s.task.SourceDB, s.prefix, target)
+}
+
+func (s migrateRLSource) plan(targetDB, target string, sources, existing []string, cols []cdc.SchemaDiffColumn, offset string) map[string]string {
+	src := uniqueNonEmpty(sources)
+	if len(src) == 0 {
+		for _, m := range s.maps {
+			if strings.EqualFold(m.TargetTable, target) {
+				src = uniqueNonEmpty(m.SourceTables)
+				break
+			}
+		}
+	}
+	topicTable := target
+	if len(src) > 0 {
+		topicTable = src[0]
+	}
+	topic := s.prefix
+	if topic != "" {
+		topic = s.prefix + "." + s.schema + "." + topicTable
+	}
+	return cdc.BuildAlterMigratePlanOpts(targetDB, target, s.brokers, topic, s.mode, existing, cols, s.conc, offset, s.extra["message_schema_mode"], s.extra["env"], s.task.SourceDB, s.prefix)
 }
 
 func (h *CDCHandler) BatchAddTablePrecheck(c *gin.Context) {
@@ -637,6 +729,7 @@ func (h *CDCHandler) BatchAlterSchema(c *gin.Context) {
 	okN, skipN, failN := 0, 0, 0
 	var shared *store.Issue
 	needApproval := h.cdcApprovalRequired("alter_schema")
+	eligible := make([]*store.CDCTask, 0, len(parents))
 	for _, p := range parents {
 		synced := h.listOccupiedSourceTables(p)
 		kept := intersectFold(wanted, synced)
@@ -655,6 +748,36 @@ func (h *CDCHandler) BatchAlterSchema(c *gin.Context) {
 			items = append(items, item)
 			continue
 		}
+		eligible = append(eligible, p)
+	}
+	groups := groupAlterParentsByTarget(eligible, func(p *store.CDCTask) []string {
+		return alterParentTargetTables(raw, p.ID, alterItems)
+	})
+	for _, g := range groups {
+		p := g.Primary
+		item := gin.H{"parent_id": p.ID, "parent_name": p.Name}
+		memberItems := func(ok bool, msg string) {
+			for _, m := range g.Members {
+				mi := gin.H{"parent_id": m.ID, "parent_name": m.Name, "merged_into": p.ID}
+				if ok {
+					mi["skipped"] = true
+					mi["message"] = "与 " + p.Name + " 共用目标表，已合并到同一任务"
+					skipN++
+				} else {
+					mi["ok"] = false
+					mi["message"] = msg
+					failN++
+				}
+				items = append(items, mi)
+			}
+		}
+		if len(g.Members) > 0 {
+			ids := []string{p.ID}
+			for _, m := range g.Members {
+				ids = append(ids, m.ID)
+			}
+			item["shard_parent_ids"] = ids
+		}
 		child := base
 		child.ID = ""
 		child.IssueID = ""
@@ -663,6 +786,7 @@ func (h *CDCHandler) BatchAlterSchema(c *gin.Context) {
 		child.TargetID = p.TargetID
 		child.SourceDB = p.SourceDB
 		child.TargetDB = p.TargetDB
+		child.Description = mergeAlterShardDesc(base.Description, p.ID, g.Members)
 		if child.Name == "" || len(parents) > 1 {
 			child.Name = strings.TrimSpace(base.Name)
 			if child.Name == "" {
@@ -676,6 +800,7 @@ func (h *CDCHandler) BatchAlterSchema(c *gin.Context) {
 			item["message"] = err.Error()
 			failN++
 			items = append(items, item)
+			memberItems(false, err.Error())
 			continue
 		}
 		if needApproval && shared == nil {
@@ -685,6 +810,7 @@ func (h *CDCHandler) BatchAlterSchema(c *gin.Context) {
 				item["message"] = ierr.Error()
 				failN++
 				items = append(items, item)
+				memberItems(false, ierr.Error())
 				continue
 			}
 			shared = issue
@@ -695,12 +821,14 @@ func (h *CDCHandler) BatchAlterSchema(c *gin.Context) {
 			item["message"] = err.Error()
 			failN++
 			items = append(items, item)
+			memberItems(false, err.Error())
 			continue
 		}
 		item["ok"] = true
 		item["task"] = created
 		okN++
 		items = append(items, item)
+		memberItems(true, "")
 	}
 	issueID := ""
 	if shared != nil {

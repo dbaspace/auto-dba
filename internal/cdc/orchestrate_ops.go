@@ -2,6 +2,7 @@ package cdc
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"fmt"
 	"strings"
@@ -465,25 +466,80 @@ func (o *Orchestrator) applyAlterSchema(ctx context.Context, t *store.CDCTask) e
 			}
 		}
 	}
+	seenRL := map[string]struct{}{}
+	sqls = append(sqls, o.rebuildAlterRoutineLoads(ctx, db, t, targetDB, t.SourceDB, parent, items, extra, true, seenRL)...)
+	for _, sp := range parseAlterShardParents(extra) {
+		member, merr := o.Store.GetCDC(sp.ParentID)
+		if merr != nil || member == nil {
+			o.appendLog(t, "WARN", "starrocks", "分库父任务 "+sp.ParentID+" 不存在，跳过其 Routine Load")
+			continue
+		}
+		memberItems := items
+		if len(sp.Tables) > 0 {
+			memberItems = sp.Tables
+		}
+		sqls = append(sqls, o.rebuildAlterRoutineLoads(ctx, db, t, targetDB, member.SourceDB, member, memberItems, extra, false, seenRL)...)
+	}
+	extra["target_sql"] = strings.Join(sqls, "\n")
+	delete(extra, "error_step")
+	o.saveExtra(t, extra)
+	_ = o.Store.UpdateCDCStatus(t.ID, store.StatusRunning, t.ApprovalStatus)
+	return nil
+}
+
+type alterShardParent struct {
+	ParentID string            `json:"parent_id"`
+	SourceDB string            `json:"source_db"`
+	Tables   []alterSchemaItem `json:"tables"`
+}
+
+// parseAlterShardParents 与主父任务共用目标表、合并进本任务的分库父任务。
+func parseAlterShardParents(extra map[string]string) []alterShardParent {
+	raw := strings.TrimSpace(extra["alter_schema_shard_parents"])
+	if raw == "" {
+		return nil
+	}
+	var out []alterShardParent
+	if json.Unmarshal([]byte(raw), &out) != nil {
+		return nil
+	}
+	return out
+}
+
+// rebuildAlterRoutineLoads 补字段后按父任务的链路重建 Routine Load。主父任务沿用子任务继承的链路参数；
+// 合并进来的分库父任务只用它自己的链路参数。同名 Routine Load 只处理一次。
+func (o *Orchestrator) rebuildAlterRoutineLoads(ctx context.Context, db *sql.DB, t *store.CDCTask, targetDB, sourceDB string, parent *store.CDCTask, items []alterSchemaItem, extra map[string]string, useChildPipeline bool, seen map[string]struct{}) []string {
 	parentExtra := parseTaskExtra(parent.Description)
-	mode := defaultStr(extra["debezium_mode"], parentExtra["debezium_mode"])
+	childExtra := extra
+	if !useChildPipeline {
+		childExtra = map[string]string{}
+	}
+	mode := defaultStr(childExtra["debezium_mode"], defaultStr(parentExtra["debezium_mode"], extra["debezium_mode"]))
 	brokers := o.resolveKafkaBrokers(parentExtra)
 	if brokers == "" {
 		brokers = o.resolveKafkaBrokers(extra)
 	}
-	_, _, _, prefix := childPipelineNames(extra, parentExtra)
-	schema := defaultStr(parentExtra["source_schema"], defaultStr(extra["source_schema"], "public"))
+	_, _, _, prefix := childPipelineNames(childExtra, parentExtra)
+	schema := defaultStr(parentExtra["source_schema"], defaultStr(childExtra["source_schema"], "public"))
 	conc := extraAtoi(parentExtra["routine_load_parallelism"], 3)
+	schemaMode := defaultStr(childExtra["message_schema_mode"], defaultStr(parentExtra["message_schema_mode"], extra["message_schema_mode"]))
+	offset := defaultStr(extra["kafka_default_offsets"], "OFFSET_BEGINNING")
+	var sqls []string
 	for _, item := range items {
+		rlName := RoutineLoadNameFor(extra["env"], sourceDB, prefix, item.TargetTable)
+		if seen != nil {
+			key := strings.ToLower(rlName)
+			if _, dup := seen[key]; dup {
+				continue
+			}
+			seen[key] = struct{}{}
+		}
 		srCols, _ := ListSRColumns(ctx, db, targetDB, item.TargetTable)
 		topic := prefix
 		if topic != "" && len(item.SourceTables) > 0 {
 			topic = prefix + "." + schema + "." + item.SourceTables[0]
 		}
-		offset := defaultStr(extra["kafka_default_offsets"], "OFFSET_BEGINNING")
-		schemaMode := defaultStr(extra["message_schema_mode"], parentExtra["message_schema_mode"])
-		plan := BuildAlterMigratePlanOpts(targetDB, item.TargetTable, brokers, topic, mode, srCols, selectedAlterColumns(item.Columns), conc, offset, schemaMode, extra["env"], t.SourceDB, prefix)
-		rlName := RoutineLoadNameFor(extra["env"], t.SourceDB, prefix, item.TargetTable)
+		plan := BuildAlterMigratePlanOpts(targetDB, item.TargetTable, brokers, topic, mode, srCols, selectedAlterColumns(item.Columns), conc, offset, schemaMode, extra["env"], sourceDB, prefix)
 		action, err := ensureRoutineLoad(ctx, db, targetDB, rlName, plan["create_sql"], srCols)
 		if err != nil {
 			o.appendLog(t, "WARN", "starrocks", "Routine Load "+rlName+"："+err.Error())
@@ -501,11 +557,7 @@ func (o *Orchestrator) applyAlterSchema(ctx context.Context, t *store.CDCTask) e
 			}
 		}
 	}
-	extra["target_sql"] = strings.Join(sqls, "\n")
-	delete(extra, "error_step")
-	o.saveExtra(t, extra)
-	_ = o.Store.UpdateCDCStatus(t.ID, store.StatusRunning, t.ApprovalStatus)
-	return nil
+	return sqls
 }
 
 func (o *Orchestrator) applyDeleteTask(ctx context.Context, t *store.CDCTask) error {

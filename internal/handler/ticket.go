@@ -1640,6 +1640,7 @@ func (h *TicketHandler) syncCDCAfterIssue(it *store.Issue, issueStatus string) e
 		return nil
 	}
 	var last error
+	started := 0
 	for i := range list {
 		t := &list[i]
 		switch issueStatus {
@@ -1663,16 +1664,27 @@ func (h *TicketHandler) syncCDCAfterIssue(it *store.Issue, issueStatus string) e
 				last = err
 				continue
 			}
+			started++
 			if h.CDC != nil && (t.TaskType == "init" || t.TaskType == "add_table" || t.TaskType == "alter_schema" || t.TaskType == "remove_table" || t.TaskType == "delete_task") {
 				_ = h.Store.InsertCDCLog(&store.CDCSyncLog{
 					TaskID: t.ID, Level: "INFO", Step: "orchestrate",
 					Message: "approval passed, start execution",
 				})
 				ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
-				_ = h.CDC.Apply(ctx, t.ID, "")
+				err := h.CDC.Apply(ctx, t.ID, "")
 				cancel()
+				if err != nil {
+					last = err
+				}
 			}
 		}
+	}
+	// 任务已全部触发且执行没有报错时，工单不再停在「已通过」，避免待执行超时邮件。
+	if issueStatus == store.StatusApproved && started > 0 && last == nil {
+		if err := h.Store.UpdateIssueStatus(it.ID, store.StatusExecuted, ""); err != nil {
+			return err
+		}
+		it.Status = store.StatusExecuted
 	}
 	return last
 }

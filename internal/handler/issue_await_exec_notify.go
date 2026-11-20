@@ -3,6 +3,7 @@ package handler
 import (
 	"context"
 	"log"
+	"strings"
 	"time"
 
 	"auto-dba/internal/store"
@@ -54,6 +55,12 @@ func (h *TicketHandler) notifyStaleAwaitExecIssues(ctx context.Context, now time
 		if !store.ScheduledAtDueOrEmpty(it.ScheduledAt, now) {
 			continue
 		}
+		if h.cdcAwaitExecAlreadyStarted(it) {
+			if err := h.Store.MarkIssueAwaitStuckNotified(it.ID); err != nil {
+				log.Printf("await-exec stuck mark started %s: %v", it.ID, err)
+			}
+			continue
+		}
 		if err := h.Store.MarkIssueAwaitStuckNotified(it.ID); err != nil {
 			log.Printf("await-exec stuck mark %s: %v", it.ID, err)
 			continue
@@ -62,4 +69,29 @@ func (h *TicketHandler) notifyStaleAwaitExecIssues(ctx context.Context, now time
 		sent++
 	}
 	return sent, nil
+}
+
+// cdcAwaitExecAlreadyStarted 为真时 CDC 任务已经离开未启动状态，不再当作待执行。
+// 查不到任务或查询失败时返回 false，保留原有提醒。
+func (h *TicketHandler) cdcAwaitExecAlreadyStarted(it *store.Issue) bool {
+	if h == nil || h.Store == nil || it == nil || it.IssueType != store.IssueTypeCDC {
+		return false
+	}
+	list, err := h.Store.ListCDCByIssueID(it.ID)
+	if err != nil || len(list) == 0 {
+		return false
+	}
+	return cdcTasksAlreadyStarted(list)
+}
+
+func cdcTasksAlreadyStarted(tasks []store.CDCTask) bool {
+	for _, t := range tasks {
+		switch strings.TrimSpace(t.Status) {
+		case "", store.StatusPending, store.StatusRejected, store.StatusCanceled:
+			continue
+		default:
+			return true
+		}
+	}
+	return false
 }

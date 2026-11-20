@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { alterColumnSelectable, buildBatchAlterSchemaPlan, mergeAlterDiffItems } from './cdc'
+import { alterColumnSelectable, buildBatchAlterSchemaPlan, groupBatchAlterSchemaPlan, mergeAlterDiffItems, normSql } from './cdc'
 
 const col = (name: string, extra: Record<string, any> = {}) => ({ name, pg_type: 'int4', sr_type: 'INT', selected: true, ...extra })
 
@@ -40,6 +40,46 @@ describe('buildBatchAlterSchemaPlan', () => {
       diffByParent: {},
     })
     expect(rows[0].alter_tables[0].columns.map((c) => c.name)).toEqual(['a', 'b'])
+  })
+})
+
+describe('groupBatchAlterSchemaPlan', () => {
+  const shard = (id: string, db: string, target = 'sr1', tdb = 'db_supply') => ({
+    id,
+    name: db,
+    source_db: db,
+    target_instance_id: target,
+    target_db: tdb,
+    synced_tables: ['tbl_inout'],
+  })
+  const build = (parents: any[]) =>
+    buildBatchAlterSchemaPlan({
+      parents,
+      tables: ['tbl_inout'],
+      mappings: [{ target_table: 'tbl_inout', source_tables: ['tbl_inout'] }],
+      selected: [{ target_table: 'tbl_inout', columns_to_add: [col('a')] }],
+      diffByParent: {},
+    })
+
+  it('merges shard parents sharing one SR target into a single group', () => {
+    const groups = groupBatchAlterSchemaPlan(build([shard('p1', 'inv_1'), shard('p0', 'inv_0')]))
+    expect(groups).toHaveLength(1)
+    expect(groups[0].primary_parent_id).toBe('p1')
+    expect(groups[0].parent_ids).toEqual(['p1', 'p0'])
+    expect(groups[0].alter_tables).toHaveLength(1)
+    expect(groups[0].alter_tables[0].columns.map((c) => c.name)).toEqual(['a'])
+  })
+
+  it('keeps parents with different targets or missing target info apart', () => {
+    expect(groupBatchAlterSchemaPlan(build([shard('p1', 'a'), shard('p2', 'b', 'sr2')]))).toHaveLength(2)
+    expect(groupBatchAlterSchemaPlan(build([shard('p1', 'a', ''), shard('p2', 'b', '')]))).toHaveLength(2)
+  })
+})
+
+describe('normSql', () => {
+  it('ignores line ending and surrounding whitespace differences', () => {
+    expect(normSql('A;\r\nB;\n')).toBe(normSql('A;\nB;'))
+    expect(normSql('A;')).not.toBe(normSql('B;'))
   })
 })
 
