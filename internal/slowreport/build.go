@@ -50,7 +50,7 @@ func FireKey(spec, last string, now time.Time) (string, bool) {
 }
 
 func Resolve(db *store.DB, rule store.SlowReport) Scope {
-	picked, all, err := matchInstances(db, rule.EnvIDs, rule.TenantID, rule.InstanceIDs, true)
+	picked, all, err := matchInstances(db, rule.EnvIDs, rule.TenantID, rule.InstanceIDs, true, false)
 	if err != nil {
 		return Scope{Err: err.Error()}
 	}
@@ -104,6 +104,8 @@ type OptionInstance struct {
 	EnvName    string   `json:"env_name"`
 	TenantID   string   `json:"tenant_id"`
 	TenantName string   `json:"tenant_name"`
+	Address    string   `json:"address,omitempty"`
+	Granted    bool     `json:"granted,omitempty"`
 	Databases  []string `json:"databases"`
 }
 
@@ -112,7 +114,7 @@ func Options(db *store.DB, envIDs []string, tenantID string) ([]OptionInstance, 
 	if len(envKeys(nil, envIDs)) == 0 {
 		return []OptionInstance{}, nil
 	}
-	picked, _, err := matchInstances(db, envIDs, tenantID, nil, false)
+	picked, _, err := matchInstances(db, envIDs, tenantID, nil, false, true)
 	if err != nil {
 		return nil, err
 	}
@@ -185,15 +187,17 @@ func Options(db *store.DB, envIDs []string, tenantID string) ([]OptionInstance, 
 		if env == "" {
 			env = envName[strings.ToLower(it.EnvID)]
 		}
+		granted := strings.TrimSpace(tenantID) != "" && strings.TrimSpace(it.TenantID) != strings.TrimSpace(tenantID)
 		out = append(out, OptionInstance{
 			ID: it.ID, Name: it.Name, EnvID: it.EnvID, EnvName: env,
-			TenantID: it.TenantID, TenantName: tenantName[it.TenantID], Databases: list,
+			TenantID: it.TenantID, TenantName: tenantName[it.TenantID],
+			Address: instanceAddress(it), Granted: granted, Databases: list,
 		})
 	}
 	return out, nil
 }
 
-func matchInstances(db *store.DB, envIDs []string, tenantID string, instanceIDs []string, needCloud bool) (picked, all []store.Instance, err error) {
+func matchInstances(db *store.DB, envIDs []string, tenantID string, instanceIDs []string, needCloud, includeUnselectedGrants bool) (picked, all []store.Instance, err error) {
 	listed, err := db.ListInstances("", "")
 	if err != nil {
 		return nil, nil, err
@@ -216,6 +220,17 @@ func matchInstances(db *store.DB, envIDs []string, tenantID string, instanceIDs 
 		}
 	}
 	tenantID = strings.TrimSpace(tenantID)
+	granted := map[string]struct{}{}
+	if tenantID != "" {
+		ids, err := db.ListActiveTenantInstanceGrantIDs(tenantID)
+		if err != nil {
+			return nil, nil, err
+		}
+		for _, id := range ids {
+			granted[id] = struct{}{}
+		}
+	}
+	var owned, extra []store.Instance
 	for _, it := range all {
 		if needCloud && strings.TrimSpace(it.CloudInstanceID) == "" {
 			continue
@@ -223,17 +238,38 @@ func matchInstances(db *store.DB, envIDs []string, tenantID string, instanceIDs 
 		if len(wanted) > 0 && !instanceInEnv(it, wanted) {
 			continue
 		}
-		if tenantID != "" && it.TenantID != tenantID {
-			continue
-		}
 		if len(wantInst) > 0 {
 			if _, ok := wantInst[it.ID]; !ok {
 				continue
 			}
 		}
-		picked = append(picked, it)
+		if tenantID == "" || it.TenantID == tenantID {
+			owned = append(owned, it)
+			continue
+		}
+		if _, ok := granted[it.ID]; !ok {
+			continue
+		}
+		if len(wantInst) == 0 && !includeUnselectedGrants {
+			continue
+		}
+		extra = append(extra, it)
 	}
-	return picked, all, nil
+	return append(owned, extra...), all, nil
+}
+
+func instanceAddress(it store.Instance) string {
+	host := strings.TrimSpace(it.DomainName)
+	if host == "" {
+		host = strings.TrimSpace(it.Host)
+	}
+	if host == "" {
+		return ""
+	}
+	if it.Port > 0 {
+		return fmt.Sprintf("%s:%d", host, it.Port)
+	}
+	return host
 }
 
 func envKeys(envs []store.Environment, selected []string) map[string]struct{} {

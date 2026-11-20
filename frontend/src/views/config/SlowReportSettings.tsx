@@ -39,7 +39,18 @@ interface OptInst {
   id: string
   name: string
   env_name: string
+  tenant_name?: string
+  address?: string
+  granted?: boolean
   databases: string[]
+}
+
+function instanceLabel(i: OptInst) {
+  if (i.granted) {
+    const head = i.address ? `${i.name} (${i.address})` : i.name
+    return i.tenant_name ? `${head} · ${i.tenant_name}` : head
+  }
+  return i.env_name ? `${i.name} · ${i.env_name}` : i.name
 }
 
 interface PickOption {
@@ -216,7 +227,7 @@ export default function SlowReportSettings() {
   const dbOptions = useMemo(() => {
     const src = form.instance_ids.length
       ? optionInst.filter((i) => form.instance_ids.includes(i.id))
-      : optionInst
+      : optionInst.filter((i) => !i.granted)
     const names = new Set<string>()
     src.forEach((i) => (i.databases || []).forEach((n) => names.add(n)))
     return Array.from(names).sort()
@@ -321,14 +332,14 @@ export default function SlowReportSettings() {
             <Select allowClear value={form.tenant_id || undefined} onChange={(v) => patch({ tenant_id: v || '', instance_ids: [] })}
               options={tenants.map((t) => ({ value: t.id, label: t.name || t.code }))} />
           </Form.Item>
-          <Form.Item label="实例" extra={form.env_ids.length ? `当前可选 ${optionInst.length} 个实例。不选则包含这些实例。全选和反选只作用于过滤后的结果。` : '请先选择环境'}>
+          <Form.Item label="实例" extra={form.env_ids.length ? (form.tenant_id ? `当前可选 ${optionInst.length} 个实例。不选则只包含本业务线自己的实例，公共实例需勾选。全选和反选只作用于过滤后的结果。` : `当前可选 ${optionInst.length} 个实例。不选则包含这些实例。全选和反选只作用于过滤后的结果。`) : '请先选择环境'}>
             <FilterMultiSelect
               loading={optLoading}
               placeholder={form.env_ids.length ? '选择实例' : '请先选择环境'}
               notFoundContent={form.env_ids.length ? '没有匹配的实例' : '请先选择环境'}
               value={form.instance_ids}
               onChange={(v) => patch({ instance_ids: v })}
-              options={optionInst.map((i) => ({ value: i.id, label: i.env_name ? `${i.name} · ${i.env_name}` : i.name }))}
+              options={optionInst.map((i) => ({ value: i.id, label: instanceLabel(i) }))}
             />
           </Form.Item>
           <Form.Item label="库名" extra="随上面的实例列出已登记库和慢日志里出现过的库。多个环境共用同一云实例时必须填写。全选和反选只作用于过滤后的结果。">

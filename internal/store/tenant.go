@@ -671,6 +671,50 @@ func (d *DB) ListTenantGrantsFrom(tenantID string) ([]TenantGrant, error) {
 	return d.listTenantGrants(`from_tenant_id=?`, strings.TrimSpace(tenantID))
 }
 
+// ListActiveTenantInstanceGrantIDs 返回整实例授权给该租户、且未过期的实例。
+// 只认 to_user_id 为空的租户级授权，并且 from_tenant_id 仍是实例当前归属。
+func (d *DB) ListActiveTenantInstanceGrantIDs(toTenantID string) ([]string, error) {
+	toTenantID = strings.TrimSpace(toTenantID)
+	if toTenantID == "" {
+		return nil, nil
+	}
+	now := time.Now().UTC().Format(time.RFC3339)
+	rows, err := d.Query(`SELECT resource_id, from_tenant_id FROM tbl_tenant_grants
+		WHERE to_tenant_id=?
+		  AND COALESCE(to_user_id,'')=''
+		  AND resource_type='instance'
+		  AND (expires_at IS NULL OR expires_at='' OR expires_at > ?)`, toTenantID, now)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []string
+	seen := map[string]struct{}{}
+	for rows.Next() {
+		var resourceID, fromTenant string
+		if err := rows.Scan(&resourceID, &fromTenant); err != nil {
+			return nil, err
+		}
+		resourceID = strings.TrimSpace(resourceID)
+		if resourceID == "" {
+			continue
+		}
+		if _, ok := seen[resourceID]; ok {
+			continue
+		}
+		inst, err := d.GetInstance(resourceID)
+		if err != nil {
+			return nil, err
+		}
+		if inst == nil || strings.TrimSpace(fromTenant) != strings.TrimSpace(inst.TenantID) {
+			continue
+		}
+		seen[resourceID] = struct{}{}
+		out = append(out, resourceID)
+	}
+	return out, rows.Err()
+}
+
 func (d *DB) ListTenantGrantsTo(tenantID, userID string) ([]TenantGrant, error) {
 	tenantID = strings.TrimSpace(tenantID)
 	userID = strings.TrimSpace(userID)

@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"auto-dba/internal/jobreg"
+	"auto-dba/internal/store"
 )
 
 func TestFormatAndTables(t *testing.T) {
@@ -24,6 +25,18 @@ func TestFormatAndTables(t *testing.T) {
 	}
 	if RowsFromRaw(`{"Duration":1}`) != "—" {
 		t.Fatal("missing rows")
+	}
+}
+
+func TestInstanceAddress(t *testing.T) {
+	if got := instanceAddress(store.Instance{DomainName: "pg.us.restosuite.ai", Host: "10.0.0.1", Port: 5432}); got != "pg.us.restosuite.ai:5432" {
+		t.Fatal(got)
+	}
+	if got := instanceAddress(store.Instance{Host: "10.0.0.1", Port: 5432}); got != "10.0.0.1:5432" {
+		t.Fatal(got)
+	}
+	if got := instanceAddress(store.Instance{Name: "only-name"}); got != "" {
+		t.Fatal(got)
 	}
 }
 
