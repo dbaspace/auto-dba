@@ -1,6 +1,7 @@
 package cdc
 
 import (
+	"fmt"
 	"strings"
 	"testing"
 )
@@ -97,6 +98,20 @@ func TestRoutineLoadProbeNamesLegacyFallback(t *testing.T) {
 	add := routineLoadProbeNames("add_table", "test", "db_sc_inventory", "", "tbl_batch_adjust", false)
 	if len(add) != 1 || add[0] != "rl_tbl_batch_adjust" {
 		t.Fatalf("add=%v", add)
+	}
+}
+
+func TestRoutineLoadMissingNoJobFallsBack(t *testing.T) {
+	err := fmt.Errorf("Error 1064: Getting analyzing error. Detail message: There is no job named rl_test_db_sc_inventory_tbl_batch_adjust")
+	if !routineLoadMissing(err) {
+		t.Fatal("no job should be missing")
+	}
+	names := routineLoadProbeNames("init", "test", "db_sc_inventory", "", "tbl_batch_adjust", false)
+	if len(names) != 2 || names[1] != "rl_tbl_batch_adjust" {
+		t.Fatalf("fallback=%v", names)
+	}
+	if routineLoadMissing(fmt.Errorf("connection refused")) {
+		t.Fatal("connection error is not a missing job")
 	}
 }
 

@@ -548,8 +548,7 @@ func routineLoadProbeNames(taskType, env, sourceDB, topicPrefix, table string, s
 func lookupRoutineLoad(ctx context.Context, db *sql.DB, targetDB, name string) (state, reason string, found, missing bool, err error) {
 	rows, qerr := db.QueryContext(ctx, fmt.Sprintf("SHOW ROUTINE LOAD FOR `%s`.`%s`", targetDB, name))
 	if qerr != nil {
-		low := strings.ToLower(qerr.Error())
-		if strings.Contains(low, "not exist") || strings.Contains(low, "unknown") {
+		if routineLoadMissing(qerr) {
 			return "", "", false, true, nil
 		}
 		return "", "", false, false, qerr
@@ -579,12 +578,27 @@ func lookupRoutineLoad(ctx context.Context, db *sql.DB, targetDB, name string) (
 		}
 	}
 	if err = rows.Err(); err != nil {
+		if routineLoadMissing(err) {
+			return "", "", false, true, nil
+		}
 		return "", "", false, false, err
 	}
 	if !found {
 		return "", "", false, true, nil
 	}
 	return state, reason, true, false, nil
+}
+
+func routineLoadMissing(err error) bool {
+	if err == nil {
+		return false
+	}
+	low := strings.ToLower(err.Error())
+	return strings.Contains(low, "not exist") ||
+		strings.Contains(low, "does not exist") ||
+		strings.Contains(low, "not found") ||
+		strings.Contains(low, "no job") ||
+		strings.Contains(low, "unknown")
 }
 
 func indexFold(cols []string, name string) int {
