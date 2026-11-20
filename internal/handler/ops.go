@@ -348,7 +348,7 @@ func slimCDCDescriptionForList(desc string) string {
 		_ = normalizeCDCExtraArray(extra, key)
 	}
 	extra["list_table_counts"] = cdcListTableCounts(extra)
-	for _, key := range []string{"mappings", "tables", "table_map", "alter_schema_tables", "sql_overrides"} {
+	for _, key := range []string{"mappings", "tables", "table_map", "alter_schema_tables", "sql_overrides", "alter_schema_sql_override"} {
 		delete(extra, key)
 	}
 	text := desc
@@ -592,6 +592,9 @@ func (h *CDCHandler) prepareCDCCreate(c *gin.Context, t *store.CDCTask) error {
 		}
 		// 批量加表表单会带上第一个父任务的链路名；创建时一律改写为当前父任务的链路身份。
 		t.Description = overlayParentPipelineExtra(t.Description, parent.Description)
+		if t.TaskType == "alter_schema" {
+			t.Description = alterSchemaForParent(t.Description, parent.ID)
+		}
 		parentTask = parent
 	}
 	if t.Name == "" || t.SourceID == "" {

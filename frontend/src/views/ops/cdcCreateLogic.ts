@@ -165,7 +165,7 @@ export function emptyForm(infraDefaults: InfraDefaults = { ...CDC_INFRA_DEFAULTS
     auto_create_table: true,
     key_model: 'unique_key',
     alter_schema_exec_mode: 'sql_only',
-    kafka_default_offsets: 'OFFSET_BEGINNING',
+    kafka_default_offsets: 'OFFSET_END',
     alter_columns: '',
     alter_schema_tables: [],
     pg_column_ack: false,
@@ -339,6 +339,10 @@ export interface PayloadDeps {
   infraDefaults: InfraDefaults
   debeziumPreview: any
   sqlPreviews: SqlPreviewItem[]
+  /** 源表加列：每个父任务要补的表和字段 */
+  alterTablesByParent?: Record<string, any[]>
+  /** 源表加列：用户改过的迁移 SQL（按父任务） */
+  alterSqlOverrides?: Record<string, string>
 }
 
 export function extraPayload(deps: PayloadDeps): Record<string, any> {
@@ -421,8 +425,20 @@ export function extraPayload(deps: PayloadDeps): Record<string, any> {
     debezium_config: debeziumPreview?.config || undefined,
     alter_columns: selectedCols.map((c) => c.name).join(',') || form.alter_columns,
     alter_schema_tables: form.task_type === 'alter_schema' ? alterTables : undefined,
+    alter_schema_tables_by_parent:
+      form.task_type === 'alter_schema' && deps.alterTablesByParent && Object.keys(deps.alterTablesByParent).length
+        ? deps.alterTablesByParent
+        : undefined,
+    alter_schema_sql_overrides:
+      form.task_type === 'alter_schema' &&
+      form.alter_schema_exec_mode === 'auto' &&
+      deps.alterSqlOverrides &&
+      Object.keys(deps.alterSqlOverrides).length
+        ? deps.alterSqlOverrides
+        : undefined,
     alter_schema_exec_mode: form.alter_schema_exec_mode,
-    kafka_default_offsets: form.kafka_default_offsets,
+    // 位点选择只在源表加列出现；初始化 / 加表的 Routine Load 必须从头消费快照
+    kafka_default_offsets: form.task_type === 'alter_schema' ? form.kafka_default_offsets : 'OFFSET_BEGINNING',
     sql_overrides: Object.keys(overrides).length ? overrides : undefined,
     parent_ids: form.parent_ids,
   }

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
@@ -119,22 +120,23 @@ func (h *CDCHandler) SchemaDiff(c *gin.Context) {
 			out = append(out, item)
 			continue
 		}
-		pgCols := cdc.IntersectColumns(groups)
 		if len(wantCols) > 0 {
-			var filtered []cdc.ColumnInfo
-			for _, col := range pgCols {
-				if _, ok := wantCols[strings.ToLower(col.Name)]; ok {
-					filtered = append(filtered, col)
+			for gi, g := range groups {
+				var filtered []cdc.ColumnInfo
+				for _, col := range g {
+					if _, ok := wantCols[strings.ToLower(col.Name)]; ok {
+						filtered = append(filtered, col)
+					}
 				}
+				groups[gi] = filtered
 			}
-			pgCols = filtered
 		}
 		srNames, serr := srQuery(it.target)
 		if serr != nil {
 			item.Warnings = append(item.Warnings, serr.Error())
 			srNames = nil
 		}
-		item.ColumnsToAdd = cdc.DiffPGMinusSR(pgCols, srNames)
+		item.ColumnsToAdd = cdc.DiffShardColumns(it.sources, groups, srNames)
 		out = append(out, item)
 	}
 	c.JSON(http.StatusOK, gin.H{"ok": true, "data": gin.H{"init_task_id": init.ID, "items": out}})
@@ -150,8 +152,9 @@ func (h *CDCHandler) SchemaMigrateSQL(c *gin.Context) {
 		TargetTable         string `json:"target_table"`
 		KafkaDefaultOffsets string `json:"kafka_default_offsets"`
 		Items               []struct {
-			TargetTable string                 `json:"target_table"`
-			Columns     []cdc.SchemaDiffColumn `json:"columns"`
+			TargetTable  string                 `json:"target_table"`
+			SourceTables []string               `json:"source_tables"`
+			Columns      []cdc.SchemaDiffColumn `json:"columns"`
 		} `json:"items"`
 		Columns []cdc.SchemaDiffColumn `json:"columns"`
 	}
@@ -169,27 +172,80 @@ func (h *CDCHandler) SchemaMigrateSQL(c *gin.Context) {
 		schema = "public"
 	}
 	conc := 3
+	if n, err := strconv.Atoi(strings.TrimSpace(extra["routine_load_parallelism"])); err == nil && n > 0 {
+		conc = n
+	}
+	maps := cdc.ParseMappingsJSON(extra["mappings"])
+
+	// 重建 Routine Load 的列清单要包含目标表已有列，连不上目标端时只能按新增列生成并提示。
+	ctx, cancel := context.WithTimeout(c.Request.Context(), 20*time.Second)
+	defer cancel()
+	var srCols func(target string) ([]string, error)
+	srWarn := ""
+	if init.TargetID != "" && targetDB != "" {
+		if tgt, _ := resolveTaskInstance(h.Store, c, init, init.TargetID); tgt != nil {
+			if db, oerr := dbmig.OpenInstance(ctx, tgt, h.Secret, targetDB); oerr == nil {
+				defer db.Close()
+				srCols = func(target string) ([]string, error) { return cdc.ListSRColumns(ctx, db, targetDB, target) }
+			} else {
+				srWarn = "目标端 StarRocks 暂不可用，Routine Load 列清单只含新增列，执行前请核对：" + oerr.Error()
+			}
+		}
+	} else {
+		srWarn = "未配置目标端，Routine Load 列清单只含新增列，执行前请核对"
+	}
+
 	type migrateItem struct {
-		TargetTable    string            `json:"target_table"`
-		ExecutionOrder []string          `json:"execution_order"`
-		SQLs           map[string]string `json:"sqls"`
+		TargetTable     string            `json:"target_table"`
+		RoutineLoadName string            `json:"routine_load_name,omitempty"`
+		ExecutionOrder  []string          `json:"execution_order"`
+		SQLs            map[string]string `json:"sqls"`
+		Warnings        []string          `json:"warnings,omitempty"`
 	}
 	var items []migrateItem
 	var sqls []string
-	buildOne := func(target string, cols []cdc.SchemaDiffColumn) {
+	buildOne := func(target string, sources []string, cols []cdc.SchemaDiffColumn) {
 		if strings.TrimSpace(target) == "" {
 			return
 		}
+		var warns []string
+		if srWarn != "" {
+			warns = append(warns, srWarn)
+		}
+		var existing []string
+		if srCols != nil {
+			got, serr := srCols(target)
+			if serr != nil {
+				warns = append(warns, "读取目标表列失败："+serr.Error())
+			} else {
+				existing = got
+			}
+		}
+		src := uniqueNonEmpty(sources)
+		if len(src) == 0 {
+			for _, m := range maps {
+				if strings.EqualFold(m.TargetTable, target) {
+					src = uniqueNonEmpty(m.SourceTables)
+					break
+				}
+			}
+		}
+		topicTable := target
+		if len(src) > 0 {
+			topicTable = src[0]
+		}
 		topic := prefix
 		if topic != "" {
-			topic = prefix + "." + schema + "." + target
+			topic = prefix + "." + schema + "." + topicTable
 		}
 		offset := firstNonEmpty(req.KafkaDefaultOffsets, extra["kafka_default_offsets"], "OFFSET_BEGINNING")
-		plan := cdc.BuildAlterMigratePlanOpts(targetDB, target, brokers, topic, mode, nil, cols, conc, offset, extra["message_schema_mode"], extra["env"], init.SourceDB, prefix)
+		plan := cdc.BuildAlterMigratePlanOpts(targetDB, target, brokers, topic, mode, existing, cols, conc, offset, extra["message_schema_mode"], extra["env"], init.SourceDB, prefix)
 		items = append(items, migrateItem{
-			TargetTable:    target,
-			ExecutionOrder: []string{"pause", "stop", "alter", "create"},
-			SQLs:           plan,
+			TargetTable:     target,
+			RoutineLoadName: cdc.RoutineLoadNameFor(extra["env"], init.SourceDB, prefix, target),
+			ExecutionOrder:  []string{"pause", "stop", "alter", "create"},
+			SQLs:            plan,
+			Warnings:        warns,
 		})
 		for _, k := range []string{"pause_sql", "stop_sql", "alter_sql", "create_sql"} {
 			if plan[k] != "" {
@@ -199,10 +255,10 @@ func (h *CDCHandler) SchemaMigrateSQL(c *gin.Context) {
 	}
 	if len(req.Items) > 0 {
 		for _, it := range req.Items {
-			buildOne(it.TargetTable, it.Columns)
+			buildOne(it.TargetTable, it.SourceTables, it.Columns)
 		}
 	} else if req.TargetTable != "" {
-		buildOne(req.TargetTable, req.Columns)
+		buildOne(req.TargetTable, nil, req.Columns)
 	}
 	c.JSON(http.StatusOK, gin.H{"ok": true, "data": gin.H{"init_task_id": init.ID, "sql": strings.Join(sqls, "\n"), "items": items}})
 }
@@ -588,6 +644,13 @@ func (h *CDCHandler) BatchAlterSchema(c *gin.Context) {
 		if len(kept) == 0 {
 			item["skipped"] = true
 			item["message"] = "该任务没有匹配的目标表"
+			skipN++
+			items = append(items, item)
+			continue
+		}
+		if !alterSchemaParentHasColumns(raw, p.ID) {
+			item["skipped"] = true
+			item["message"] = "目标 StarRocks 表已包含所选字段"
 			skipN++
 			items = append(items, item)
 			continue

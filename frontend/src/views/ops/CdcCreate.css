@@ -273,6 +273,22 @@
 .mb-sm {
   margin-bottom: 6px;
 }
+.alter-plan-summary {
+  margin-top: 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.alter-sql-steps {
+  margin: 4px 0 8px;
+  padding-left: 20px;
+  font-size: 12px;
+}
+.alter-sql-actions {
+  display: flex;
+  gap: 8px;
+  margin-top: 8px;
+}
 .tbl-bar {
   display: flex;
   align-items: center;

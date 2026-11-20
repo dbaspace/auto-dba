@@ -1202,6 +1202,157 @@ export function buildBatchAddTablePlan(opts: {
   })
 }
 
+export type AlterDiffItem = {
+  target_table: string
+  source_tables?: string[]
+  columns_to_add?: any[]
+  warnings?: string[]
+  error?: string
+}
+
+/** 分表组里只有部分源表有的列不能补，需先在 PG 补齐。 */
+export function alterColumnSelectable(c: any): boolean {
+  const total = Number(c?.shard_total_count || 0)
+  return total <= 1 || Number(c?.shard_present_count || 0) >= total
+}
+
+/** 多个父任务的差异字段按目标表、列名合并；分表一致性取最差的一份。 */
+export function mergeAlterDiffItems(lists: AlterDiffItem[][]): AlterDiffItem[] {
+  const out: AlterDiffItem[] = []
+  const byTable = new Map<string, AlterDiffItem>()
+  for (const list of lists) {
+    for (const it of list || []) {
+      const key = String(it.target_table || '').toLowerCase()
+      if (!key) continue
+      let cur = byTable.get(key)
+      if (!cur) {
+        cur = { ...it, columns_to_add: [...(it.columns_to_add || [])] }
+        byTable.set(key, cur)
+        out.push(cur)
+        continue
+      }
+      if (!cur.error && it.error && !(cur.columns_to_add || []).length) cur.error = it.error
+      const cols = cur.columns_to_add || []
+      for (const c of it.columns_to_add || []) {
+        const i = cols.findIndex((x: any) => String(x.name).toLowerCase() === String(c.name).toLowerCase())
+        if (i < 0) cols.push({ ...c })
+        else if (!alterColumnSelectable(c) && alterColumnSelectable(cols[i])) cols[i] = { ...cols[i], ...pickShard(c), selected: false }
+      }
+      cur.columns_to_add = cols
+    }
+  }
+  return out
+}
+
+function pickShard(c: any) {
+  return {
+    shard_present_count: c.shard_present_count,
+    shard_total_count: c.shard_total_count,
+    shard_missing_tables: c.shard_missing_tables,
+  }
+}
+
+export type BatchAlterSchemaPlanRow = {
+  parent_id: string
+  parent_name: string
+  source_db: string
+  child_name: string
+  /** 有待补字段的目标表 */
+  tables_to_alter: string[]
+  /** 表.列 */
+  columns_to_add: string[]
+  /** 目标 SR 已包含所选字段 */
+  no_diff_tables: string[]
+  /** 该父任务未同步的表 */
+  not_synced_tables: string[]
+  skipped: boolean
+  publication_name: string
+  connector_name: string
+  slot_name: string
+  /** 提交给该父任务的 alter_schema_tables */
+  alter_tables: { target_table: string; source_tables: string[]; columns: any[] }[]
+}
+
+/**
+ * 源表加列确认页：按父任务计算要补的差异字段。
+ * 父任务已同步该表、并且它的目标 SR 表缺所选字段时才补；SR 已齐或未同步的表跳过。
+ * 某个父任务没有对比结果（未加载或对比失败）时按所选字段处理，执行时后端会再按 SR 实际列核对。
+ */
+export function buildBatchAlterSchemaPlan(opts: {
+  parents: any[]
+  tables: string[]
+  baseName?: string
+  mappings: any[]
+  selected: AlterDiffItem[]
+  diffByParent: Record<string, AlterDiffItem[] | undefined>
+}): BatchAlterSchemaPlanRow[] {
+  const tables = (opts.tables || []).map((t) => String(t || '').trim()).filter(Boolean)
+  const base = String(opts.baseName || '').trim()
+  const multi = (opts.parents || []).length > 1
+  const pickedCols = (target: string) => {
+    const it = (opts.selected || []).find((x) => String(x.target_table).toLowerCase() === target.toLowerCase())
+    return (it?.columns_to_add || []).filter((c: any) => c.selected && alterColumnSelectable(c))
+  }
+  const sourcesOf = (target: string): string[] => {
+    const m = (opts.mappings || []).find((x: any) => String(x.target_table || '').toLowerCase() === target.toLowerCase())
+    return m?.source_tables?.length ? m.source_tables.map(String) : [target]
+  }
+  return (opts.parents || []).map((p) => {
+    const synced = Array.isArray(p?.synced_tables) ? p.synced_tables.map(String) : parentTablesOf(p)
+    const syncedSet = new Set(synced.map((t: string) => bareTableKey(t)))
+    const diff = opts.diffByParent?.[String(p.id)]
+    const tablesToAlter: string[] = []
+    const noDiff: string[] = []
+    const notSynced: string[] = []
+    const columns: string[] = []
+    const alterTables: BatchAlterSchemaPlanRow['alter_tables'] = []
+    for (const t of tables) {
+      const sources = sourcesOf(t)
+      const isSynced =
+        !syncedSet.size || syncedSet.has(bareTableKey(t)) || sources.some((s) => syncedSet.has(bareTableKey(s)))
+      if (!isSynced) {
+        notSynced.push(t)
+        continue
+      }
+      let cols = pickedCols(t)
+      const item = diff?.find((x) => String(x.target_table).toLowerCase() === t.toLowerCase())
+      if (item && !item.error) {
+        const missing = new Set((item.columns_to_add || []).map((c: any) => String(c.name).toLowerCase()))
+        cols = cols.filter((c: any) => missing.has(String(c.name).toLowerCase()))
+      }
+      if (!cols.length) {
+        noDiff.push(t)
+        continue
+      }
+      tablesToAlter.push(t)
+      for (const c of cols) columns.push(`${t}.${c.name}`)
+      alterTables.push({
+        target_table: t,
+        source_tables: sources,
+        columns: cols.map((c: any) => ({ name: c.name, pg_type: c.pg_type, sr_type: c.sr_type, selected: true })),
+      })
+    }
+    let childName = base || `${p.name || p.id}_加列`
+    if (multi) childName = base ? `${base}_${p.name || p.id}` : `${p.name || p.id}_加列`
+    const extra = decodeCdcExtra(p?.description).extra
+    return {
+      parent_id: String(p.id || ''),
+      parent_name: String(p.name || p.id || ''),
+      source_db: String(p.source_db || ''),
+      child_name: childName,
+      tables_to_alter: tablesToAlter,
+      columns_to_add: columns,
+      no_diff_tables: noDiff,
+      not_synced_tables: notSynced,
+      skipped: columns.length === 0,
+      publication_name: String(extra.publication_name || '').trim(),
+      connector_name: String(extra.connector_name || '').trim(),
+      slot_name: String(extra.slot_name || '').trim(),
+      alter_tables: alterTables,
+    }
+  })
+}
+
 export function pgTypeToStarRocksType(col: any): string {
   const dt = String(col?.data_type || col?.udt_name || '').toLowerCase()
   if (dt.includes('int8') || dt.includes('bigint')) return 'BIGINT'

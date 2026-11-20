@@ -13,6 +13,24 @@ type ColumnInfo struct {
 	IsNullable   *bool  `json:"is_nullable"`
 	IsPrimaryKey bool   `json:"is_primary_key"`
 	Comment      string `json:"comment"`
+	Precision    int    `json:"num_precision,omitempty"`
+	Scale        int    `json:"num_scale,omitempty"`
+	CharMaxLen   int    `json:"char_max_len,omitempty"`
+}
+
+// applyTypmod 按 pg_attribute.atttypmod 解出 numeric 精度和 varchar 长度。
+func (c *ColumnInfo) applyTypmod(typmod int) {
+	if typmod < 4 {
+		return
+	}
+	switch strings.ToLower(c.DataType) {
+	case "numeric", "decimal":
+		v := typmod - 4
+		c.Precision = (v >> 16) & 0xffff
+		c.Scale = v & 0xffff
+	case "varchar", "bpchar", "character varying", "character":
+		c.CharMaxLen = typmod - 4
+	}
 }
 
 func SplitSchemaTable(schema, table string) (string, string) {
@@ -104,7 +122,7 @@ func listPGColumnsSchema(ctx context.Context, db *sql.DB, schema string, tables 
 		}
 		in := strings.Join(ph, ",")
 		rows, err := db.QueryContext(ctx, `
-			SELECT c.relname, a.attname, COALESCE(t.typname, ''), NOT a.attnotnull, COALESCE(d.description, '')
+			SELECT c.relname, a.attname, COALESCE(t.typname, ''), NOT a.attnotnull, COALESCE(d.description, ''), a.atttypmod
 			FROM pg_catalog.pg_class c
 			JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
 			JOIN pg_catalog.pg_attribute a ON a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped
@@ -119,11 +137,13 @@ func listPGColumnsSchema(ctx context.Context, db *sql.DB, schema string, tables 
 			var rel string
 			var c ColumnInfo
 			var nullable bool
-			if err := rows.Scan(&rel, &c.Name, &c.DataType, &nullable, &c.Comment); err != nil {
+			var typmod int
+			if err := rows.Scan(&rel, &c.Name, &c.DataType, &nullable, &c.Comment, &typmod); err != nil {
 				rows.Close()
 				return nil, err
 			}
 			c.IsNullable = &nullable
+			c.applyTypmod(typmod)
 			out[rel] = append(out[rel], c)
 		}
 		if err := rows.Err(); err != nil {

@@ -412,6 +412,24 @@ func (o *Orchestrator) applyAlterSchema(ctx context.Context, t *store.CDCTask) e
 	}
 	defer db.Close()
 	_ = o.Store.UpdateCDCStatus(t.ID, store.StatusRunning, t.ApprovalStatus)
+	if override := strings.TrimSpace(extra["alter_schema_sql_override"]); override != "" {
+		o.appendLog(t, "INFO", "starrocks", "按提交时修改过的迁移 SQL 执行")
+		done, err := execAlterOverride(ctx, db, targetDB, override, func(level, msg string) {
+			o.appendLog(t, level, "starrocks", msg)
+		})
+		extra["target_sql"] = strings.Join(done, "\n")
+		if err != nil {
+			extra["error_step"] = "starrocks"
+			o.appendLog(t, "ERROR", "starrocks", err.Error())
+			o.saveExtra(t, extra)
+			_ = o.Store.UpdateCDCStatus(t.ID, store.StatusFailed, t.ApprovalStatus)
+			return err
+		}
+		delete(extra, "error_step")
+		o.saveExtra(t, extra)
+		_ = o.Store.UpdateCDCStatus(t.ID, store.StatusRunning, t.ApprovalStatus)
+		return nil
+	}
 	var sqls []string
 	for _, item := range items {
 		cols := selectedAlterColumns(item.Columns)

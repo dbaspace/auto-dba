@@ -7,6 +7,7 @@ import { useAppDispatch, useAppSelector } from '../../store'
 import { closeTab, openTab, tabKey } from '../../store/tabsSlice'
 import {
   Alert,
+  AutoComplete,
   Button,
   Card,
   Checkbox,
@@ -69,6 +70,10 @@ import {
   positiveInt,
   resolveEffectivePartitionColumn,
   buildBatchAddTablePlan,
+  buildBatchAlterSchemaPlan,
+  mergeAlterDiffItems,
+  alterColumnSelectable,
+  type AlterDiffItem,
   summarizeOccupancy,
   nextAddTableParentIds,
   resolveSourceScope,
@@ -112,6 +117,58 @@ import type { CdcForm, CdcMapping, InfraDefaults, PrecheckCheck, SqlPreviewItem 
 
 const dpDefaults = CDC_DYNAMIC_PARTITION_DEFAULTS
 const SHARD_DB_PREVIEW = 12
+
+const SR_TYPE_PRESETS = [
+  'BIGINT',
+  'INT',
+  'SMALLINT',
+  'BOOLEAN',
+  'DOUBLE',
+  'FLOAT',
+  'DECIMAL(38,10)',
+  'DATETIME',
+  'DATE',
+  'STRING',
+  'VARCHAR(255)',
+  'VARCHAR(65533)',
+  'VARBINARY',
+  'JSON',
+]
+
+const MIGRATE_STEP_LABELS: Record<string, string> = {
+  pause: '暂停 Routine Load',
+  stop: '停止 Routine Load',
+  alter: 'ALTER TABLE 新增列',
+  create: '重建 Routine Load',
+}
+
+/** 源表加列：单个父任务的迁移 SQL（generated 为系统生成，sql 为当前编辑内容） */
+type MigrateSqlState = {
+  generated: string
+  sql: string
+  items: any[]
+  error?: string
+}
+
+async function mapLimit<T, R>(list: T[], limit: number, fn: (x: T) => Promise<R>): Promise<R[]> {
+  const out: R[] = new Array(list.length)
+  let next = 0
+  const worker = async () => {
+    while (next < list.length) {
+      const i = next++
+      out[i] = await fn(list[i])
+    }
+  }
+  await Promise.all(Array.from({ length: Math.min(limit, list.length) }, worker))
+  return out
+}
+
+function copyText(text: string, label: string) {
+  void navigator.clipboard?.writeText(text).then(
+    () => message.success(`已复制${label}`),
+    () => message.error('复制失败'),
+  )
+}
 
 function catalogEnvOptions(envs: any[]) {
   return (envs || [])
@@ -280,7 +337,9 @@ export default function CdcCreate() {
   const [diffLoading, setDiffLoading] = useState(false)
   const [diffWarning, setDiffWarning] = useState('')
   const [alterDiffItems, setAlterDiffItems] = useState<any[]>([])
-  const [migrateSQL, setMigrateSQL] = useState('')
+  const [alterDiffByParent, setAlterDiffByParent] = useState<Record<string, AlterDiffItem[]>>({})
+  const [migrateByParent, setMigrateByParent] = useState<Record<string, MigrateSqlState>>({})
+  const [migrateLoading, setMigrateLoading] = useState(false)
 
   const [infraDefaults, setInfraDefaults] = useState<InfraDefaults>({ ...CDC_INFRA_DEFAULTS })
   const [form, setForm] = useState<CdcForm>(() => emptyForm())
@@ -309,6 +368,8 @@ export default function CdcCreate() {
   parentMappingRowsRef.current = parentMappingRows
   const alterDiffItemsRef = useRef(alterDiffItems)
   alterDiffItemsRef.current = alterDiffItems
+  const migrateByParentRef = useRef(migrateByParent)
+  migrateByParentRef.current = migrateByParent
   const infraDefaultsRef = useRef(infraDefaults)
   infraDefaultsRef.current = infraDefaults
   const precheckOkRef = useRef(precheckOk)
@@ -391,7 +452,7 @@ export default function CdcCreate() {
   }, [form.task_type, form.parent_ids, form.parent_id])
 
   const batchAddTablePlan = useMemo(() => {
-    if (form.task_type !== 'add_table' && form.task_type !== 'alter_schema') return []
+    if (form.task_type !== 'add_table') return []
     if (selectedParents.length <= 1) return []
     return buildBatchAddTablePlan({
       parents: selectedParents.map((p) => ({
@@ -479,6 +540,26 @@ export default function CdcCreate() {
     }
     return rows
   }, [alterDiffItems, form.tables])
+
+  // 源表加列：按父任务计算要补的差异字段（单个父任务也算，供迁移 SQL 和提交使用）
+  const alterPlan = useMemo(() => {
+    if (form.task_type !== 'alter_schema' || !selectedParents.length) return []
+    return buildBatchAlterSchemaPlan({
+      parents: selectedParents.map((p) => ({ ...p, synced_tables: syncedByParent[p.id] || parentTablesOf(p) })),
+      tables: form.tables,
+      baseName: form.name,
+      mappings: parentMappings,
+      selected: alterDiffItems,
+      diffByParent: alterDiffByParent,
+    })
+  }, [form.task_type, form.tables, form.name, selectedParents, syncedByParent, parentMappings, alterDiffItems, alterDiffByParent])
+  const alterPlanRef = useRef(alterPlan)
+  alterPlanRef.current = alterPlan
+  const alterPlanAllSkipped = alterPlan.length > 0 && alterPlan.every((r) => r.skipped)
+  const alterPlanCreateCount = alterPlan.filter((r) => !r.skipped).length
+  const alterPlanSkipCount = alterPlan.length - alterPlanCreateCount
+  const alterPlanTableCount = new Set(alterPlan.flatMap((r) => r.tables_to_alter)).size
+  const alterPlanColumnCount = alterPlan.reduce((n, r) => n + r.columns_to_add.length, 0)
 
   const parentCandidates = useMemo(() => {
     // 服务端已按 env/q 过滤时仍做本地兜底（status / add_table 仅 running）
@@ -597,6 +678,18 @@ export default function CdcCreate() {
       infraDefaults: infraDefaultsRef.current,
       debeziumPreview: debeziumPreviewRef.current,
       sqlPreviews: sqlPreviewsRef.current,
+      alterTablesByParent:
+        formRef.current.task_type === 'alter_schema'
+          ? Object.fromEntries(alterPlanRef.current.map((r) => [r.parent_id, r.alter_tables]))
+          : undefined,
+      alterSqlOverrides:
+        formRef.current.task_type === 'alter_schema'
+          ? Object.fromEntries(
+              Object.entries(migrateByParentRef.current)
+                .filter(([, v]) => v.sql.trim() && v.sql !== v.generated)
+                .map(([k, v]) => [k, v.sql]),
+            )
+          : undefined,
     }
   }
   function extraPayloadNow() {
@@ -863,8 +956,9 @@ export default function CdcCreate() {
     setDebeziumPreview(null)
     setMappings([])
     setAlterDiffItems([])
+    setAlterDiffByParent({})
     setDiffWarning('')
-    setMigrateSQL('')
+    setMigrateByParent({})
   }
 
   // ---- 环境/实例/库/表加载 ----
@@ -1401,6 +1495,7 @@ export default function CdcCreate() {
     const name = m.target_table
     const set = new Set(form.tables)
     if (set.has(name)) set.delete(name)
+    else if (alterMapDisabled(name)) return
     else set.add(name)
     patchForm({ tables: [...set] })
     formRef.current = { ...formRef.current, tables: [...set] }
@@ -1411,27 +1506,52 @@ export default function CdcCreate() {
     const maps = parentMappings.filter((m: any) => String(m.target_table || '').trim())
     if (!f.parent_id || !maps.length) {
       setAlterDiffItems([])
+      setAlterDiffByParent({})
       setDiffWarning('')
       return
     }
+    // 代表任务按映射给出源表；其它父任务只给目标表，由后端按各自映射找源表
+    const others = (f.parent_ids || []).filter((id) => id && id !== f.parent_id)
+    const nameOf = (id: string) => parentTasksRef.current.find((t) => t.id === id)?.name || id
     setDiffLoading(true)
     try {
-      const { data } = await api.post(`/cdc-sync/tasks/${f.parent_id}/schema-diff`, {
-        items: maps.map((m: any) => ({
-          target_table: m.target_table,
-          source_tables: m.source_tables?.length ? m.source_tables : [m.target_table],
-        })),
+      const results = await mapLimit([f.parent_id, ...others], 4, async (pid) => {
+        const body =
+          pid === f.parent_id
+            ? {
+                items: maps.map((m: any) => ({
+                  target_table: m.target_table,
+                  source_tables: m.source_tables?.length ? m.source_tables : [m.target_table],
+                })),
+              }
+            : { items: maps.map((m: any) => ({ target_table: m.target_table })) }
+        try {
+          const { data } = await api.post(`/cdc-sync/tasks/${pid}/schema-diff`, body, { timeout: 60000 })
+          return { pid, items: (data.data?.items || []) as AlterDiffItem[], error: '' }
+        } catch (e: any) {
+          return { pid, items: [] as AlterDiffItem[], error: e?.response?.data?.message || '列对比失败' }
+        }
       })
-      const items = data.data?.items || []
       const warns: string[] = []
-      for (const row of items) {
-        for (const w of row.warnings || []) warns.push(w)
-        if (row.error) warns.push(`${row.target_table || ''} ${row.error}`.trim())
+      const byParent: Record<string, AlterDiffItem[]> = {}
+      for (const r of results) {
+        const prefix = r.pid === f.parent_id ? '' : `${nameOf(r.pid)}：`
+        if (r.error) {
+          warns.push(prefix + r.error)
+          continue
+        }
+        byParent[r.pid] = r.items
+        for (const row of r.items) {
+          for (const w of row.warnings || []) warns.push(prefix + w)
+          if (row.error) warns.push(`${prefix}${row.target_table || ''} ${row.error}`.trim())
+        }
       }
-      setAlterDiffItems(items)
+      if (results[0]?.error) throw new Error(results[0].error)
+      setAlterDiffByParent(byParent)
+      setAlterDiffItems(mergeAlterDiffItems(results.map((r) => byParent[r.pid] || [])))
       setDiffWarning([...new Set(warns)].filter(Boolean).join('；'))
     } catch (e: any) {
-      setDiffWarning(e?.response?.data?.message || '列对比失败')
+      setDiffWarning(e?.response?.data?.message || e?.message || '列对比失败')
     } finally {
       setDiffLoading(false)
     }
@@ -1442,7 +1562,15 @@ export default function CdcCreate() {
     if (form.task_type !== 'alter_schema' || step !== 1 || !form.parent_id) return
     void loadSchemaDiff()
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [form.task_type, step, form.parent_id, alterMapSig])
+  }, [form.task_type, step, form.parent_id, form.parent_ids.join(','), alterMapSig])
+
+  /** 无差异字段或对比失败的目标表不能勾选（已勾选的仍可取消） */
+  function alterMapDisabled(targetTable: string) {
+    if (form.tables.includes(targetTable)) return false
+    const it = alterDiffItems.find((row) => row.target_table === targetTable)
+    if (!it) return false
+    return !!it.error || !(it.columns_to_add || []).length
+  }
 
   function alterMapHint(targetTable: string) {
     const it = alterDiffItems.find((row) => row.target_table === targetTable)
@@ -1484,13 +1612,17 @@ export default function CdcCreate() {
   }
 
   function toggleAlterDiffRow(target_table: string, name: string, selected: boolean) {
+    updateAlterDiffRow(target_table, name, { selected })
+  }
+
+  function updateAlterDiffRow(target_table: string, name: string, patch: Record<string, any>) {
     setAlterDiffItems((prev) =>
       prev.map((it) =>
         it.target_table === target_table
           ? {
               ...it,
               columns_to_add: (it.columns_to_add || []).map((c: any) =>
-                c.name === name ? { ...c, selected } : c,
+                c.name === name ? { ...c, ...patch } : c,
               ),
             }
           : it,
@@ -1761,8 +1893,8 @@ export default function CdcCreate() {
         if (!selected.has(it.target_table)) continue
         for (const c of it.columns_to_add || []) rows.push(c)
       }
-      if (!rows.some((c) => c.selected)) {
-        message.warning('请至少勾选一列待加列')
+      if (!rows.some((c) => c.selected && alterColumnSelectable(c))) {
+        message.warning('请至少勾选一个待补字段')
         return
       }
     }
@@ -1795,26 +1927,40 @@ export default function CdcCreate() {
     }
   }
 
+  /** 每个父任务只按它自己缺的字段生成迁移 SQL；没有差异的父任务不生成 */
   async function loadAlterMigrateSQL() {
     const f = formRef.current
-    if (!f.parent_id || !f.tables.length) {
-      setMigrateSQL('')
+    const rows = alterPlanRef.current.filter((r) => !r.skipped)
+    if (!f.parent_id || !f.tables.length || !rows.length) {
+      setMigrateByParent({})
       return
     }
+    setMigrateLoading(true)
     try {
-      const rows: any[] = []
-      for (const it of alterDiffItemsRef.current) for (const c of it.columns_to_add || []) rows.push({ ...c, target_table: it.target_table })
-      const { data } = await api.post(`/cdc-sync/tasks/${f.parent_id}/schema-migrate-sql`, {
-        kafka_default_offsets: f.kafka_default_offsets,
-        items: f.tables.map((tgt) => ({
-          target_table: tgt,
-          columns: rows.filter((c) => c.selected && c.target_table === tgt),
-        })),
+      const results = await mapLimit(rows, 4, async (r) => {
+        try {
+          const { data } = await api.post(
+            `/cdc-sync/tasks/${r.parent_id}/schema-migrate-sql`,
+            { kafka_default_offsets: f.kafka_default_offsets, items: r.alter_tables },
+            { timeout: 60000 },
+          )
+          const sql = String(data.data?.sql || '')
+          return [r.parent_id, { generated: sql, sql, items: data.data?.items || [] }] as const
+        } catch (e: any) {
+          return [
+            r.parent_id,
+            { generated: '', sql: '', items: [], error: e?.response?.data?.message || 'SQL 生成失败' },
+          ] as const
+        }
       })
-      setMigrateSQL(data.data?.sql || '')
-    } catch {
-      setMigrateSQL('')
+      setMigrateByParent(Object.fromEntries(results))
+    } finally {
+      setMigrateLoading(false)
     }
+  }
+
+  function editMigrateSQL(parentId: string, sql: string) {
+    setMigrateByParent((prev) => (prev[parentId] ? { ...prev, [parentId]: { ...prev[parentId], sql } } : prev))
   }
 
   function prev() {
@@ -3254,6 +3400,71 @@ export default function CdcCreate() {
                 />
               </Card>
             )}
+            {mode === 'alter_schema' && alterPlan.length > 1 && (
+              <Card size="small" className="cdc-card small" title={<span className="card-title">批量提交计划</span>}>
+                {alterPlanAllSkipped ? (
+                  <Alert
+                    type="warning"
+                    showIcon
+                    className="mb"
+                    message="各父任务均无需补字段"
+                    description="所选字段在各父任务的目标 StarRocks 表上已存在，或这些父任务未同步所选表。请返回「选择字段」调整。"
+                  />
+                ) : alterPlanSkipCount > 0 ? (
+                  <Alert
+                    type="info"
+                    showIcon
+                    className="mb"
+                    message={`将为 ${alterPlanCreateCount} 个父任务补字段，跳过 ${alterPlanSkipCount} 个（目标 SR 已一致或未同步）`}
+                  />
+                ) : null}
+                <ResponsiveTable
+                  size="small"
+                  rowKey="parent_id"
+                  pagination={false}
+                  dataSource={alterPlan}
+                  columns={[
+                    { title: '父任务', dataIndex: 'parent_name', ellipsis: true },
+                    { title: '源库', dataIndex: 'source_db', width: 120 },
+                    { title: '子任务名', dataIndex: 'child_name', ellipsis: true },
+                    { title: '涉及表', width: 80, render: (_: any, row: any) => row.tables_to_alter.length },
+                    {
+                      title: '待补字段',
+                      width: 90,
+                      render: (_: any, row: any) =>
+                        row.columns_to_add.length ? (
+                          <Tooltip title={<span style={{ whiteSpace: 'pre-line' }}>{row.columns_to_add.join('\n')}</span>}>
+                            <span>{row.columns_to_add.length}</span>
+                          </Tooltip>
+                        ) : (
+                          0
+                        ),
+                    },
+                    {
+                      title: '跳过',
+                      width: 100,
+                      render: (_: any, row: any) => {
+                        const tip = [
+                          row.no_diff_tables.length ? `SR 已有，无需补：${row.no_diff_tables.join('、')}` : '',
+                          row.not_synced_tables.length ? `该父任务未同步此表：${row.not_synced_tables.join('、')}` : '',
+                        ]
+                          .filter(Boolean)
+                          .join('\n')
+                        const n = row.no_diff_tables.length + row.not_synced_tables.length
+                        const body = row.skipped ? <Tag color="default">全部跳过</Tag> : n
+                        return tip ? (
+                          <Tooltip title={<span style={{ whiteSpace: 'pre-line' }}>{tip}</span>}>
+                            <span>{body}</span>
+                          </Tooltip>
+                        ) : (
+                          body
+                        )
+                      },
+                    },
+                  ]}
+                />
+              </Card>
+            )}
             <Card size="small" className="cdc-card small" title={<span className="card-title">源端 / 目标端</span>}>
               <Descriptions column={2} bordered size="small">
                 <Descriptions.Item label="PG 实例">
@@ -3390,30 +3601,134 @@ export default function CdcCreate() {
                 </div>
               </Card>
             )}
-            {mode === 'alter_schema' && migrateSQL && (
-              <Card
-                size="small"
-                className="cdc-card small"
-                title={<span className="card-title">迁移 SQL（PAUSE / STOP / ALTER / 重建 RL）</span>}
-              >
-                <Input.TextArea rows={10} readOnly className="sql-box" value={migrateSQL} />
-              </Card>
-            )}
             {mode === 'alter_schema' && (
-              <Card size="small" className="cdc-card small" title={<span className="card-title">加列摘要</span>}>
-                <Descriptions column={1} bordered size="small">
+              <Card size="small" className="cdc-card small" title={<span className="card-title">待补差异字段</span>}>
+                <Descriptions column={2} bordered size="small">
                   <Descriptions.Item label="执行">
                     {form.alter_schema_exec_mode === 'auto' ? '自动执行' : '仅生成 SQL'}
                   </Descriptions.Item>
-                  {alterDiffItems.filter((it) => form.tables.includes(it.target_table)).map((it) => (
-                    <Descriptions.Item key={it.target_table} label={it.target_table}>
-                      {(it.columns_to_add || [])
-                        .filter((c: any) => c.selected)
-                        .map((c: any) => `${c.name} ${c.sr_type}`)
-                        .join('，') || '无待加列'}
-                    </Descriptions.Item>
-                  ))}
+                  <Descriptions.Item label="重建位点">{form.kafka_default_offsets}</Descriptions.Item>
+                  <Descriptions.Item label="父任务数">
+                    {alterPlanCreateCount}
+                    {alterPlanSkipCount ? <span className="muted">（跳过 {alterPlanSkipCount}）</span> : null}
+                  </Descriptions.Item>
+                  <Descriptions.Item label="目标表 / 字段">
+                    {alterPlanTableCount} 张 / {alterPlanColumnCount} 个
+                  </Descriptions.Item>
                 </Descriptions>
+                <div className="alter-plan-summary">
+                  {alterPlan
+                    .filter((r) => !r.skipped)
+                    .map((r) => (
+                      <div key={r.parent_id} className="map-summary-row">
+                        {alterPlan.length > 1 && <Tag>{r.parent_name}</Tag>}
+                        {r.alter_tables.map((t) => (
+                          <span key={t.target_table}>
+                            <code>{t.target_table}</code>{' '}
+                            {t.columns.map((c: any) => (
+                              <Tag key={c.name} title={`${c.pg_type || ''} → ${c.sr_type || ''}`}>
+                                {c.name} {c.sr_type}
+                              </Tag>
+                            ))}
+                          </span>
+                        ))}
+                      </div>
+                    ))}
+                  {alterPlanAllSkipped && <span className="muted">没有需要补的字段</span>}
+                </div>
+              </Card>
+            )}
+            {mode === 'alter_schema' && (migrateLoading || Object.keys(migrateByParent).length > 0) && (
+              <Card
+                size="small"
+                className="cdc-card small"
+                title={
+                  <div className="card-head">
+                    <span className="card-title">迁移 SQL（PAUSE / STOP / ALTER / 重建 RL）</span>
+                    <Button type="link" loading={migrateLoading} onClick={() => void loadAlterMigrateSQL()}>
+                      重新生成
+                    </Button>
+                  </div>
+                }
+              >
+                <Alert
+                  type="info"
+                  showIcon
+                  className="mb"
+                  message={
+                    form.alter_schema_exec_mode === 'auto'
+                      ? '可直接修改 SQL：自动执行时按修改后的 SQL 执行；未修改的父任务审批后按目标端实际结构重新生成。'
+                      : '请按顺序在 StarRocks 手动执行；可修改后复制使用。'
+                  }
+                />
+                <Collapse
+                  size="small"
+                  defaultActiveKey={alterPlan.length <= 1 ? alterPlan.map((r) => r.parent_id) : []}
+                  items={alterPlan
+                    .filter((r) => migrateByParent[r.parent_id])
+                    .map((r) => {
+                      const st = migrateByParent[r.parent_id]
+                      const edited = st.sql !== st.generated
+                      return {
+                        key: r.parent_id,
+                        label: (
+                          <span>
+                            {r.parent_name} <span className="muted">{r.source_db}</span>{' '}
+                            {edited && <Tag color="orange">已修改</Tag>}
+                            {st.error && <Tag color="error">生成失败</Tag>}
+                          </span>
+                        ),
+                        children: st.error ? (
+                          <Alert type="error" showIcon message={st.error} />
+                        ) : (
+                          <>
+                            {(st.items || []).map((it: any) => (
+                              <div key={it.target_table} className="mb">
+                                <div className="muted">
+                                  <code>{it.target_table}</code>
+                                  {it.routine_load_name ? <> · Routine Load <code>{it.routine_load_name}</code></> : null}
+                                </div>
+                                {(it.warnings || []).map((w: string) => (
+                                  <Alert key={w} type="warning" showIcon className="mb-sm" message={w} />
+                                ))}
+                                <ol className="alter-sql-steps">
+                                  {(it.execution_order || ['pause', 'stop', 'alter', 'create']).map((k: string) => {
+                                    const sql = it.sqls?.[`${k}_sql`] || ''
+                                    return (
+                                      <li key={k}>
+                                        <span>{MIGRATE_STEP_LABELS[k] || k}</span>
+                                        {sql ? (
+                                          <Button type="link" size="small" onClick={() => copyText(sql, MIGRATE_STEP_LABELS[k] || k)}>
+                                            复制
+                                          </Button>
+                                        ) : (
+                                          <span className="muted"> 无 SQL</span>
+                                        )}
+                                      </li>
+                                    )
+                                  })}
+                                </ol>
+                              </div>
+                            ))}
+                            <Input.TextArea
+                              rows={10}
+                              className="sql-box"
+                              value={st.sql}
+                              onChange={(e) => editMigrateSQL(r.parent_id, e.target.value)}
+                            />
+                            <div className="alter-sql-actions">
+                              <Button size="small" onClick={() => copyText(st.sql, '迁移 SQL')}>
+                                复制全部
+                              </Button>
+                              <Button size="small" disabled={!edited} onClick={() => editMigrateSQL(r.parent_id, st.generated)}>
+                                恢复生成
+                              </Button>
+                            </div>
+                          </>
+                        ),
+                      }
+                    })}
+                />
               </Card>
             )}
             {mode === 'remove_table' && (
@@ -3821,7 +4136,11 @@ export default function CdcCreate() {
               showIcon
               className="mb"
               message="列级差异"
-              description="左侧选择目标映射，右侧对比「PG 有而 StarRocks 无」的非主键列。连不上目标端时仍会列出 PG 候选列。"
+              description={
+                selectedParents.length > 1
+                  ? `已选 ${selectedParents.length} 个父任务，逐个对比各自目标 StarRocks 表，此处为合并后的差异字段；确认页按父任务只补各自缺的列。无差异或对比失败的映射不能勾选。`
+                  : '左侧选择目标映射，右侧对比「PG 有而 StarRocks 无」的非主键列，给目标表补差异字段。无差异或对比失败的映射不能勾选；连不上目标端时仍会列出 PG 候选列。'
+              }
             />
             <Row gutter={16}>
               <Col xs={24} md={8}>
@@ -3835,6 +4154,7 @@ export default function CdcCreate() {
                       >
                         <Checkbox
                           checked={form.tables.includes(m.target_table)}
+                          disabled={alterMapDisabled(m.target_table)}
                           onClick={(e) => e.stopPropagation()}
                           onChange={() => toggleAlterMapping(m)}
                         >
@@ -3876,7 +4196,8 @@ export default function CdcCreate() {
                         width: 48,
                         render: (_: any, row: any) => (
                           <Checkbox
-                            checked={!!row.selected}
+                            checked={!!row.selected && alterColumnSelectable(row)}
+                            disabled={!alterColumnSelectable(row)}
                             onChange={(e) => toggleAlterDiffRow(row.target_table, row.name, e.target.checked)}
                           />
                         ),
@@ -3884,7 +4205,45 @@ export default function CdcCreate() {
                       { title: '目标表', dataIndex: 'target_table' },
                       { title: '列名', dataIndex: 'name' },
                       { title: 'PG 类型', dataIndex: 'pg_type', width: 120 },
-                      { title: 'SR 类型', dataIndex: 'sr_type', width: 140 },
+                      {
+                        title: 'SR 类型',
+                        dataIndex: 'sr_type',
+                        width: 180,
+                        render: (v: string, row: any) => (
+                          <AutoComplete
+                            size="small"
+                            style={{ width: '100%' }}
+                            value={v}
+                            options={SR_TYPE_PRESETS.map((t) => ({ value: t }))}
+                            filterOption={(input, opt) =>
+                              String(opt?.value || '').toLowerCase().includes(String(input || '').toLowerCase())
+                            }
+                            onChange={(val) => updateAlterDiffRow(row.target_table, row.name, { sr_type: String(val || '') })}
+                          />
+                        ),
+                      },
+                      {
+                        title: '分表一致性',
+                        width: 110,
+                        render: (_: any, row: any) => {
+                          const total = Number(row.shard_total_count || 0)
+                          if (total <= 1) return <span className="muted">—</span>
+                          const present = Number(row.shard_present_count || 0)
+                          if (present >= total) return <Tag color="success">{`${present}/${total}`}</Tag>
+                          const miss: string[] = row.shard_missing_tables || []
+                          return (
+                            <Tooltip
+                              title={
+                                miss.length
+                                  ? `缺该列的源表：${miss.slice(0, 8).join('、')}${miss.length > 8 ? '…' : ''}。请先在 PG 补齐`
+                                  : '部分分表缺少该列，请先在 PG 补齐'
+                              }
+                            >
+                              <Tag color="error">{`${present}/${total}`}</Tag>
+                            </Tooltip>
+                          )
+                        },
+                      },
                     ]}
                   />
                 </Card>
@@ -3958,19 +4317,32 @@ export default function CdcCreate() {
                     <div className="form-extra">父任务未开启自动建表或未配置目标端，只能生成 SQL。</div>
                   )}
                 </Form.Item>
-                {form.alter_schema_exec_mode === 'auto' && (
-                  <Form.Item label="重建 Routine Load 位点">
-                    <Radio.Group
-                      value={form.kafka_default_offsets}
-                      onChange={(e) => patchForm({ kafka_default_offsets: e.target.value })}
-                    >
-                      <Radio value="OFFSET_BEGINNING">OFFSET_BEGINNING（从头消费）</Radio>
-                      <Radio value="OFFSET_END">OFFSET_END（从最新位点）</Radio>
-                    </Radio.Group>
-                  </Form.Item>
-                )}
+                <Form.Item label="重建 Routine Load 位点">
+                  <Radio.Group
+                    value={form.kafka_default_offsets}
+                    onChange={(e) => patchForm({ kafka_default_offsets: e.target.value })}
+                  >
+                    <Radio value="OFFSET_END">OFFSET_END（默认，从最新位点）</Radio>
+                    <Radio value="OFFSET_BEGINNING">OFFSET_BEGINNING（全量回放，慎用）</Radio>
+                  </Radio.Group>
+                  {form.kafka_default_offsets === 'OFFSET_BEGINNING' && (
+                    <Alert
+                      type="error"
+                      showIcon
+                      className="mt"
+                      message="OFFSET_BEGINNING 会导致 Kafka 全量回放"
+                    />
+                  )}
+                </Form.Item>
               </Form>
             </Card>
+            <Alert
+              type="warning"
+              showIcon
+              className="mb"
+              message="历史数据"
+              description="新列仅对后续 CDC 变更生效，存量数据不会回填。"
+            />
           </>
         )}
       </div>
@@ -4084,7 +4456,8 @@ export default function CdcCreate() {
                 loading={submitting}
                 disabled={
                   !form.reviewer ||
-                  ((form.task_type === 'add_table' || form.task_type === 'alter_schema') && batchPlanAllSkipped)
+                  (form.task_type === 'add_table' && batchPlanAllSkipped) ||
+                  (form.task_type === 'alter_schema' && (alterPlanAllSkipped || alterPlanColumnCount === 0))
                 }
                 onClick={submit}
               >

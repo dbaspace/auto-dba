@@ -32,6 +32,44 @@ func hydrateCDCFromMap(raw map[string]any) store.CDCTask {
 	return t
 }
 
+// alterSchemaForParent 把按父任务分组的待补字段和改过的迁移 SQL 落到该父任务的子任务上，
+// 并去掉分组数据，避免串到其它父任务。没有分组数据时原样返回。
+func alterSchemaForParent(desc, parentID string) string {
+	text, extra := splitCDCDescMap(desc)
+	byParent, _ := extra["alter_schema_tables_by_parent"].(map[string]any)
+	overrides, _ := extra["alter_schema_sql_overrides"].(map[string]any)
+	if byParent == nil && overrides == nil {
+		return desc
+	}
+	if v, ok := byParent[parentID]; ok && v != nil {
+		extra["alter_schema_tables"] = v
+	}
+	if s := strings.TrimSpace(jsonAnyString(overrides[parentID])); s != "" {
+		extra["alter_schema_sql_override"] = s
+	} else {
+		delete(extra, "alter_schema_sql_override")
+	}
+	delete(extra, "alter_schema_tables_by_parent")
+	delete(extra, "alter_schema_sql_overrides")
+	return encodeCDCExtraJSON(text, extra)
+}
+
+// alterSchemaParentHasColumns 提交带了按父任务分组的待补字段时，判断该父任务是否还有要补的字段。
+// 没带分组数据时返回 true，按原逻辑处理。
+func alterSchemaParentHasColumns(raw map[string]any, parentID string) bool {
+	byParent, ok := raw["alter_schema_tables_by_parent"].(map[string]any)
+	if !ok || byParent == nil {
+		return true
+	}
+	for _, it := range jsonAnySlice(byParent[parentID]) {
+		m, _ := it.(map[string]any)
+		if len(jsonAnySlice(m["columns"])) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
 func splitCDCDescMap(desc string) (text string, extra map[string]any) {
 	idx := strings.Index(desc, cdcExtraPrefix)
 	if idx < 0 {
@@ -100,6 +138,8 @@ func mergeFlatCDCFields(raw, extra map[string]any) {
 	copyKey("debezium_template", "debezium_template")
 	copyKey("debezium_config", "debezium_config")
 	copyKey("alter_schema_tables", "alter_schema_tables")
+	copyKey("alter_schema_tables_by_parent", "alter_schema_tables_by_parent")
+	copyKey("alter_schema_sql_overrides", "alter_schema_sql_overrides")
 	copyKey("alter_schema_exec_mode", "alter_schema_exec_mode")
 	copyKey("alter_columns", "alter_columns")
 	copyKey("table_map", "table_map")

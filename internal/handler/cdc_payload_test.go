@@ -181,3 +181,32 @@ func TestSlimCDCDescriptionForList(t *testing.T) {
 		t.Fatalf("counts=%#v", counts)
 	}
 }
+
+func TestAlterSchemaForParent(t *testing.T) {
+	t.Parallel()
+	desc := `-- auto-dba-cdc:{"alter_schema_tables":[{"target_table":"t"}],"alter_schema_tables_by_parent":{"p1":[{"target_table":"t","columns":[{"name":"a"}]}],"p2":[]},"alter_schema_sql_overrides":{"p1":"ALTER TABLE t ADD COLUMN a INT;"}}`
+	extra := parseCDCExtraMap(alterSchemaForParent(desc, "p1"))
+	if extra["alter_schema_sql_override"] != "ALTER TABLE t ADD COLUMN a INT;" {
+		t.Fatalf("override %#v", extra)
+	}
+	if _, ok := extra["alter_schema_tables_by_parent"]; ok {
+		t.Fatal("by_parent should be removed")
+	}
+	if _, ok := extra["alter_schema_sql_overrides"]; ok {
+		t.Fatal("overrides should be removed")
+	}
+	if n := len(jsonAnySlice(extra["alter_schema_tables"])); n != 1 {
+		t.Fatalf("tables %#v", extra["alter_schema_tables"])
+	}
+	p2 := parseCDCExtraMap(alterSchemaForParent(desc, "p2"))
+	if _, ok := p2["alter_schema_sql_override"]; ok {
+		t.Fatal("p2 should have no override")
+	}
+	if got := alterSchemaForParent("plain", "p1"); got != "plain" {
+		t.Fatalf("plain %q", got)
+	}
+	raw := map[string]any{"alter_schema_tables_by_parent": map[string]any{"p1": []any{map[string]any{"columns": []any{map[string]any{"name": "a"}}}}, "p2": []any{}}}
+	if !alterSchemaParentHasColumns(raw, "p1") || alterSchemaParentHasColumns(raw, "p2") || !alterSchemaParentHasColumns(map[string]any{}, "p3") {
+		t.Fatal("has columns")
+	}
+}

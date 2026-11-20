@@ -14,6 +14,10 @@ type SchemaDiffColumn struct {
 	Selected bool   `json:"selected"`
 	Nullable bool   `json:"is_nullable,omitempty"`
 	Primary  bool   `json:"is_primary_key,omitempty"`
+	// 分表组时：含该列的源表数 / 源表总数 / 缺该列的源表
+	ShardPresent int      `json:"shard_present_count,omitempty"`
+	ShardTotal   int      `json:"shard_total_count,omitempty"`
+	ShardMissing []string `json:"shard_missing_tables,omitempty"`
 }
 
 type SchemaDiffItem struct {
@@ -50,6 +54,81 @@ func MapPGTypeToSR(dataType string) string {
 	default:
 		return "STRING"
 	}
+}
+
+// MapPGColumnToSR 在 MapPGTypeToSR 基础上用列的精度和长度细化类型。
+func MapPGColumnToSR(c ColumnInfo) string {
+	dt := strings.ToLower(strings.TrimSpace(c.DataType))
+	switch {
+	case (strings.Contains(dt, "numeric") || strings.Contains(dt, "decimal")) && c.Precision > 0:
+		p := c.Precision
+		if p > 38 {
+			p = 38
+		}
+		s := c.Scale
+		if s > p {
+			s = p
+		}
+		return fmt.Sprintf("DECIMAL(%d,%d)", p, s)
+	case (dt == "varchar" || dt == "bpchar" || strings.Contains(dt, "char")) && c.CharMaxLen > 0 && c.CharMaxLen <= 65533:
+		return fmt.Sprintf("VARCHAR(%d)", c.CharMaxLen)
+	case dt == "bytea":
+		return "VARBINARY"
+	}
+	return MapPGTypeToSR(c.DataType)
+}
+
+// DiffShardColumns 对分表组取列并集后减去 SR 已有列。所有源表都有的列默认勾选；
+// 只在部分源表存在的列带上分表统计且不勾选。单表时等同 DiffPGMinusSR。
+func DiffShardColumns(sources []string, groups [][]ColumnInfo, srNames []string) []SchemaDiffColumn {
+	if len(groups) <= 1 {
+		var cols []ColumnInfo
+		if len(groups) == 1 {
+			cols = groups[0]
+		}
+		return DiffPGMinusSR(cols, srNames)
+	}
+	var union []ColumnInfo
+	seen := map[string]int{}
+	present := map[string]map[int]struct{}{}
+	for gi, g := range groups {
+		for _, c := range g {
+			k := strings.ToLower(strings.TrimSpace(c.Name))
+			if k == "" {
+				continue
+			}
+			if _, ok := seen[k]; !ok {
+				seen[k] = len(union)
+				union = append(union, c)
+			} else if c.IsPrimaryKey {
+				union[seen[k]].IsPrimaryKey = true
+			}
+			if present[k] == nil {
+				present[k] = map[int]struct{}{}
+			}
+			present[k][gi] = struct{}{}
+		}
+	}
+	out := DiffPGMinusSR(union, srNames)
+	for i := range out {
+		k := strings.ToLower(out[i].Name)
+		hit := present[k]
+		if len(hit) >= len(groups) {
+			continue
+		}
+		out[i].ShardPresent = len(hit)
+		out[i].ShardTotal = len(groups)
+		out[i].Selected = false
+		for gi := range groups {
+			if _, ok := hit[gi]; ok {
+				continue
+			}
+			if gi < len(sources) {
+				out[i].ShardMissing = append(out[i].ShardMissing, sources[gi])
+			}
+		}
+	}
+	return out
 }
 
 func ListSRColumns(ctx context.Context, db *sql.DB, schema, table string) ([]string, error) {
@@ -96,7 +175,7 @@ func DiffPGMinusSR(pgCols []ColumnInfo, srNames []string) []SchemaDiffColumn {
 		out = append(out, SchemaDiffColumn{
 			Name:     name,
 			PGType:   c.DataType,
-			SRType:   MapPGTypeToSR(c.DataType),
+			SRType:   MapPGColumnToSR(c),
 			Selected: true,
 			Nullable: nullable,
 		})
