@@ -543,6 +543,9 @@
 .result-table-wrap .ant-table-thead > tr > th {
   overflow: visible;
 }
+.result-table-wrap .ant-table-tbody > tr > td {
+  overflow: hidden;
+}
 .result-col-head {
   position: relative;
   padding-right: 6px;
@@ -567,6 +570,7 @@
   display: flex;
   align-items: center;
   min-width: 0;
+  max-width: 100%;
   gap: 4px;
 }
 .result-cell-text {
@@ -600,8 +604,6 @@
 .result-detail {
   display: flex;
   flex-direction: column;
-  height: 100%;
-  min-height: 360px;
 }
 .result-detail-bar {
   display: flex;
@@ -615,7 +617,7 @@
 }
 .result-detail-body {
   margin-top: 12px;
-  flex: 1;
+  max-height: 60vh;
   overflow: auto;
   white-space: pre-wrap;
   word-break: break-word;

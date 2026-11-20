@@ -182,7 +182,8 @@ function cellText(v: any): string {
 }
 
 const RESULT_COL_MIN = 72
-const RESULT_COL_MAX = 460
+const RESULT_COL_MAX = 240
+const RESULT_CELL_PAD = 20
 let measureCanvas: HTMLCanvasElement | null = null
 
 function measureResultText(text: string): number {
@@ -262,22 +263,17 @@ function CellDetailBody({
   )
 }
 
-function ResultCell({ text, keyword, onExpand }: { text: string; keyword: string; onExpand: () => void }) {
-  const ref = useRef<HTMLSpanElement | null>(null)
-  const [overflow, setOverflow] = useState(false)
-  useLayoutEffect(() => {
-    const el = ref.current
-    if (!el) return
-    setOverflow(el.scrollWidth - el.clientWidth > 1)
-  }, [text, keyword])
+function ResultCell({ text, keyword, width, onExpand }: { text: string; keyword: string; width: number; onExpand: () => void }) {
+  const budget = Math.max(0, width - RESULT_CELL_PAD)
+  const overflow = measureResultText(text) > budget
   return (
     <div className="result-cell">
-      <span ref={ref} className="result-cell-text" title={text}>{highlightText(text, keyword)}</span>
+      <span className="result-cell-text" title={text}>{highlightText(text, keyword)}</span>
       {overflow ? (
         <button
           type="button"
           className="result-cell-expand"
-          title="展开"
+          title="查看"
           onClick={(e) => { e.stopPropagation(); onExpand() }}
         >
           <ExpandAltOutlined />
@@ -2682,7 +2678,11 @@ export default function CommonQuery() {
                         bordered
                         size="small"
                         pagination={false}
-                        scroll={{ y: resultScrollY, x: 'max-content' }}
+                        tableLayout="fixed"
+                        scroll={{
+                          y: resultScrollY,
+                          x: 56 + (activeResult.columns || []).reduce((sum, _col, i) => sum + (colWidths[i] || 120), 0),
+                        }}
                         columns={[
                           {
                             title: '#',
@@ -2712,6 +2712,7 @@ export default function CommonQuery() {
                             render: (value: string, _: unknown, index: number) => (
                               <ResultCell
                                 text={String(value ?? '')}
+                                width={colWidths[i] || 120}
                                 keyword={resultKeyword}
                                 onExpand={() => openCellDetail(index, i)}
                               />
@@ -2730,12 +2731,14 @@ export default function CommonQuery() {
         </div>
       </div>
 
-      <Drawer
-        title="详情"
-        width={640}
+      <Modal
+        title={cellDetail ? String(activeResult?.columns?.[cellDetail.col] || '详情') : '详情'}
         open={!!cellDetail}
-        onClose={() => { setCellDetail(null); setCellPretty(false) }}
+        width={720}
+        centered
+        footer={null}
         destroyOnClose
+        onCancel={() => { setCellDetail(null); setCellPretty(false) }}
       >
         {cellDetail ? (
           <CellDetailBody
@@ -2754,7 +2757,7 @@ export default function CommonQuery() {
             }}
           />
         ) : null}
-      </Drawer>
+      </Modal>
 
       <Drawer
         title="导出表数据"

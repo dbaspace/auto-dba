@@ -471,12 +471,14 @@ export default function CdcCreate() {
   const sourceScopeLabel = formatSourceScopeLabel(form.source_db, form.source_db_prefix, resolvedShardDbs)
 
   const alterDiffRows = useMemo(() => {
+    const selected = new Set(form.tables)
     const rows: any[] = []
     for (const it of alterDiffItems) {
+      if (!selected.has(it.target_table)) continue
       for (const c of it.columns_to_add || []) rows.push({ ...c, target_table: it.target_table })
     }
     return rows
-  }, [alterDiffItems])
+  }, [alterDiffItems, form.tables])
 
   const parentCandidates = useMemo(() => {
     // 服务端已按 env/q 过滤时仍做本地兜底（status / add_table 仅 running）
@@ -1402,39 +1404,83 @@ export default function CdcCreate() {
     else set.add(name)
     patchForm({ tables: [...set] })
     formRef.current = { ...formRef.current, tables: [...set] }
-    void loadSchemaDiff()
   }
 
   async function loadSchemaDiff() {
     const f = formRef.current
-    if (!f.parent_id || !f.tables.length) {
+    const maps = parentMappings.filter((m: any) => String(m.target_table || '').trim())
+    if (!f.parent_id || !maps.length) {
       setAlterDiffItems([])
       setDiffWarning('')
       return
     }
     setDiffLoading(true)
     try {
-      const items: any[] = []
-      const warns: string[] = []
-      const maps = parentMappings.filter((x: any) => f.tables.includes(x.target_table))
-      for (const m of maps) {
-        // eslint-disable-next-line no-await-in-loop
-        const { data } = await api.post(`/cdc-sync/tasks/${f.parent_id}/schema-diff`, {
+      const { data } = await api.post(`/cdc-sync/tasks/${f.parent_id}/schema-diff`, {
+        items: maps.map((m: any) => ({
           target_table: m.target_table,
-          source_tables: m.source_tables || [m.target_table],
-        })
-        const row = (data.data?.items || [])[0] || { target_table: m.target_table, columns_to_add: [], warnings: [] }
-        items.push(row)
+          source_tables: m.source_tables?.length ? m.source_tables : [m.target_table],
+        })),
+      })
+      const items = data.data?.items || []
+      const warns: string[] = []
+      for (const row of items) {
         for (const w of row.warnings || []) warns.push(w)
-        if (row.error) warns.push(row.error)
+        if (row.error) warns.push(`${row.target_table || ''} ${row.error}`.trim())
       }
       setAlterDiffItems(items)
-      setDiffWarning([...new Set(warns)].join('；'))
+      setDiffWarning([...new Set(warns)].filter(Boolean).join('；'))
     } catch (e: any) {
       setDiffWarning(e?.response?.data?.message || '列对比失败')
     } finally {
       setDiffLoading(false)
     }
+  }
+
+  const alterMapSig = parentMappings.map((m: any) => `${m.target_table}\0${(m.source_tables || []).join(',')}`).join('\n')
+  useEffect(() => {
+    if (form.task_type !== 'alter_schema' || step !== 1 || !form.parent_id) return
+    void loadSchemaDiff()
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [form.task_type, step, form.parent_id, alterMapSig])
+
+  function alterMapHint(targetTable: string) {
+    const it = alterDiffItems.find((row) => row.target_table === targetTable)
+    if (!it) {
+      return diffLoading ? <span className="muted">对比中</span> : null
+    }
+    if (it.error) {
+      return <span className="warn-text" title={it.error}>对比失败</span>
+    }
+    const cols = it.columns_to_add || []
+    if (!cols.length) return <span className="muted">无差异</span>
+    const shown = cols.slice(0, 3)
+    const rest = cols.slice(3)
+    return (
+      <span className="alter-diff-hint" onClick={(e) => e.stopPropagation()}>
+        {shown.map((c: any) => (
+          <Tag key={c.name} title={`${c.name} ${c.pg_type || ''}`.trim()}>{c.name}</Tag>
+        ))}
+        {rest.length > 0 ? (
+          <span className="muted" title={rest.map((c: any) => `${c.name} ${c.pg_type || ''}`.trim()).join('\n')}>+{rest.length}</span>
+        ) : null}
+      </span>
+    )
+  }
+
+  function renderReviewerSelect() {
+    return (
+      <Select
+        showSearch
+        mode="tags"
+        maxCount={1}
+        placeholder="审批通过后执行"
+        style={{ width: 320 }}
+        value={form.reviewer ? [form.reviewer] : []}
+        onChange={(v: string[]) => patchForm({ reviewer: v[v.length - 1] || '' })}
+        options={reviewerOptions.map((a) => ({ value: a, label: a }))}
+      />
+    )
   }
 
   function toggleAlterDiffRow(target_table: string, name: string, selected: boolean) {
@@ -1709,8 +1755,12 @@ export default function CdcCreate() {
         message.warning('请至少选择一张目标表')
         return
       }
+      const selected = new Set(f.tables)
       const rows: any[] = []
-      for (const it of alterDiffItemsRef.current) for (const c of it.columns_to_add || []) rows.push(c)
+      for (const it of alterDiffItemsRef.current) {
+        if (!selected.has(it.target_table)) continue
+        for (const c of it.columns_to_add || []) rows.push(c)
+      }
       if (!rows.some((c) => c.selected)) {
         message.warning('请至少勾选一列待加列')
         return
@@ -3120,16 +3170,7 @@ export default function CdcCreate() {
                   </Descriptions.Item>
                 ) : null}
                 <Descriptions.Item label="审核人" span={2}>
-                  <Select
-                    showSearch
-                    mode="tags"
-                    maxCount={1}
-                    placeholder="审批通过后执行"
-                    style={{ width: 320 }}
-                    value={form.reviewer ? [form.reviewer] : []}
-                    onChange={(v: string[]) => patchForm({ reviewer: v[v.length - 1] || '' })}
-                    options={reviewerOptions.map((a) => ({ value: a, label: a }))}
-                  />
+                  {renderReviewerSelect()}
                 </Descriptions.Item>
               </Descriptions>
             </Card>
@@ -3364,7 +3405,7 @@ export default function CdcCreate() {
                   <Descriptions.Item label="执行">
                     {form.alter_schema_exec_mode === 'auto' ? '自动执行' : '仅生成 SQL'}
                   </Descriptions.Item>
-                  {alterDiffItems.map((it) => (
+                  {alterDiffItems.filter((it) => form.tables.includes(it.target_table)).map((it) => (
                     <Descriptions.Item key={it.target_table} label={it.target_table}>
                       {(it.columns_to_add || [])
                         .filter((c: any) => c.selected)
@@ -3797,7 +3838,10 @@ export default function CdcCreate() {
                           onClick={(e) => e.stopPropagation()}
                           onChange={() => toggleAlterMapping(m)}
                         >
-                          <span className="src-name">{m.target_table}</span>
+                          <span className="alter-map-line">
+                            <span className="src-name">{m.target_table}</span>
+                            {alterMapHint(m.target_table)}
+                          </span>
                           <div className="muted">{(m.source_tables || []).join(', ')}</div>
                         </Checkbox>
                       </div>
@@ -3825,7 +3869,7 @@ export default function CdcCreate() {
                     rowKey={(r: any) => `${r.target_table}_${r.name}`}
                     dataSource={alterDiffRows}
                     pagination={false}
-                    locale={{ emptyText: '请选择映射后自动对比' }}
+                    locale={{ emptyText: form.tables.length ? '所选映射没有待加列' : '请选择映射后自动对比' }}
                     columns={[
                       {
                         title: '',
@@ -4002,6 +4046,13 @@ export default function CdcCreate() {
         </Form>
       </Modal>
 
+      {isConfirmStep && (
+        <div className="cdc-reviewer-foot">
+          <span className="cdc-parent-filter-label">审核人</span>
+          {renderReviewerSelect()}
+        </div>
+      )}
+
       {/* ===== 导航栏 ===== */}
       <div className="cdc-nav">
         <Button onClick={() => goList()}>取消</Button>
@@ -4024,17 +4075,22 @@ export default function CdcCreate() {
           ) : mode === 'alter_schema' && form.alter_schema_exec_mode === 'sql_only' ? (
             <Button onClick={() => goList()}>返回列表</Button>
           ) : (
-            <Button
-              type="primary"
-              loading={submitting}
-              disabled={
-                !form.reviewer ||
-                ((form.task_type === 'add_table' || form.task_type === 'alter_schema') && batchPlanAllSkipped)
-              }
-              onClick={submit}
-            >
-              {mode === 'init' ? '确认创建' : '确认提交'}
-            </Button>
+            <>
+              {isConfirmStep && !form.reviewer ? (
+                <span className="warn-text">{reviewerOptions.length ? '请选择审核人' : '没有可选审核人'}</span>
+              ) : null}
+              <Button
+                type="primary"
+                loading={submitting}
+                disabled={
+                  !form.reviewer ||
+                  ((form.task_type === 'add_table' || form.task_type === 'alter_schema') && batchPlanAllSkipped)
+                }
+                onClick={submit}
+              >
+                {mode === 'init' ? '确认创建' : '确认提交'}
+              </Button>
+            </>
           )}
         </div>
       </div>

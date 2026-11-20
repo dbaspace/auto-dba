@@ -505,50 +505,86 @@ func ListRoutineLoadStates(ctx context.Context, db *sql.DB, targetDB string, tab
 		return out
 	}
 	for _, table := range tables {
-		name := cdcRoutineLoadName(taskType, env, sourceDB, topicPrefix, table, shardMerged)
-		item := PipelineRoutineLoad{Name: name, Table: table, State: "UNKNOWN"}
-		rows, err := db.QueryContext(ctx, fmt.Sprintf("SHOW ROUTINE LOAD FOR `%s`.`%s`", targetDB, name))
-		if err != nil {
-			low := strings.ToLower(err.Error())
-			if strings.Contains(low, "not exist") || strings.Contains(low, "unknown") {
-				item.State = "NOT_FOUND"
-			} else {
+		names := routineLoadProbeNames(taskType, env, sourceDB, topicPrefix, table, shardMerged)
+		item := PipelineRoutineLoad{Name: names[0], Table: table, State: "UNKNOWN"}
+		for i, name := range names {
+			state, reason, found, missing, err := lookupRoutineLoad(ctx, db, targetDB, name)
+			if err != nil {
+				item.Name = name
 				item.Reason = err.Error()
+				break
 			}
-			out = append(out, item)
-			continue
-		}
-		cols, _ := rows.Columns()
-		stateIdx := indexFold(cols, "State")
-		reasonIdx := indexFold(cols, "ReasonOfStateChanged")
-		if stateIdx < 0 {
-			stateIdx = indexFold(cols, "STATE")
-		}
-		found := false
-		for rows.Next() {
-			found = true
-			vals := make([]any, len(cols))
-			ptrs := make([]any, len(cols))
-			for i := range vals {
-				ptrs[i] = &vals[i]
+			if found {
+				item.Name = name
+				if state != "" {
+					item.State = state
+				}
+				item.Reason = reason
+				break
 			}
-			if rows.Scan(ptrs...) != nil {
-				continue
+			if !missing {
+				break
 			}
-			if stateIdx >= 0 {
-				item.State = fmt.Sprint(asString(vals[stateIdx]))
+			if i == len(names)-1 {
+				item.Name = names[0]
+				item.State = "NOT_FOUND"
 			}
-			if reasonIdx >= 0 {
-				item.Reason = asString(vals[reasonIdx])
-			}
-		}
-		rows.Close()
-		if !found {
-			item.State = "NOT_FOUND"
 		}
 		out = append(out, item)
 	}
 	return out
+}
+
+// routineLoadProbeNames 先查现行名。现行名不存在时再查早期 rl_表名。
+func routineLoadProbeNames(taskType, env, sourceDB, topicPrefix, table string, shardMerged bool) []string {
+	primary := cdcRoutineLoadName(taskType, env, sourceDB, topicPrefix, table, shardMerged)
+	legacy := AddTableRoutineLoadName(table)
+	if legacy == "" || strings.EqualFold(legacy, primary) {
+		return []string{primary}
+	}
+	return []string{primary, legacy}
+}
+
+func lookupRoutineLoad(ctx context.Context, db *sql.DB, targetDB, name string) (state, reason string, found, missing bool, err error) {
+	rows, qerr := db.QueryContext(ctx, fmt.Sprintf("SHOW ROUTINE LOAD FOR `%s`.`%s`", targetDB, name))
+	if qerr != nil {
+		low := strings.ToLower(qerr.Error())
+		if strings.Contains(low, "not exist") || strings.Contains(low, "unknown") {
+			return "", "", false, true, nil
+		}
+		return "", "", false, false, qerr
+	}
+	defer rows.Close()
+	cols, _ := rows.Columns()
+	stateIdx := indexFold(cols, "State")
+	reasonIdx := indexFold(cols, "ReasonOfStateChanged")
+	if stateIdx < 0 {
+		stateIdx = indexFold(cols, "STATE")
+	}
+	for rows.Next() {
+		found = true
+		vals := make([]any, len(cols))
+		ptrs := make([]any, len(cols))
+		for i := range vals {
+			ptrs[i] = &vals[i]
+		}
+		if rows.Scan(ptrs...) != nil {
+			continue
+		}
+		if stateIdx >= 0 {
+			state = asString(vals[stateIdx])
+		}
+		if reasonIdx >= 0 {
+			reason = asString(vals[reasonIdx])
+		}
+	}
+	if err = rows.Err(); err != nil {
+		return "", "", false, false, err
+	}
+	if !found {
+		return "", "", false, true, nil
+	}
+	return state, reason, true, false, nil
 }
 
 func indexFold(cols []string, name string) int {

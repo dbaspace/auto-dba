@@ -40,9 +40,10 @@ func (h *CDCHandler) SchemaDiff(c *gin.Context) {
 		return
 	}
 	var req struct {
-		TargetTable  string   `json:"target_table"`
-		SourceTables []string `json:"source_tables"`
-		ColumnNames  []string `json:"column_names"`
+		TargetTable  string              `json:"target_table"`
+		SourceTables []string            `json:"source_tables"`
+		ColumnNames  []string            `json:"column_names"`
+		Items        []schemaDiffReqItem `json:"items"`
 	}
 	_ = c.ShouldBindJSON(&req)
 	extra := cdc.ParseTaskExtra(init.Description)
@@ -51,7 +52,7 @@ func (h *CDCHandler) SchemaDiff(c *gin.Context) {
 		schema = "public"
 	}
 	maps := cdc.ParseMappingsJSON(extra["mappings"])
-	items := buildSchemaDiffTargets(req.TargetTable, req.SourceTables, maps, extra["tables"])
+	items := schemaDiffTargets(req.TargetTable, req.SourceTables, req.Items, maps, extra["tables"])
 	if len(items) == 0 {
 		c.JSON(http.StatusBadRequest, gin.H{"message": "请指定 target_table 或父任务映射"})
 		return
@@ -683,6 +684,38 @@ func intersectFold(a, b []string) []string {
 type schemaDiffTarget struct {
 	target  string
 	sources []string
+}
+
+type schemaDiffReqItem struct {
+	TargetTable  string   `json:"target_table"`
+	SourceTables []string `json:"source_tables"`
+}
+
+func schemaDiffTargets(target string, sources []string, items []schemaDiffReqItem, maps []cdc.TableMapping, tablesCSV string) []schemaDiffTarget {
+	if len(items) == 0 {
+		return buildSchemaDiffTargets(target, sources, maps, tablesCSV)
+	}
+	out := make([]schemaDiffTarget, 0, len(items))
+	for _, it := range items {
+		name := strings.TrimSpace(it.TargetTable)
+		if name == "" {
+			continue
+		}
+		src := uniqueNonEmpty(it.SourceTables)
+		if len(src) == 0 {
+			for _, m := range maps {
+				if strings.EqualFold(m.TargetTable, name) {
+					src = uniqueNonEmpty(m.SourceTables)
+					break
+				}
+			}
+		}
+		if len(src) == 0 {
+			src = []string{name}
+		}
+		out = append(out, schemaDiffTarget{target: name, sources: src})
+	}
+	return out
 }
 
 func buildSchemaDiffTargets(target string, sources []string, maps []cdc.TableMapping, tablesCSV string) []schemaDiffTarget {

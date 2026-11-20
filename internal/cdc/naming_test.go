@@ -89,6 +89,17 @@ func TestResolveInitNaming_connectorFollowsPublication(t *testing.T) {
 	}
 }
 
+func TestRoutineLoadProbeNamesLegacyFallback(t *testing.T) {
+	got := routineLoadProbeNames("init", "test", "db_sc_inventory", "", "tbl_batch_adjust", false)
+	if len(got) != 2 || got[0] != "rl_test_db_sc_inventory_tbl_batch_adjust" || got[1] != "rl_tbl_batch_adjust" {
+		t.Fatalf("probe=%v", got)
+	}
+	add := routineLoadProbeNames("add_table", "test", "db_sc_inventory", "", "tbl_batch_adjust", false)
+	if len(add) != 1 || add[0] != "rl_tbl_batch_adjust" {
+		t.Fatalf("add=%v", add)
+	}
+}
+
 func TestRoutineLoadNameForExtra_fanoutUsesSharedPrefix(t *testing.T) {
 	extra := map[string]string{"env": "test", "topic_prefix": "rt_test_shop_000", "cdc_fanout_from": "parent"}
 	if got := RoutineLoadNameForExtra("init", extra, "shop_001", "tbl_order"); got != "rl_rt_test_shop_000_tbl_order" {
