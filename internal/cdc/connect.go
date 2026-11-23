@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -118,16 +119,78 @@ func connectDo(ctx context.Context, base, method, path string, body any) ([]byte
 	return raw, resp.StatusCode, nil
 }
 
+// ErrConnectRebalance Kafka Connect 处于 rebalance，重试用尽仍未完成；可稍后从当前步骤续跑。
+var ErrConnectRebalance = errors.New("Kafka Connect 正在 rebalance")
+
+type connectRebalanceError struct {
+	attempts int
+	cause    string
+}
+
+func (e *connectRebalanceError) Error() string {
+	return fmt.Sprintf("Kafka Connect 正在 rebalance，已重试 %d 次仍未完成，稍后点「重试」即可从当前步骤续跑：%s", e.attempts, e.cause)
+}
+
+func (e *connectRebalanceError) Is(target error) bool { return target == ErrConnectRebalance }
+
+// isConnectRebalance Connect 在 rebalance 期间对 REST 请求返回 409，或 500/503 且消息含 rebalance。
+func isConnectRebalance(code int, raw []byte) bool {
+	if code == http.StatusConflict {
+		return true
+	}
+	if code == http.StatusInternalServerError || code == http.StatusServiceUnavailable {
+		return strings.Contains(strings.ToLower(string(raw)), "rebalance")
+	}
+	return false
+}
+
+type connectRetryLogKey struct{}
+
+// WithConnectRetryLog 让 Connect 请求在 rebalance 重试时回调 logf（写任务日志）。
+func WithConnectRetryLog(ctx context.Context, logf func(string)) context.Context {
+	if logf == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, connectRetryLogKey{}, logf)
+}
+
+// connectDoRetry 同 connectDo，但遇到 rebalance 按 connectRestartBackoff 退避重试；其它状态码原样返回。
+// POST /connectors 的 409 表示已存在，不当作 rebalance。
+func connectDoRetry(ctx context.Context, base, method, path string, body any) ([]byte, int, error) {
+	for attempt := 0; ; attempt++ {
+		raw, code, err := connectDo(ctx, base, method, path, body)
+		if err != nil {
+			return raw, code, err
+		}
+		if !isConnectRebalance(code, raw) || (method == http.MethodPost && path == "/connectors" && code == http.StatusConflict) {
+			return raw, code, nil
+		}
+		cause := fmt.Sprintf("%s %s -> %d %s", method, path, code, strings.TrimSpace(string(raw)))
+		if attempt >= len(connectRestartBackoff) {
+			return raw, code, &connectRebalanceError{attempts: attempt, cause: cause}
+		}
+		wait := connectRestartBackoff[attempt]
+		if logf, ok := ctx.Value(connectRetryLogKey{}).(func(string)); ok {
+			logf(fmt.Sprintf("Kafka Connect rebalance 中，%s 后第 %d 次重试：%s", wait, attempt+1, cause))
+		}
+		select {
+		case <-ctx.Done():
+			return raw, code, &connectRebalanceError{attempts: attempt, cause: cause + "（等待重试时超时）"}
+		case <-time.After(wait):
+		}
+	}
+}
+
 func connectConnectorExists(ctx context.Context, base, name string) bool {
 	if strings.TrimSpace(name) == "" {
 		return false
 	}
-	_, code, err := connectDo(ctx, base, http.MethodGet, "/connectors/"+url.PathEscape(name), nil)
+	_, code, err := connectDoRetry(ctx, base, http.MethodGet, "/connectors/"+url.PathEscape(name), nil)
 	return err == nil && code == http.StatusOK
 }
 
 func connectPutConfig(ctx context.Context, base, name string, cfg map[string]string) error {
-	raw, code, err := connectDo(ctx, base, http.MethodPut, "/connectors/"+url.PathEscape(name)+"/config", cfg)
+	raw, code, err := connectDoRetry(ctx, base, http.MethodPut, "/connectors/"+url.PathEscape(name)+"/config", cfg)
 	if err != nil {
 		return err
 	}
@@ -138,7 +201,7 @@ func connectPutConfig(ctx context.Context, base, name string, cfg map[string]str
 }
 
 func connectGetConfig(ctx context.Context, base, name string) (map[string]string, error) {
-	raw, code, err := connectDo(ctx, base, http.MethodGet, "/connectors/"+url.PathEscape(name)+"/config", nil)
+	raw, code, err := connectDoRetry(ctx, base, http.MethodGet, "/connectors/"+url.PathEscape(name)+"/config", nil)
 	if err != nil {
 		return nil, err
 	}
@@ -149,7 +212,7 @@ func connectGetConfig(ctx context.Context, base, name string) (map[string]string
 }
 
 func connectGetStatus(ctx context.Context, base, name string) (map[string]any, error) {
-	raw, code, err := connectDo(ctx, base, http.MethodGet, "/connectors/"+url.PathEscape(name)+"/status", nil)
+	raw, code, err := connectDoRetry(ctx, base, http.MethodGet, "/connectors/"+url.PathEscape(name)+"/status", nil)
 	if err != nil {
 		return nil, err
 	}
@@ -181,7 +244,7 @@ func EnsureDebeziumConnector(ctx context.Context, base, name string, cfg map[str
 		return nil
 	}
 	envelope := map[string]any{"name": name, "config": cfg}
-	raw, code, err := connectDo(ctx, base, http.MethodPost, "/connectors", envelope)
+	raw, code, err := connectDoRetry(ctx, base, http.MethodPost, "/connectors", envelope)
 	if err != nil {
 		return fmt.Errorf("create connector: %w", err)
 	}
@@ -197,8 +260,8 @@ func EnsureDebeziumConnector(ctx context.Context, base, name string, cfg map[str
 	return fmt.Errorf("create connector: %w", explainDebeziumConnectError(err, cfg))
 }
 
-// connectRestartBackoff 为 409（rebalance 中）时的重试间隔；变量便于单测缩短。
-var connectRestartBackoff = []time.Duration{time.Second, 2 * time.Second, 4 * time.Second}
+// connectRestartBackoff 为 Connect rebalance 中的重试间隔（合计约 60 秒）；变量便于单测缩短。
+var connectRestartBackoff = []time.Duration{time.Second, 2 * time.Second, 4 * time.Second, 8 * time.Second, 15 * time.Second, 30 * time.Second}
 
 // connectRestartConnectorAndTasks 连同 Task 一起重启：Debezium PG 的复制连接由 Task 持有，
 // 不带 includeTasks 的 restart 只重启 Connector 对象，slot 的 active_pid 不会变。
@@ -229,24 +292,14 @@ func connectRestartConnectorAndTasks(ctx context.Context, base, name string) err
 }
 
 func connectPostRetry(ctx context.Context, base, path string) (int, error) {
-	for attempt := 0; ; attempt++ {
-		raw, code, err := connectDo(ctx, base, http.MethodPost, path, nil)
-		if err != nil {
-			return 0, err
-		}
-		if code/100 == 2 {
-			return code, nil
-		}
-		msg := fmt.Errorf("POST %s -> %d %s", path, code, strings.TrimSpace(string(raw)))
-		if code != http.StatusConflict || attempt >= len(connectRestartBackoff) {
-			return code, msg
-		}
-		select {
-		case <-ctx.Done():
-			return code, fmt.Errorf("%v（等待重试时超时）", msg)
-		case <-time.After(connectRestartBackoff[attempt]):
-		}
+	raw, code, err := connectDoRetry(ctx, base, http.MethodPost, path, nil)
+	if err != nil {
+		return code, err
 	}
+	if code/100 == 2 {
+		return code, nil
+	}
+	return code, fmt.Errorf("POST %s -> %d %s", path, code, strings.TrimSpace(string(raw)))
 }
 
 type connectStatusResp struct {
@@ -262,7 +315,13 @@ type connectStatusResp struct {
 }
 
 func connectFetchStatus(ctx context.Context, base, name string) (*connectStatusResp, error) {
-	raw, code, err := connectDo(ctx, base, http.MethodGet, "/connectors/"+url.PathEscape(name)+"/status", nil)
+	return connectFetchStatusWith(ctx, base, name, connectDoRetry)
+}
+
+type connectDoFunc func(ctx context.Context, base, method, path string, body any) ([]byte, int, error)
+
+func connectFetchStatusWith(ctx context.Context, base, name string, do connectDoFunc) (*connectStatusResp, error) {
+	raw, code, err := do(ctx, base, http.MethodGet, "/connectors/"+url.PathEscape(name)+"/status", nil)
 	if err != nil {
 		return nil, err
 	}
@@ -302,7 +361,7 @@ func connectWaitRunning(ctx context.Context, base, name string, timeout time.Dur
 			return errNotSettled
 		case <-time.After(connectWaitPoll):
 		}
-		st, err := connectFetchStatus(ctx, base, name)
+		st, err := connectFetchStatusWith(ctx, base, name, connectDo)
 		if err == nil {
 			if strings.EqualFold(st.Connector.State, "FAILED") {
 				return fmt.Errorf("connector %s FAILED: %s", name, firstLine(st.Connector.Trace))

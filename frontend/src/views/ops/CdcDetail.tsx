@@ -78,6 +78,12 @@ import {
 } from './cdc'
 import './cdc.css'
 
+function cdcTargetExecMode(extra: { auto_create_table?: boolean; target_host?: string }, task: { target_instance_id?: string }) {
+  if (!task?.target_instance_id && !extra?.target_host) return '未配置目标端'
+  if (extra?.auto_create_table === false) return '手动 DDL'
+  return '自动建表 + Routine Load'
+}
+
 export default function CdcDetail() {
   const navigate = useNavigate()
   const location = useLocation()
@@ -136,6 +142,7 @@ export default function CdcDetail() {
   const [ddlOpen, setDdlOpen] = useState(false)
   const [ddlSQL, setDdlSQL] = useState('')
   const [ddlTarget, setDdlTarget] = useState('')
+  const [ddlMeta, setDdlMeta] = useState<{ customized?: boolean; reason?: string; show?: string }>({})
   const [runtimeOpen, setRuntimeOpen] = useState(false)
   const [runtime, setRuntime] = useState<any>({})
   const [publication, setPublication] = useState<any>({})
@@ -677,12 +684,18 @@ export default function CdcDetail() {
   async function showMappingDDL(row: any) {
     setDdlTarget(row.target_table || '映射')
     setDdlSQL('加载中…')
+    setDdlMeta({})
     setDdlOpen(true)
     const rid = row.id || row.target_table
     const { data } = await api
       .get(`/cdc-sync/tasks/${task.id}/tables/${encodeURIComponent(rid)}/ddl`)
       .catch(() => ({ data: {} as any }))
     const d = data.data || {}
+    setDdlMeta({
+      customized: !!d.ddl_customized,
+      reason: d.reason || '',
+      show: d.show_create_table || '',
+    })
     setDdlSQL([d.create_table_sql || '', d.routine_load_sql ? `-- Routine Load\n${d.routine_load_sql}` : ''].filter(Boolean).join('\n\n') || '暂无 DDL')
   }
 
@@ -1403,6 +1416,10 @@ export default function CdcDetail() {
                 },
                 { label: 'PG 数据库', children: sourceScopeLabel },
                 { label: '目标数据库', children: task.target_db || '未配置' },
+                { label: '目标端执行方式', children: cdcTargetExecMode(extra, task) },
+                ...(task.task_type === 'add_table'
+                  ? [{ label: '本次执行结果', children: extra.sr_provision_summary || '尚未执行' }]
+                  : []),
                 { label: 'Schema', children: extra.source_schema || 'public' },
                 { label: '环境', children: <Tag color={envTagColor(extra.env)}>{extra.env || '—'}</Tag> },
                 { label: 'StarRocks 分桶数 BUCKETS', children: <strong>{extra.sr_auto_buckets || 10}</strong> },
@@ -2069,6 +2086,15 @@ export default function CdcDetail() {
       />
 
       <Modal title={(ddlTarget || '映射') + ' DDL'} open={ddlOpen} width={720} footer={<Button onClick={() => setDdlOpen(false)}>关闭</Button>} onCancel={() => setDdlOpen(false)}>
+        {ddlMeta.customized ? <Alert type="warning" showIcon style={{ marginBottom: 8 }} message="这段建表 SQL 是提交时手改的自定义 SQL" /> : null}
+        {ddlMeta.reason ? <Alert type="info" showIcon style={{ marginBottom: 8 }} message={ddlMeta.reason} /> : null}
+        {ddlMeta.show ? (
+          <>
+            <div className="muted" style={{ marginBottom: 4 }}>目标库当前表结构（SHOW CREATE TABLE）</div>
+            <pre className="cfg-pre">{ddlMeta.show}</pre>
+          </>
+        ) : null}
+        <div className="muted" style={{ margin: '8px 0 4px' }}>按当前映射生成的 DDL</div>
         <pre className="cfg-pre">{ddlSQL || '暂无 DDL'}</pre>
       </Modal>
 

@@ -360,6 +360,37 @@ func (d *DB) GetInstance(id string) (*Instance, error) {
 	return it, err
 }
 
+// GetInstancesByIDs 按 id 批量取实例（单次 IN 查询），不存在的 id 不出现在结果里。
+func (d *DB) GetInstancesByIDs(ids []string) (map[string]*Instance, error) {
+	out := map[string]*Instance{}
+	seen := map[string]bool{}
+	args := make([]any, 0, len(ids))
+	for _, id := range ids {
+		id = strings.TrimSpace(id)
+		if id == "" || seen[id] {
+			continue
+		}
+		seen[id] = true
+		args = append(args, id)
+	}
+	if len(args) == 0 {
+		return out, nil
+	}
+	rows, err := d.Query(`SELECT `+instanceCols+` FROM tbl_instances WHERE id IN (?`+strings.Repeat(",?", len(args)-1)+`)`, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		it, err := scanInstance(rows)
+		if err != nil {
+			return nil, err
+		}
+		out[it.ID] = it
+	}
+	return out, rows.Err()
+}
+
 // GetInstanceInTenant 按租户取实例；不存在或不属本租户返回 nil（防串租不暴露存在性）。
 func (d *DB) GetInstanceInTenant(id, tenantID string) (*Instance, error) {
 	it, err := d.GetInstance(id)

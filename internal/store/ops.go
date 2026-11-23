@@ -116,6 +116,82 @@ func (d *DB) ListCDCInTenant(tenantID, status, taskType string) ([]CDCTask, erro
 	return out, rows.Err()
 }
 
+// ListCDCDigestInTenant 与 ListCDCInTenant 同条件，但不传 description 正文，只返回其 md5 摘要
+// （map[id]digest）；description 可达 MB 级，远程元库全量拉取是列表的主要耗时。
+func (d *DB) ListCDCDigestInTenant(tenantID, status, taskType string) ([]CDCTask, map[string]string, error) {
+	q := `SELECT id, name, task_type, status, COALESCE(source_instance_id,''), COALESCE(target_instance_id,''), COALESCE(source_db,''), COALESCE(target_db,''), COALESCE(parent_id,''), COALESCE(approval_status,''), COALESCE(issue_id,''), md5(COALESCE(description,'')), created_at, updated_at FROM tbl_cdc_tasks WHERE 1=1`
+	var args []any
+	q, args = appendTenantFilter(q, args, tenantID)
+	if status != "" {
+		q += ` AND status=?`
+		args = append(args, status)
+	} else {
+		q += ` AND status<>?`
+		args = append(args, StatusSuperseded)
+	}
+	if taskType != "" {
+		q += ` AND task_type=?`
+		args = append(args, taskType)
+	}
+	q += ` ORDER BY created_at DESC`
+	rows, err := d.Query(q, args...)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer rows.Close()
+	var out []CDCTask
+	digests := map[string]string{}
+	for rows.Next() {
+		var t CDCTask
+		var digest string
+		if err := rows.Scan(&t.ID, &t.Name, &t.TaskType, &t.Status, &t.SourceID, &t.TargetID, &t.SourceDB, &t.TargetDB, &t.ParentID, &t.ApprovalStatus, &t.IssueID, &digest, &t.CreatedAt, &t.UpdatedAt); err != nil {
+			return nil, nil, err
+		}
+		digests[t.ID] = digest
+		out = append(out, t)
+	}
+	return out, digests, rows.Err()
+}
+
+// CDCDescriptions 按 id 批量取 description 正文。
+func (d *DB) CDCDescriptions(ids []string) (map[string]string, error) {
+	out := map[string]string{}
+	const chunk = 200
+	for start := 0; start < len(ids); start += chunk {
+		end := start + chunk
+		if end > len(ids) {
+			end = len(ids)
+		}
+		part := ids[start:end]
+		if len(part) == 0 {
+			continue
+		}
+		args := make([]any, 0, len(part))
+		for _, id := range part {
+			args = append(args, id)
+		}
+		q := `SELECT id, COALESCE(description,'') FROM tbl_cdc_tasks WHERE id IN (?` + strings.Repeat(",?", len(part)-1) + `)`
+		rows, err := d.Query(q, args...)
+		if err != nil {
+			return nil, err
+		}
+		for rows.Next() {
+			var id, desc string
+			if err := rows.Scan(&id, &desc); err != nil {
+				rows.Close()
+				return nil, err
+			}
+			out[id] = desc
+		}
+		err = rows.Err()
+		rows.Close()
+		if err != nil {
+			return nil, err
+		}
+	}
+	return out, nil
+}
+
 // ListCDCByParentID 列出某 init 下的子任务（可选按 task_type 过滤）。
 func (d *DB) ListCDCByParentID(parentID, taskType string) ([]CDCTask, error) {
 	parentID = strings.TrimSpace(parentID)

@@ -2,6 +2,7 @@ package handler
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -253,10 +254,57 @@ func (h *CDCHandler) MappingDDL(c *gin.Context) {
 		return
 	}
 	c.JSON(http.StatusOK, gin.H{"ok": true, "data": gin.H{
-		"target_table":     hit.Table,
-		"create_table_sql": hit.DDL,
-		"routine_load_sql": hit.Load,
+		"target_table":      hit.Table,
+		"create_table_sql":  hit.DDL,
+		"routine_load_sql":  hit.Load,
+		"ddl_customized":    hit.DDLCustomized,
+		"load_customized":   hit.LoadCustomized,
+		"reason":            hit.Reason,
+		"show_create_table": h.showCreateTable(ctx, t, hit.Table),
 	}})
+}
+
+func (h *CDCHandler) showCreateTable(ctx context.Context, t *store.CDCTask, table string) string {
+	if h == nil || t == nil || strings.TrimSpace(t.TargetID) == "" || strings.TrimSpace(table) == "" || strings.TrimSpace(t.TargetDB) == "" {
+		return ""
+	}
+	inst, err := cdc.LoadTaskTargetConn(h.Store, t)
+	if err != nil || inst == nil {
+		return ""
+	}
+	db, err := dbmig.OpenInstance(ctx, inst, h.Secret, t.TargetDB)
+	if err != nil {
+		return ""
+	}
+	defer db.Close()
+	q := fmt.Sprintf("SHOW CREATE TABLE `%s`.`%s`", strings.ReplaceAll(t.TargetDB, "`", "``"), strings.ReplaceAll(table, "`", "``"))
+	rows, err := db.QueryContext(ctx, q)
+	if err != nil {
+		return ""
+	}
+	defer rows.Close()
+	if !rows.Next() {
+		return ""
+	}
+	cols, err := rows.Columns()
+	if err != nil || len(cols) == 0 {
+		return ""
+	}
+	vals := make([]sql.NullString, len(cols))
+	ptrs := make([]any, len(cols))
+	for i := range vals {
+		ptrs[i] = &vals[i]
+	}
+	if rows.Scan(ptrs...) != nil {
+		return ""
+	}
+	if len(vals) >= 2 && vals[1].Valid {
+		return vals[1].String
+	}
+	if vals[0].Valid {
+		return vals[0].String
+	}
+	return ""
 }
 
 func (h *CDCHandler) Logs(c *gin.Context) {

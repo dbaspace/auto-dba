@@ -4,8 +4,11 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
+	"sync"
+	"time"
 
 	"auto-dba/internal/dbmig"
 	"auto-dba/internal/store"
@@ -94,48 +97,17 @@ func (o *Orchestrator) applyAddTable(ctx context.Context, t *store.CDCTask, from
 		}
 		o.appendLog(t, "INFO", "debezium", "connector include.list 已合并")
 	}
-	if runSR && extra["auto_create_table"] != "false" && strings.TrimSpace(t.TargetID) != "" {
-		parentMaps := ParseMappingsJSON(parentExtra["mappings"])
-		addMaps := ParseMappingsJSON(extra["mappings"])
-		provisionMaps, reused := splitAddTableMapsForProvision(addMaps, parentMaps, tables)
-		for _, tgt := range reused {
-			o.appendLog(t, "INFO", "starrocks", "shard extension: skip SR/RL for existing target "+tgt)
+	if runSR {
+		summary, err := o.provisionAddTableStarRocks(ctx, t, extra, parentExtra, tables)
+		if summary != "" {
+			extra["sr_provision_summary"] = summary
 		}
-		if len(provisionMaps) == 0 && len(reused) > 0 {
-			o.appendLog(t, "INFO", "starrocks", "全部为分表扩展复用，跳过 StarRocks 建表/RL")
-		} else if len(provisionMaps) > 0 || len(addMaps) == 0 {
-			previewTask := *t
-			if len(provisionMaps) > 0 {
-				previewExtra := parseTaskExtra(t.Description)
-				if b, merr := json.Marshal(provisionMaps); merr == nil {
-					previewExtra["mappings"] = string(b)
-				}
-				var provTables []string
-				for _, m := range provisionMaps {
-					provTables = append(provTables, m.SourceTables...)
-					if tt := strings.TrimSpace(m.TargetTable); tt != "" {
-						provTables = append(provTables, tt)
-					}
-				}
-				if len(provTables) > 0 {
-					previewExtra["tables"] = strings.Join(uniqueFoldPreserve(provTables), ",")
-				}
-				text, _ := splitCDCDesc(t.Description)
-				b, _ := json.Marshal(previewExtra)
-				previewTask.Description = strings.TrimSpace(text + "\n-- auto-dba-cdc:" + string(b))
-			}
-			sqlText, err := PreviewTargetSQL(ctx, o.Store, o.Secret, &previewTask)
-			if err != nil {
-				o.appendLog(t, "WARN", "starrocks", "预览目标 SQL 失败: "+err.Error())
-			} else if o.Cfg.Enabled {
-				if err := o.applyTargetSQL(ctx, t, sqlText); err != nil {
-					extra["error_step"] = "starrocks"
-					o.appendLog(t, "ERROR", "starrocks", err.Error())
-					o.saveExtra(t, extra)
-					_ = o.Store.UpdateCDCStatus(t.ID, store.StatusFailed, t.ApprovalStatus)
-					return err
-				}
-			}
+		if err != nil {
+			extra["error_step"] = "starrocks"
+			o.appendLog(t, "ERROR", "starrocks", err.Error())
+			o.saveExtra(t, extra)
+			_ = o.Store.UpdateCDCStatus(t.ID, store.StatusFailed, t.ApprovalStatus)
+			return err
 		}
 	}
 	if fromStep == "" || fromStep == "pg" || fromStep == "kafka" || fromStep == "debezium" || fromStep == "starrocks" || fromStep == "snapshot" {
@@ -174,6 +146,9 @@ func (o *Orchestrator) canonicalizeAddTableMappings(ctx context.Context, t, pare
 		return
 	}
 	extra["mappings"] = string(b)
+	if n := dropMergedSingleTableOverrides(extra, merged); n > 0 {
+		o.appendLog(t, "INFO", "orchestrate", fmt.Sprintf("已清理 %d 条被并入分表组的单表 SQL 覆盖", n))
+	}
 	o.saveExtra(t, extra)
 	o.appendLog(t, "INFO", "orchestrate", fmt.Sprintf("%d 张表匹配已有分表路由，已并入分表组: %s", len(merged), JoinSample(merged, 30)))
 }
@@ -290,6 +265,7 @@ func (o *Orchestrator) stepAddTableDebezium(ctx context.Context, t, parent *stor
 		bindings = []ShardDbBinding{{DbName: parent.SourceDB, PublicationName: pub, SlotName: slot, ConnectorName: connector}}
 	}
 	maps := ParseMappingsJSON(extra["mappings"])
+	ctx = WithConnectRetryLog(ctx, func(msg string) { o.appendLog(t, "INFO", "debezium", msg) })
 	for _, b := range bindings {
 		name := defaultStr(b.ConnectorName, connector)
 		base := o.persistConnectBase(parentExtra)
@@ -297,6 +273,7 @@ func (o *Orchestrator) stepAddTableDebezium(ctx context.Context, t, parent *stor
 			o.appendLog(t, "INFO", "debezium", "跳过 connector 更新 name="+name)
 			continue
 		}
+		unlock := lockConnectBase(base)
 		dbMaps := make([]TableMapping, 0, len(maps))
 		for _, m := range maps {
 			if MappingAppliesToDB(m, b.DbName) {
@@ -305,35 +282,67 @@ func (o *Orchestrator) stepAddTableDebezium(ctx context.Context, t, parent *stor
 		}
 		dbTables := TablesForShardDB(maps, tables, b.DbName)
 		if len(dbMaps) == 0 && len(dbTables) == 0 {
+			unlock()
 			o.appendLog(t, "INFO", "debezium", fmt.Sprintf("分库 %s 无映射表，跳过 connector=%s", b.DbName, name))
 			continue
 		}
-		cfg, err := o.ConnectorConfig(ctx, parentExtra, name)
+		err := o.addTableUpdateConnector(ctx, t, parentExtra, base, name, schema, b.DbName, dbTables, dbMaps)
+		unlock()
 		if err != nil {
-			return fmt.Errorf("读取 connector %s: %w", name, err)
-		}
-		if cfg == nil {
-			cfg = CurrentConfigFromExtra(parentExtra)
-		}
-		before := cloneStringMap(cfg)
-		changed := MergeAddTableConnectorConfig(cfg, schema, dbTables, dbMaps)
-		if !changed {
-			o.appendLog(t, "INFO", "debezium", fmt.Sprintf("include.list/transforms 无变化，跳过 PUT db=%s connector=%s", b.DbName, name))
-			continue
-		}
-		if err := o.PutConnectorConfig(ctx, parentExtra, name, cfg); err != nil {
 			return err
 		}
-		addedInclude, shardRouters := describeAddTableConnectorDelta(before, cfg, dbMaps)
-		msg := fmt.Sprintf("db=%s connector=%s 新增 include=%s 分表路由=%s",
-			b.DbName, name, JoinSample(addedInclude, 20), JoinSample(shardRouters, 20))
-		o.appendLogFull(t, "", "INFO", "debezium", msg, MarshalConfigMap(cfg), "")
-		if o.Store != nil {
-			_, _ = SaveConnectorConfigVersionIfChanged(o.Store, VersionTaskID(t), before, VersionSourceAddTable, "", "")
-		}
-		o.restartConnectorBestEffort(ctx, t, parentExtra, name)
 	}
 	return nil
+}
+
+// addTableUpdateConnector 读取并合并单个 connector 的 include.list，PUT 后重启并等待回到 RUNNING。
+// 调用方持有该 Connect 地址的锁，避免多个加表同时改配置互相触发 rebalance。
+func (o *Orchestrator) addTableUpdateConnector(ctx context.Context, t *store.CDCTask, parentExtra map[string]string, base, name, schema, dbName string, dbTables []string, dbMaps []TableMapping) error {
+	cfg, err := o.ConnectorConfig(ctx, parentExtra, name)
+	if err != nil {
+		return fmt.Errorf("读取 connector %s: %w", name, err)
+	}
+	if cfg == nil {
+		cfg = CurrentConfigFromExtra(parentExtra)
+	}
+	before := cloneStringMap(cfg)
+	if !MergeAddTableConnectorConfig(cfg, schema, dbTables, dbMaps) {
+		o.appendLog(t, "INFO", "debezium", fmt.Sprintf("include.list/transforms 无变化，跳过 PUT db=%s connector=%s", dbName, name))
+		return nil
+	}
+	if err := o.PutConnectorConfig(ctx, parentExtra, name, cfg); err != nil {
+		return fmt.Errorf("更新 connector %s 配置: %w", name, err)
+	}
+	addedInclude, shardRouters := describeAddTableConnectorDelta(before, cfg, dbMaps)
+	msg := fmt.Sprintf("db=%s connector=%s 新增 include=%s 分表路由=%s",
+		dbName, name, JoinSample(addedInclude, 20), JoinSample(shardRouters, 20))
+	o.appendLogFull(t, "", "INFO", "debezium", msg, MarshalConfigMap(cfg), "")
+	if o.Store != nil {
+		_, _ = SaveConnectorConfigVersionIfChanged(o.Store, VersionTaskID(t), before, VersionSourceAddTable, "", "")
+	}
+	o.restartConnectorBestEffort(ctx, t, parentExtra, name)
+	switch werr := connectWaitRunning(ctx, base, name, addTableSettleTimeout); {
+	case werr == nil:
+		o.appendLog(t, "INFO", "debezium", "connector "+name+" 及其 task 已 RUNNING")
+	case errors.Is(werr, errNotSettled):
+		o.appendLog(t, "WARN", "debezium", fmt.Sprintf("connector %s 在 %s 内未全部进入 RUNNING，继续后续步骤；请稍后在全链路状态确认", name, addTableSettleTimeout))
+	default:
+		o.appendLog(t, "WARN", "debezium", "connector 状态异常："+werr.Error())
+	}
+	return nil
+}
+
+// addTableSettleTimeout 加表 PUT config 后等待 connector 稳定的上限；变量便于单测缩短。
+var addTableSettleTimeout = 60 * time.Second
+
+var connectBaseLocks sync.Map
+
+// lockConnectBase 同一 Connect 集群上的 connector 改配置串行执行，返回解锁函数。
+func lockConnectBase(base string) func() {
+	v, _ := connectBaseLocks.LoadOrStore(NormalizeConnectBaseURL(base), &sync.Mutex{})
+	mu := v.(*sync.Mutex)
+	mu.Lock()
+	return mu.Unlock
 }
 
 // describeAddTableConnectorDelta 汇总本次相对 before 新增的 include 项，以及映射中的分表路由逻辑名。
@@ -950,6 +959,237 @@ func selectedAlterColumns(cols []SchemaDiffColumn) []SchemaDiffColumn {
 		out = append(out, c)
 	}
 	return out
+}
+
+// provisionAddTableStarRocks 按开关、目标端和复用核实决定建表。跳过写明原因；预览或执行失败返回错误，调用方标记可从 starrocks 重试。
+func (o *Orchestrator) provisionAddTableStarRocks(ctx context.Context, t *store.CDCTask, extra, parentExtra map[string]string, tables []string) (string, error) {
+	if extra["auto_create_table"] == "false" {
+		o.appendLog(t, "INFO", "starrocks", "手动 DDL，跳过自动建表和 Routine Load")
+		return "手动 DDL，已跳过自动建表和 Routine Load", nil
+	}
+	if strings.TrimSpace(t.TargetID) == "" {
+		o.appendLog(t, "INFO", "starrocks", "未配置目标端，跳过自动建表和 Routine Load")
+		return "未配置目标端，已跳过自动建表和 Routine Load", nil
+	}
+	parentMaps := ParseMappingsJSON(parentExtra["mappings"])
+	addMaps := ParseMappingsJSON(extra["mappings"])
+	provisionMaps, reused := splitAddTableMapsForProvision(addMaps, parentMaps, tables)
+	keep, promote, note := o.confirmReusedTargets(ctx, t, extra, addMaps, reused)
+	if len(promote) > 0 {
+		seen := map[string]struct{}{}
+		for _, m := range provisionMaps {
+			seen[strings.ToLower(strings.TrimSpace(m.TargetTable))] = struct{}{}
+		}
+		for _, m := range promote {
+			k := strings.ToLower(strings.TrimSpace(m.TargetTable))
+			if k == "" {
+				continue
+			}
+			if _, ok := seen[k]; ok {
+				continue
+			}
+			seen[k] = struct{}{}
+			provisionMaps = append(provisionMaps, m)
+		}
+		if note != "" {
+			o.appendLog(t, "INFO", "starrocks", note)
+		}
+	}
+	for _, tgt := range keep {
+		o.appendLog(t, "INFO", "starrocks", "分表目标 "+tgt+" 的表和 Routine Load 已存在，跳过重建")
+	}
+	if len(provisionMaps) == 0 {
+		if len(keep) > 0 {
+			msg := fmt.Sprintf("复用 %d 个分表目标，表和 Routine Load 均已存在，跳过建表", len(keep))
+			o.appendLog(t, "INFO", "starrocks", msg)
+			return msg, nil
+		}
+		o.appendLog(t, "INFO", "starrocks", "没有需要建表的映射，跳过 StarRocks")
+		return "没有需要建表的映射，已跳过", nil
+	}
+	previewTask := *t
+	previewExtra := parseTaskExtra(t.Description)
+	if b, merr := json.Marshal(provisionMaps); merr == nil {
+		previewExtra["mappings"] = string(b)
+	}
+	var provTables []string
+	for _, m := range provisionMaps {
+		provTables = append(provTables, m.SourceTables...)
+		if tt := strings.TrimSpace(m.TargetTable); tt != "" {
+			provTables = append(provTables, tt)
+		}
+	}
+	if len(provTables) > 0 {
+		previewExtra["tables"] = strings.Join(uniqueFoldPreserve(provTables), ",")
+	}
+	text, _ := splitCDCDesc(t.Description)
+	b, _ := json.Marshal(previewExtra)
+	previewTask.Description = strings.TrimSpace(text + "\n-- auto-dba-cdc:" + string(b))
+	sqlText, err := PreviewTargetSQL(ctx, o.Store, o.Secret, &previewTask)
+	if err != nil {
+		return "预览目标 SQL 失败: " + err.Error(), fmt.Errorf("预览目标 SQL 失败: %w", err)
+	}
+	if !o.Cfg.Enabled {
+		msg := fmt.Sprintf("CDC 编排未启用，仅生成目标 SQL，跳过自动执行（待建 %d 张表）", len(provisionMaps))
+		o.appendLog(t, "INFO", "starrocks", msg)
+		return msg, nil
+	}
+	if err := o.applyTargetSQL(ctx, t, sqlText); err != nil {
+		return "执行目标 SQL 失败: " + err.Error(), err
+	}
+	o.appendLog(t, "INFO", "starrocks", fmt.Sprintf("已执行建表和 Routine Load：%d 张表", len(provisionMaps)))
+	summary := fmt.Sprintf("新建 %d 张表、%d 个 Routine Load", len(provisionMaps), len(provisionMaps))
+	if len(keep) > 0 {
+		summary += fmt.Sprintf("，复用 %d 个分表目标", len(keep))
+	}
+	if note != "" {
+		summary += "（" + note + "）"
+	}
+	return summary, nil
+}
+
+// confirmReusedTargets 父任务已有同名目标时，核实 StarRocks 表和 Routine Load 都在才跳过；缺一则放回建表列表。
+func (o *Orchestrator) confirmReusedTargets(ctx context.Context, t *store.CDCTask, extra map[string]string, addMaps []TableMapping, reused []string) (keep []string, promote []TableMapping, note string) {
+	if len(reused) == 0 {
+		return nil, nil, ""
+	}
+	byTarget := map[string]TableMapping{}
+	for _, m := range addMaps {
+		k := strings.ToLower(strings.TrimSpace(m.TargetTable))
+		if k != "" {
+			byTarget[k] = m
+		}
+	}
+	mappingFor := func(name string) TableMapping {
+		if m, ok := byTarget[strings.ToLower(name)]; ok {
+			return m
+		}
+		return TableMapping{SourceTables: []string{name}, TargetTable: name}
+	}
+	db, err := o.openTargetDB(ctx, t)
+	if err != nil {
+		for _, name := range reused {
+			promote = append(promote, mappingFor(name))
+		}
+		return nil, promote, "无法连接目标端核实已有表，改为执行建表: " + err.Error()
+	}
+	defer db.Close()
+	spec := TaskRoutineLoadSpec(o.Store, t, extra)
+	var missing []string
+	for _, name := range reused {
+		tableOK, rlOK, cerr := srTargetAndLoadReady(ctx, db, t.TargetDB, spec, name)
+		if cerr != nil || !tableOK || !rlOK {
+			promote = append(promote, mappingFor(name))
+			why := "缺表或 Routine Load"
+			switch {
+			case cerr != nil:
+				why = cerr.Error()
+			case tableOK && !rlOK:
+				why = "缺 Routine Load"
+			case !tableOK && rlOK:
+				why = "缺表"
+			}
+			missing = append(missing, name+"（"+why+"）")
+			continue
+		}
+		keep = append(keep, name)
+	}
+	if len(missing) > 0 {
+		note = "父任务同名目标在 StarRocks 不完整，已补建: " + strings.Join(missing, ", ")
+	}
+	return keep, promote, note
+}
+
+func srTargetAndLoadReady(ctx context.Context, db *sql.DB, targetDB string, spec RoutineLoadSpec, table string) (bool, bool, error) {
+	ok, err := srTableExists(ctx, db, targetDB, table)
+	if err != nil {
+		return false, false, err
+	}
+	states := ResolveTaskRoutineLoads(ctx, db, targetDB, spec, []string{table})
+	rl := PipelineRoutineLoad{State: "NOT_FOUND", Source: RLSourceMissing}
+	if len(states) > 0 {
+		rl = states[0]
+	}
+	return ok, !reusedTargetNeedsProvision(true, rl), nil
+}
+
+// reusedTargetNeedsProvision 表不存在，或 Routine Load 缺失/已停止时需要建表。
+func reusedTargetNeedsProvision(tableExists bool, rl PipelineRoutineLoad) bool {
+	if !tableExists {
+		return true
+	}
+	if rl.Source == RLSourceMissing || strings.EqualFold(strings.TrimSpace(rl.State), "NOT_FOUND") {
+		return true
+	}
+	return false
+}
+
+// dropMergedSingleTableOverrides 单表并入分表组后，删掉按单表名保存的 SQL 覆盖，避免压过分组后的 KEY。
+func dropMergedSingleTableOverrides(extra map[string]string, merged []string) int {
+	raw := strings.TrimSpace(extra["sql_overrides"])
+	if raw == "" || raw == "{}" || raw == "[]" || len(merged) == 0 {
+		return 0
+	}
+	drop := map[string]struct{}{}
+	for _, line := range merged {
+		src, _, ok := strings.Cut(line, " -> ")
+		src = strings.ToLower(strings.TrimSpace(src))
+		if ok && src != "" {
+			drop[src] = struct{}{}
+		}
+	}
+	if len(drop) == 0 {
+		return 0
+	}
+	var obj map[string]json.RawMessage
+	if json.Unmarshal([]byte(raw), &obj) == nil && len(obj) > 0 {
+		n := 0
+		for k := range obj {
+			if _, ok := drop[strings.ToLower(strings.TrimSpace(k))]; ok {
+				delete(obj, k)
+				n++
+			}
+		}
+		if n == 0 {
+			return 0
+		}
+		if len(obj) == 0 {
+			delete(extra, "sql_overrides")
+			return n
+		}
+		b, err := json.Marshal(obj)
+		if err != nil {
+			return 0
+		}
+		extra["sql_overrides"] = string(b)
+		return n
+	}
+	ovs := ParseSQLOverrides(raw)
+	if len(ovs) == 0 {
+		return 0
+	}
+	keep := make([]SQLOverride, 0, len(ovs))
+	n := 0
+	for _, ov := range ovs {
+		if _, ok := drop[strings.ToLower(ov.TargetTable)]; ok {
+			n++
+			continue
+		}
+		keep = append(keep, ov)
+	}
+	if n == 0 {
+		return 0
+	}
+	if len(keep) == 0 {
+		delete(extra, "sql_overrides")
+		return n
+	}
+	b, err := json.Marshal(keep)
+	if err != nil {
+		return 0
+	}
+	extra["sql_overrides"] = string(b)
+	return n
 }
 
 // mappingReusesParentTarget 分表扩展：目标表已在父 mappings 中则跳过 SR/RL 重建。

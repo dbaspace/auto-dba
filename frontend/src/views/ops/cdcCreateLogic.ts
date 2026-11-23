@@ -110,6 +110,9 @@ export interface SqlPreviewItem {
   source: string
   ddl: string
   load: string
+  ddl_generated?: string
+  load_generated?: string
+  reason?: string
   skipped?: boolean
 }
 

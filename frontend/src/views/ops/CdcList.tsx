@@ -133,6 +133,29 @@ const DEFAULT_COLS = ['name', 'type', 'source', 'target', 'tables', 'debezium', 
 
 type TabKey = 'running' | 'pending' | 'approval_result'
 
+const LIST_CACHE_PREFIX = 'auto-dba.cdc-list.'
+
+function readListCache(key: string): any[] | null {
+  try {
+    const raw = JSON.parse(sessionStorage.getItem(key) || 'null')
+    return Array.isArray(raw) ? raw : null
+  } catch {
+    return null
+  }
+}
+
+function writeListCache(key: string, rows: any[]) {
+  try {
+    sessionStorage.setItem(key, JSON.stringify(rows.map(({ _pipeline, _extra, ...r }) => r)))
+  } catch {
+    /* 配额不足时放弃缓存 */
+  }
+}
+
+function withExtra(rows: any[]): any[] {
+  return rows.map((r: any) => ({ ...r, _extra: decodeCdcExtra(r?.description).extra }))
+}
+
 function loadCols(): string[] {
   try {
     const raw = JSON.parse(localStorage.getItem(COL_STORE) || '[]')
@@ -178,6 +201,8 @@ export default function CdcList() {
   const loadingRef = useRef(false)
   /** 手动刷新 / 首屏 load 后递增，触发当前页 pipeline 重探 */
   const [probeEpoch, setProbeEpoch] = useState(0)
+  const userId = String((user as { id?: string })?.id || '')
+  const listCacheKey = `${LIST_CACHE_PREFIX}${userId}.${currentTenantId}.${impersonating ? 'audit' : 'tenant'}`
 
   const instMap = useMemo(() => {
     const m = new Map<string, any>()
@@ -268,6 +293,12 @@ export default function CdcList() {
     return filtered.slice(start, start + pageSize)
   }, [filtered, page, pageSize])
 
+  const failedAddTables = useMemo(
+    () => filtered.filter((r) => r.task_type === 'add_table' && (r.status === 'failed' || r.status === 'error') && !isPending(r)),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [filtered],
+  )
+
   const runningLabel = tab === 'running' ? `运行列表 (${filtered.length || runningCount})` : '运行列表'
 
   const emptyText =
@@ -353,29 +384,28 @@ export default function CdcList() {
     setEnvOptions(opts)
   }
 
-  async function load(opts?: { force?: boolean }) {
+  /** background：已有缓存行在展示时不转圈，失败保留缓存行 */
+  async function load(opts?: { force?: boolean; background?: boolean }) {
     const now = Date.now()
     if (!opts?.force && now - lastManualRefreshRef.current < CDC_LIST_MANUAL_REFRESH_MIN_MS) {
       return
     }
     lastManualRefreshRef.current = now
     loadingRef.current = true
-    setLoading(true)
+    if (!opts?.background) setLoading(true)
     setLoadError('')
     try {
-      const tasksRes = await api.get('/cdc-sync/tasks')
-      const rows = (tasksRes.data.data || []).map((r: any) => ({
-        ...r,
-        _extra: decodeCdcExtra(r?.description).extra,
-      }))
+      const tasksRes = await api.get('/cdc-sync/tasks', opts?.background ? { silent: true } : undefined)
+      const raw = tasksRes.data.data || []
+      writeListCache(listCacheKey, raw)
       // 不带 _pipeline：清空探测缓存，配合 probeEpoch 强制重探当前页
-      setAllRows(rows)
+      setAllRows(withExtra(raw))
       setSelectedKeys([])
       setProbeEpoch((n) => n + 1)
-      void loadSideData()
       void loadDriftCache()
     } catch (e: any) {
-      setLoadError(e?.response?.data?.message || e?.message || '加载失败')
+      const msg = e?.response?.data?.message || e?.message || '加载失败'
+      setLoadError(opts?.background ? `${msg}（当前为缓存数据）` : msg)
     } finally {
       loadingRef.current = false
       setLoading(false)
@@ -413,6 +443,31 @@ export default function CdcList() {
       return
     }
     await run()
+  }
+
+  function retryFailedAddTables() {
+    const rows = failedAddTables
+    if (!rows.length) return
+    Modal.confirm({
+      title: `重试 ${rows.length} 个失败的加表任务？`,
+      content: '从各自失败步骤续跑。Kafka Connect 正在 rebalance 时，稍后点重试即可补完 Debezium 配置。',
+      okText: '批量重试',
+      cancelText: '取消',
+      onOk: async () => {
+        let ok = 0
+        let bad = 0
+        for (const row of rows) {
+          try {
+            await api.post(`/cdc-sync/tasks/${row.id}/retry`)
+            ok++
+          } catch {
+            bad++
+          }
+        }
+        message.info(bad ? `已提交 ${ok} 个，失败 ${bad} 个` : `已提交 ${ok} 个`)
+        await load({ force: true })
+      },
+    })
   }
 
   function remove(row: any) {
@@ -464,6 +519,7 @@ export default function CdcList() {
     try {
       const { data } = await api.get('/cdc-sync/tasks', { silent: true }).catch(() => ({ data: null as any }))
       if (!data) return
+      writeListCache(listCacheKey, data.data || [])
       setAllRows((prev) => {
         const pipes = new Map(prev.map((r) => [r.id, r._pipeline]))
         const extras = new Map(prev.map((r) => [r.id, r._extra]))
@@ -478,11 +534,22 @@ export default function CdcList() {
     }
   }
 
-  // 初始化 & tab 切换
+  // 初始化：只拉一次列表；有会话缓存时先展示缓存，后台刷新不转圈
+  const initLoadedRef = useRef(false)
   useEffect(() => {
-    void load({ force: true })
+    if (initLoadedRef.current) return
+    initLoadedRef.current = true
+    const cached = readListCache(listCacheKey)
+    if (cached) {
+      setAllRows(withExtra(cached))
+      setProbeEpoch((n) => n + 1)
+    }
+    void load({ force: true, background: Boolean(cached) })
+    void loadSideData()
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
+
+  const tabParamInitRef = useRef(true)
 
   useEffect(() => {
     if (!impersonating) return
@@ -542,8 +609,10 @@ export default function CdcList() {
       setPage(1)
       setFilterType(t === 'running' ? 'init' : '')
       setFilterStatus('')
-      void load({ force: true })
+      // 首次挂载由初始化 effect 拉取；之后 URL 切 tab 只静默刷新，不清空、不转圈
+      if (!tabParamInitRef.current) void refreshTasks()
     }
+    tabParamInitRef.current = false
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [searchParams])
 
@@ -977,9 +1046,14 @@ export default function CdcList() {
               <Button type="primary" htmlType="button" loading={loading} onClick={() => { setPage(1); void load({ force: true }) }}>
                 查询
               </Button>
-              <Button htmlType="button" icon={<ReloadOutlined />} loading={loading} onClick={() => void load({ force: true })}>
+              <Button htmlType="button" icon={<ReloadOutlined />} loading={loading} onClick={() => { void load({ force: true }); void loadSideData() }}>
                 刷新
               </Button>
+              {failedAddTables.length > 0 && (
+                <Button htmlType="button" onClick={retryFailedAddTables}>
+                  批量重试失败的加表（{failedAddTables.length}）
+                </Button>
+              )}
             </Space>
           </Form.Item>
         </Form>

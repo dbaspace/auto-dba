@@ -481,7 +481,7 @@ func (h *CDCHandler) createChildFromPublication(c *gin.Context, taskType string)
 		"connector_name": parentExtra["connector_name"], "topic_prefix": parentExtra["topic_prefix"],
 		"debezium_mode": parentExtra["debezium_mode"], "connector_id": parentExtra["connector_id"],
 		"connect_base_url": parentExtra["connect_base_url"],
-		"env":              parentExtra["env"], "auto_create_table": parentExtra["auto_create_table"] == "true",
+		"env":              parentExtra["env"], "auto_create_table": parentExtra["auto_create_table"] != "false",
 	}
 	child := store.CDCTask{
 		Name: parent.Name + "_" + suffix, TaskType: taskType, ParentID: parent.ID,

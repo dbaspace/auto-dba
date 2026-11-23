@@ -186,8 +186,19 @@ func TestSyncCDCAfterIssueApplyFailureKeepsApproved(t *testing.T) {
 	})
 
 	h := &TicketHandler{Store: db, CDC: cdc.NewOrchestrator(db, "", config.CDCConfig{})}
-	if err := h.syncCDCAfterIssue(issue, store.StatusApproved); err == nil {
-		t.Fatal("apply should fail without parent")
+	if err := h.syncCDCAfterIssue(issue, store.StatusApproved); err != nil {
+		t.Fatalf("add_table should run in background, got %v", err)
+	}
+	deadline := time.Now().Add(10 * time.Second)
+	start := time.Now().Add(time.Second)
+	for time.Now().Before(start) {
+		if h.CDC.ApplyingInBackground(task.ID) {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	for h.CDC.ApplyingInBackground(task.ID) && time.Now().Before(deadline) {
+		time.Sleep(50 * time.Millisecond)
 	}
 	after, _ := db.GetIssue(issue.ID)
 	if after == nil || after.Status != store.StatusApproved {
@@ -210,7 +221,7 @@ func TestSyncCDCAfterIssueApplyFailureKeepsApproved(t *testing.T) {
 	if err := h.syncCDCAfterIssue(issue, store.StatusApproved); err != nil {
 		t.Fatalf("alter_schema should run in background, got %v", err)
 	}
-	deadline := time.Now().Add(10 * time.Second)
+	deadline = time.Now().Add(10 * time.Second)
 	for h.CDC.ApplyingInBackground(alter.ID) && time.Now().Before(deadline) {
 		time.Sleep(50 * time.Millisecond)
 	}

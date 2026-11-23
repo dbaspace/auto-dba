@@ -2,8 +2,11 @@ package cdc
 
 import (
 	"encoding/json"
+	"regexp"
 	"strings"
 )
+
+var ddlKeyClauseRe = regexp.MustCompile(`(?i)(?:UNIQUE|PRIMARY|DUPLICATE)\s+KEY\s*\(([^)]*)\)`)
 
 type SQLOverride struct {
 	TargetTable    string `json:"target_table"`
@@ -74,9 +77,13 @@ func ApplySQLOverrides(items []TargetSQLItem, overrides []SQLOverride) []TargetS
 			continue
 		}
 		if ov.CreateTableSQL != "" {
-			items[i].DDL = ov.CreateTableSQL
-			items[i].DDLCustomized = true
-			items[i].Skipped = false
+			if reason := sqlOverrideKeyMismatch(items[i].KeyColumns, ov.CreateTableSQL); reason != "" {
+				items[i].Reason = strings.TrimSpace(items[i].Reason + " " + reason)
+			} else {
+				items[i].DDL = ov.CreateTableSQL
+				items[i].DDLCustomized = true
+				items[i].Skipped = false
+			}
 		}
 		if ov.RoutineLoadSQL != "" {
 			if topicsOK, expected := routineLoadTopicsMatch(ov.RoutineLoadSQL, expectedTopicsFromLoad(items[i].Load)); topicsOK || expected == "" {
@@ -124,6 +131,46 @@ func toString(v any) string {
 	}
 	s := strings.TrimSpace(string(b))
 	return strings.Trim(s, `"`)
+}
+
+func sqlOverrideKeyMismatch(want []string, ddl string) string {
+	if len(want) == 0 {
+		return ""
+	}
+	got, ok := ddlKeyColumns(ddl)
+	if ok && keyListEqual(want, got) {
+		return ""
+	}
+	return "自定义 DDL 的 KEY 与映射不一致，已使用自动生成"
+}
+
+func ddlKeyColumns(sql string) ([]string, bool) {
+	m := ddlKeyClauseRe.FindStringSubmatch(sql)
+	if m == nil {
+		return nil, false
+	}
+	parts := strings.Split(m[1], ",")
+	cols := make([]string, 0, len(parts))
+	for _, p := range parts {
+		p = strings.TrimSpace(p)
+		p = strings.Trim(p, "`\"[]")
+		if p != "" {
+			cols = append(cols, p)
+		}
+	}
+	return cols, len(cols) > 0
+}
+
+func keyListEqual(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if !strings.EqualFold(strings.TrimSpace(a[i]), strings.TrimSpace(b[i])) {
+			return false
+		}
+	}
+	return true
 }
 
 func expectedTopicsFromLoad(sql string) string {

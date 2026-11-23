@@ -166,6 +166,7 @@ func Run(cfg *config.Config, configPath string) {
 	authH := &handler.AuthHandler{Store: db, Cfg: cfg, Sessions: sessStore}
 	loginSessH := &handler.LoginSessionHandler{Store: db, Sessions: sessStore}
 	cdcH := &handler.CDCHandler{Store: db, Cfg: cfg, Secret: fieldCrypto}
+	go cdcH.WarmListCache()
 	slotH := &handler.SlotHandler{Store: db, Secret: fieldCrypto}
 	jobReg := jobreg.New(db)
 	jobboot.RegisterPlatformJobs(jobReg, jobboot.Deps{

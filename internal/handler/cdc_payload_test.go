@@ -182,6 +182,34 @@ func TestSlimCDCDescriptionForList(t *testing.T) {
 	}
 }
 
+func TestSlimCDCDescriptionForListSkipsNormalize(t *testing.T) {
+	t.Parallel()
+	for _, desc := range []string{
+		"plain",
+		"note\n-- auto-dba-cdc:{\"env\":\"test\",\"tables\":\"[\\\"a\\\",\\\"b\\\"]\",\"source_db_names\":\"[\\\"d1\\\"]\",\"mappings\":\"[{\\\"target_table\\\":\\\"t\\\",\\\"source_tables\\\":[\\\"a\\\",\\\"b\\\"]}]\"}",
+		`-- auto-dba-cdc:{"env":"beijing","tables":["a"],"mappings":[{"target_table":"t1","source_tables":["a"]}]}`,
+	} {
+		if a, b := slimCDCDescriptionForList(normalizeCDCDescription(desc)), slimCDCDescriptionForList(desc); a != b {
+			t.Fatalf("desc=%q\nwith normalize=%q\nwithout=%q", desc, a, b)
+		}
+	}
+}
+
+func TestCDCSlimCacheDigest(t *testing.T) {
+	t.Parallel()
+	c := &cdcSlimCache{entries: map[string]cdcSlimEntry{}}
+	c.put("id1", "d1", "slim1")
+	if got, ok := c.get("id1", "d1"); !ok || got != "slim1" {
+		t.Fatalf("hit got=%q ok=%v", got, ok)
+	}
+	if _, ok := c.get("id1", "d2"); ok {
+		t.Fatal("digest change should miss")
+	}
+	if _, ok := c.get("id2", "d1"); ok {
+		t.Fatal("unknown id should miss")
+	}
+}
+
 func TestAlterSchemaForParent(t *testing.T) {
 	t.Parallel()
 	desc := `-- auto-dba-cdc:{"alter_schema_tables":[{"target_table":"t"}],"alter_schema_tables_by_parent":{"p1":[{"target_table":"t","columns":[{"name":"a"}]}],"p2":[]},"alter_schema_sql_overrides":{"p1":"ALTER TABLE t ADD COLUMN a INT;"}}`

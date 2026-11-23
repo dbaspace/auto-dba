@@ -377,6 +377,7 @@ export default function CdcCreate() {
   // ---- refs 镜像（供闭包/异步读取最新值） ----
   const formRef = useRef(form)
   formRef.current = form
+  const userToggledAutoCreate = useRef(false)
   const allowDraftPersist = useRef(false)
   const mappingsRef = useRef(mappings)
   mappingsRef.current = mappings
@@ -758,9 +759,28 @@ export default function CdcCreate() {
     const synced = syncTablesFromMappings(list)
     patchForm({ tables: synced.tables, table_map: synced.table_map })
   }
+  function mappingProvisionSig(list: CdcMapping[]) {
+    return list
+      .map((m) =>
+        [
+          m.target_table,
+          (m.key_columns || []).join(','),
+          (m.shard_keys || []).join(','),
+          m.is_shard_group ? '1' : '0',
+          (m.source_tables || []).join(','),
+        ].join('|'),
+      )
+      .join(';')
+  }
   function applyMappings(list: CdcMapping[]) {
+    const changed = mappingProvisionSig(mappingsRef.current) !== mappingProvisionSig(list)
     setMappings(list)
     syncMappingTables(list)
+    if (changed && sqlPreviewsRef.current.length) {
+      setSqlPreviews([])
+      sqlPreviewsRef.current = []
+      setSqlOpenKeys([])
+    }
   }
   function newMapping(opts: {
     source_tables: string[]
@@ -985,7 +1005,7 @@ export default function CdcCreate() {
   function resetMode(type: string) {
     const keep = emptyForm(infraDefaultsRef.current)
     keep.task_type = PAGE_TITLES[type] ? type : 'init'
-    if (keep.task_type === 'add_table') keep.auto_create_table = false
+    userToggledAutoCreate.current = false
     setForm(keep)
     formRef.current = keep
     setStep(0)
@@ -1343,7 +1363,12 @@ export default function CdcCreate() {
       debezium_mode: extra.debezium_mode || 'after_only',
       message_schema_mode: extra.message_schema_mode || 'without_schema',
       key_model: extra.key_model || 'unique_key',
-      auto_create_table: formRef.current.task_type === 'add_table' ? false : extra.auto_create_table !== false,
+      auto_create_table:
+        formRef.current.task_type === 'add_table'
+          ? userToggledAutoCreate.current
+            ? formRef.current.auto_create_table
+            : extra.auto_create_table !== false && !!(targetID && row.target_db)
+          : extra.auto_create_table !== false,
       sr_dynamic_partition_enable: extra.sr_dynamic_partition_enable === true,
       sr_partition_column: extra.sr_partition_column || '',
       kafka_bootstrap_servers: extra.kafka_bootstrap_servers || '',
@@ -1705,6 +1730,9 @@ export default function CdcCreate() {
             source: it.source,
             ddl: it.ddl || '',
             load: it.load || '',
+            ddl_generated: it.ddl || '',
+            load_generated: it.load || '',
+            reason: it.reason || '',
             skipped: it.skipped,
           }))
           setSqlPreviews(next)
@@ -1713,7 +1741,7 @@ export default function CdcCreate() {
         } else {
           const sql = data.data?.sql || ''
           if (sql) {
-            const next = [{ table: formRef.current.target_db || 'target', source: formRef.current.tables.join(','), ddl: sql, load: '' }]
+            const next = [{ table: formRef.current.target_db || 'target', source: formRef.current.tables.join(','), ddl: sql, load: '', ddl_generated: sql, load_generated: '' }]
             setSqlPreviews(next)
             sqlPreviewsRef.current = next
             retainSqlOpenKeys(next)
@@ -1752,6 +1780,7 @@ export default function CdcCreate() {
   }
 
   function onAddAutoCreate(v: boolean) {
+    userToggledAutoCreate.current = true
     patchForm({ auto_create_table: v })
     formRef.current = { ...formRef.current, auto_create_table: v }
     if (v || formRef.current.task_type !== 'add_table') return

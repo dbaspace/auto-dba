@@ -44,7 +44,11 @@ type CDCHandler struct {
 }
 
 func (h *CDCHandler) List(c *gin.Context) {
-	list, err := h.Store.ListCDCInTenant(effectiveListTenantID(h.Store, c), c.Query("status"), c.Query("task_type"))
+	t0 := time.Now()
+	// description 瘦身：去掉 mappings 等大字段，写入 list_table_counts，减轻首屏 payload；
+	// 瘦身结果按 md5 摘要缓存，未变化的任务不再从元库拉正文。
+	list, err := h.listCDCSlim(effectiveListTenantID(h.Store, c), c.Query("status"), c.Query("task_type"))
+	tDB := time.Since(t0)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"message": err.Error()})
 		return
@@ -54,19 +58,27 @@ func (h *CDCHandler) List(c *gin.Context) {
 	}
 	// 对齐 Hub CdcSyncList：列表只读 DB，can_reinit 按状态规则；不在列表同步探测 Connect。
 	// connector_missing / Connect 存在性仍由 Get / reinit candidates 的 AnnotateReinit 负责。
-	// description 瘦身：去掉 mappings 等大字段，写入 list_table_counts，减轻首屏 payload。
+	t1 := time.Now()
 	for i := range list {
-		list[i].Description = slimCDCDescriptionForList(normalizeCDCDescription(list[i].Description))
 		if ok, _ := cdc.ReinitEligibleStatus(&list[i]); ok {
 			list[i].CanReinit = true
 		}
 	}
+	tSlim := time.Since(t1)
+	t2 := time.Now()
 	audit := auditScope(h.Store, c)
 	if audit {
 		h.annotateCDCTenants(list)
 	}
 	h.annotateCDCInstances(list)
+	tInst := time.Since(t2)
+	c.Header("Server-Timing", fmt.Sprintf("db;dur=%.1f, flag;dur=%.1f, inst;dur=%.1f",
+		durMs(tDB), durMs(tSlim), durMs(tInst)))
 	c.JSON(http.StatusOK, gin.H{"data": list, "audit_scope": audit})
+}
+
+func durMs(d time.Duration) float64 {
+	return float64(d.Microseconds()) / 1000
 }
 
 func (h *CDCHandler) Get(c *gin.Context) {

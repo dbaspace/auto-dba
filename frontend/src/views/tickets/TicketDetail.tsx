@@ -13,6 +13,7 @@ import DnsChangeDiff, { payloadRows } from '../dns/DnsChangeDiff'
 import { countNonEmptyLines, lineVsStatementHint, shouldHintLineVsStatement } from './sqlStatementCount'
 import { envCodeForSource } from '../../utils/ticketEnv'
 import { permissionLabel } from '../../utils/dbPermissions'
+import { decodeCdcExtra } from '../ops/cdc'
 import type { AccessDomainRow } from '../../utils/instanceSource'
 import './TicketDetail.css'
 
@@ -372,6 +373,7 @@ export default function TicketDetail() {
   }
 
   const [item, setItem] = useState<any>(null)
+  const [cdcBrief, setCdcBrief] = useState<{ mode: string; result: string } | null>(null)
   const [notifyAudits, setNotifyAudits] = useState<any[] | null>(null)
   const [canApproveFlag, setCanApproveFlag] = useState(false)
   const [canStop, setCanStop] = useState(false)
@@ -450,6 +452,35 @@ export default function TicketDetail() {
       return null
     }
   }, [item])
+
+  useEffect(() => {
+    const m = String(item?.sql_content || '').match(/^cdc_sync\s+\S+\s+([0-9a-fA-F-]{36})/i)
+    const id = item?.issue_type === 'cdc_sync' ? m?.[1] || '' : ''
+    if (!id) {
+      setCdcBrief(null)
+      return
+    }
+    let stop = false
+    api
+      .get('/cdc-sync/tasks/' + id)
+      .then(({ data }) => {
+        if (stop) return
+        const row = data?.data || {}
+        const extra = decodeCdcExtra(row.description).extra
+        const mode = !row.target_instance_id && !extra.target_host
+          ? '未配置目标端'
+          : extra.auto_create_table === false
+            ? '手动 DDL'
+            : '自动建表 + Routine Load'
+        setCdcBrief({ mode, result: String(extra.sr_provision_summary || '') })
+      })
+      .catch(() => {
+        if (!stop) setCdcBrief(null)
+      })
+    return () => {
+      stop = true
+    }
+  }, [item?.id, item?.issue_type, item?.sql_content])
 
   const applyFields = useMemo<ApplyField[]>(() => {
     const it = item
@@ -720,9 +751,15 @@ export default function TicketDetail() {
     } else {
       fields.push({ key: 'approver', label: '指定审批人', value: it.assigned_to || '-' })
     }
+    if (it.issue_type === 'cdc_sync' && cdcBrief) {
+      fields.push({ key: 'cdc_target_mode', label: '目标端执行方式', value: cdcBrief.mode })
+      if (cdcBrief.result) {
+        fields.push({ key: 'cdc_sr_result', label: '本次执行结果', value: cdcBrief.result })
+      }
+    }
     fields.push({ key: 'created', label: '申请时间', value: fmtTime(it.created_at) })
     return fields
-  }, [item, inst, dbType, dbEnv, dbPath, createdbExtra, dqlExtra, resourceApplyExtra, accessDomains, envByInstanceId, envByHost])
+  }, [item, inst, dbType, dbEnv, dbPath, createdbExtra, dqlExtra, resourceApplyExtra, accessDomains, envByInstanceId, envByHost, cdcBrief])
 
   const canApprove = useMemo(() => {
     if (item?.status !== 'pending') return false

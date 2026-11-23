@@ -100,6 +100,20 @@ func (h *CDCHandler) AssignTenantBatch(c *gin.Context) {
 // annotateCDCInstances 为任务附源/目标实例摘要（同一实例只查一次）。
 func (h *CDCHandler) annotateCDCInstances(list []store.CDCTask) {
 	cache := map[string]*store.InstanceBrief{}
+	ids := make([]string, 0, len(list)*2)
+	for i := range list {
+		ids = append(ids, list[i].SourceID, list[i].TargetID)
+	}
+	if len(list) > 1 {
+		if found, err := h.Store.GetInstancesByIDs(ids); err == nil {
+			for _, id := range ids {
+				id = strings.TrimSpace(id)
+				if id != "" {
+					cache[id] = store.BriefOfInstance(found[id])
+				}
+			}
+		}
+	}
 	brief := func(id string) *store.InstanceBrief {
 		id = strings.TrimSpace(id)
 		if id == "" {

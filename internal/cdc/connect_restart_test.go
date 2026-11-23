@@ -135,6 +135,47 @@ func TestConnectRestartOtherErrorNoRetry(t *testing.T) {
 	}
 }
 
+func TestConnectGetConfigRetriesRebalanceThenOK(t *testing.T) {
+	fastConnectTimers(t)
+	var n int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n++
+		if n < 3 {
+			w.WriteHeader(http.StatusInternalServerError)
+			_, _ = w.Write([]byte(`{"error_code":500,"message":"Request cannot be completed because a rebalance is expected"}`))
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"table.include.list":"public.t"}`))
+	}))
+	defer srv.Close()
+	cfg, err := connectGetConfig(context.Background(), srv.URL, "rt_demo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg["table.include.list"] != "public.t" || n != 3 {
+		t.Fatalf("cfg=%v attempts=%d", cfg, n)
+	}
+}
+
+func TestConnectGetConfigOther500DoesNotRetry(t *testing.T) {
+	fastConnectTimers(t)
+	var n int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n++
+		w.WriteHeader(http.StatusInternalServerError)
+		_, _ = w.Write([]byte(`{"message":"boom"}`))
+	}))
+	defer srv.Close()
+	_, err := connectGetConfig(context.Background(), srv.URL, "rt_demo")
+	if err == nil || n != 1 {
+		t.Fatalf("err=%v attempts=%d", err, n)
+	}
+	if errors.Is(err, ErrConnectRebalance) {
+		t.Fatal("plain 500 is not rebalance")
+	}
+}
+
 func TestConnectWaitRunning(t *testing.T) {
 	fastConnectTimers(t)
 	serve := func(bodies ...string) *httptest.Server {

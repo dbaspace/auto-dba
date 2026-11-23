@@ -32,14 +32,15 @@ type TargetSQLParams struct {
 }
 
 type TargetSQLItem struct {
-	Source         string `json:"source"`
-	Table          string `json:"table"`
-	DDL            string `json:"ddl"`
-	Load           string `json:"load"`
-	Skipped        bool   `json:"skipped"`
-	Reason         string `json:"reason,omitempty"`
-	DDLCustomized  bool   `json:"ddl_customized,omitempty"`
-	LoadCustomized bool   `json:"load_customized,omitempty"`
+	Source         string   `json:"source"`
+	Table          string   `json:"table"`
+	DDL            string   `json:"ddl"`
+	Load           string   `json:"load"`
+	KeyColumns     []string `json:"key_columns,omitempty"`
+	Skipped        bool     `json:"skipped"`
+	Reason         string   `json:"reason,omitempty"`
+	DDLCustomized  bool     `json:"ddl_customized,omitempty"`
+	LoadCustomized bool     `json:"load_customized,omitempty"`
 }
 
 func isDigits(s string) bool {
@@ -174,6 +175,7 @@ func BuildTargetSQLItems(p TargetSQLParams, colsByTable map[string][]pgCol, pksB
 				dp = MergeStringMaps(DefaultSRDynamicPartitionProps, p.GlobalPartition, p.TaskPartitionProps, m.SrDynamicPartition)
 			}
 		}
+		item.KeyColumns = append([]string(nil), keys...)
 		item.DDL = buildCreateTableSQL(db, tgt, cols, keys, shard, keyClause, buckets, repl, partCol, dp)
 		topics := CollectMappingKafkaTopics(prefix, schema, m)
 		if len(topics) == 0 {

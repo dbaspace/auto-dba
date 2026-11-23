@@ -1088,8 +1088,13 @@ export function collectSqlOverrides(previews: any[]): Record<string, any> {
     if (!table) continue
     const ddl = String(it.ddl || '').trim()
     const load = String(it.load || '').trim()
-    if (!ddl && !load) continue
-    out[table] = { create_table_sql: ddl, routine_load_sql: load }
+    const ddlGen = it.ddl_generated == null ? ddl : String(it.ddl_generated || '').trim()
+    const loadGen = it.load_generated == null ? load : String(it.load_generated || '').trim()
+    const item: Record<string, string> = {}
+    if (ddl && ddl !== ddlGen) item.create_table_sql = ddl
+    if (load && load !== loadGen) item.routine_load_sql = load
+    if (!item.create_table_sql && !item.routine_load_sql) continue
+    out[table] = item
   }
   return out
 }

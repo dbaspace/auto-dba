@@ -134,6 +134,12 @@ func (o *Orchestrator) markOrchestrating(t *store.CDCTask, on bool) {
 // AlterSchemaApplyTimeout 后台执行加列任务的总超时：等待加列完成最长 SRAlterWaitTimeout，余下留给重建 Routine Load。
 const AlterSchemaApplyTimeout = SRAlterWaitTimeout + 5*time.Minute
 
+// ChildApplyTimeout 加表、移除表、删除任务在审批后的后台执行上限，容纳 Connect rebalance 重试和等待稳定。
+const ChildApplyTimeout = 10 * time.Minute
+
+// addTableRebalanceRetryDelay 加表因 Connect rebalance 失败后，自动再从 debezium 步骤重试一次前的等待。
+var addTableRebalanceRetryDelay = 30 * time.Second
+
 var cdcBackgroundApply sync.Map
 
 // ApplyInBackground 在后台执行任务，不受调用方请求超时影响。同一任务已在后台执行时返回 false，不重复执行。
@@ -206,7 +212,7 @@ func (o *Orchestrator) Apply(ctx context.Context, taskID, fromStep string) error
 	case "remove_table":
 		return o.applyRemoveTable(ctx, t)
 	case "add_table":
-		return o.applyAddTable(ctx, t, fromStep)
+		return o.applyAddTableWithRebalanceRetry(ctx, t, fromStep)
 	case "delete_task":
 		return o.applyDeleteTask(ctx, t)
 	}
@@ -379,6 +385,26 @@ func (o *Orchestrator) Restart(ctx context.Context, taskID string) error {
 	o.saveExtra(t, extra)
 	o.appendLog(t, "INFO", "restart", "任务已重启")
 	return o.Store.UpdateCDCStatus(t.ID, store.StatusRunning, t.ApprovalStatus)
+}
+
+// applyAddTableWithRebalanceRetry 加表在 Debezium 步骤因 Connect rebalance 失败时，等待后从该步骤自动重试一次。
+func (o *Orchestrator) applyAddTableWithRebalanceRetry(ctx context.Context, t *store.CDCTask, fromStep string) error {
+	err := o.applyAddTable(ctx, t, fromStep)
+	if err == nil || !errors.Is(err, ErrConnectRebalance) {
+		return err
+	}
+	o.appendLog(t, "WARN", "debezium", "Kafka Connect rebalance 未完成，稍后自动从 Debezium 步骤重试一次")
+	timer := time.NewTimer(addTableRebalanceRetryDelay)
+	select {
+	case <-ctx.Done():
+		timer.Stop()
+		return err
+	case <-timer.C:
+	}
+	if fresh, gerr := o.Store.GetCDC(t.ID); gerr == nil && fresh != nil {
+		t = fresh
+	}
+	return o.applyAddTable(ctx, t, "debezium")
 }
 
 // connectorSettleTimeout 须小于 handler 的 45s 超时，给重启请求与 Routine Load 留出余量。
