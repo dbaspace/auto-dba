@@ -317,6 +317,58 @@ func rewriteCDCTaskTables(desc string, keep []string) string {
 	return encodeCDCExtraJSON(text, extra)
 }
 
+// canonicalizeAddTableDesc 提交加表时把会被父任务分表路由改写的单表并入分表组，避免按物理表预建 topic。
+func (h *CDCHandler) canonicalizeAddTableDesc(ctx context.Context, parent *store.CDCTask, desc string) (string, []string) {
+	if parent == nil {
+		return desc, nil
+	}
+	if len(cdc.ParseMappingsJSON(cdc.ParseTaskExtra(desc)["mappings"])) == 0 {
+		return desc, nil
+	}
+	return canonicalizeAddTableDescWith(parent, desc, h.parentTopicRouters(ctx, parent))
+}
+
+func (h *CDCHandler) parentTopicRouters(ctx context.Context, parent *store.CDCTask) []cdc.TopicRouter {
+	pe := cdc.ParseTaskExtra(parent.Description)
+	return h.orch().TaskTopicRouters(ctx, parent, pe, cdc.ParseMappingsJSON(pe["mappings"]))
+}
+
+func canonicalizeAddTableDescWith(parent *store.CDCTask, desc string, routers []cdc.TopicRouter) (string, []string) {
+	extra := cdc.ParseTaskExtra(desc)
+	addMaps := cdc.ParseMappingsJSON(extra["mappings"])
+	if len(addMaps) == 0 || parent == nil {
+		return desc, nil
+	}
+	pe := cdc.ParseTaskExtra(parent.Description)
+	schema := firstNonEmpty(pe["source_schema"], extra["source_schema"], "public")
+	prefix := firstNonEmpty(pe["topic_prefix"], extra["topic_prefix"])
+	next, merged := cdc.CanonicalizeAddTableMappings(addMaps, routers, prefix, schema)
+	if len(merged) == 0 {
+		return desc, nil
+	}
+	text, raw := splitCDCDescMap(desc)
+	if raw == nil {
+		raw = map[string]any{}
+	}
+	raw["mappings"] = next
+	tm := map[string]any{}
+	if old, ok := raw["table_map"].(map[string]any); ok {
+		for k, v := range old {
+			tm[k] = v
+		}
+	}
+	for _, m := range next {
+		if !cdc.IsShardMapping(m) {
+			continue
+		}
+		for _, s := range m.SourceTables {
+			tm[s] = m.TargetTable
+		}
+	}
+	raw["table_map"] = tm
+	return encodeCDCExtraJSON(text, raw), merged
+}
+
 // overlayParentPipelineExtra 用父任务链路身份覆盖子任务 description，
 // 避免批量加表时表单里第一个父任务的 publication/slot/connector 串到其它分库子任务。
 // 同时写入父任务生效源端（source_host / Debezium hostname），不把实例默认 host 写进子任务。

@@ -96,11 +96,13 @@ func (h *CDCHandler) Tables(c *gin.Context) {
 		"source_db_names":   firstNonEmpty(extra["source_db_names"], rootExtra["source_db_names"]),
 		"representative_db": firstNonEmpty(extra["representative_db"], rootExtra["representative_db"]),
 	}
+	rlSpec := cdc.NewRoutineLoadSpec(t, extra, rootExtra)
+	rlSpec.Env, rlSpec.TopicPrefix, rlSpec.ShardMerged = rlExtra["env"], prefix, cdc.ShardMergedRL(rlExtra)
 	rlByTable := map[string]cdc.PipelineRoutineLoad{}
 	if t.TargetID != "" && t.TargetDB != "" {
 		ctx, cancel := context.WithTimeout(c.Request.Context(), 6*time.Second)
 		if inst, err := resolveTaskInstance(h.Store, c, t, t.TargetID); err == nil && inst != nil {
-			if db, err := dbmig.OpenInstance(ctx, inst, h.Secret, t.TargetDB); err == nil {
+			if db, err := dbmig.OpenInstance(ctx, cdc.TaskTargetInstance(inst, cdc.TaskTargetExtra(h.Store, t, extra)), h.Secret, t.TargetDB); err == nil {
 				targets := make([]string, 0, len(maps)+len(tables))
 				if len(maps) > 0 {
 					for _, m := range maps {
@@ -111,7 +113,7 @@ func (h *CDCHandler) Tables(c *gin.Context) {
 				} else {
 					targets = append(targets, tables...)
 				}
-				for _, rl := range cdc.ListRoutineLoadStates(ctx, db, t.TargetDB, targets, t.TaskType, rlExtra["env"], t.SourceDB, prefix, cdc.ShardMergedRL(rlExtra)) {
+				for _, rl := range cdc.ResolveTaskRoutineLoads(ctx, db, t.TargetDB, rlSpec, targets) {
 					rlByTable[strings.ToLower(rl.Table)] = rl
 				}
 				_ = db.Close()
@@ -157,6 +159,9 @@ func (h *CDCHandler) Tables(c *gin.Context) {
 					cdc.RoutineLoadNameForExtra(t.TaskType, rlExtra, t.SourceDB, tgt),
 				),
 				"routine_load_status": firstNonEmpty(rl.State, m.RoutineLoadStatus),
+				"routine_load_source": rl.Source,
+				"routine_load_reason": rl.Reason,
+				"routine_load_bound":  rlSpec.Bindings[strings.ToLower(tgt)],
 			}
 			if it, ok := driftBy[strings.ToLower(tgt)]; ok {
 				row["schema_has_drift"] = it.HasDrift
@@ -181,6 +186,9 @@ func (h *CDCHandler) Tables(c *gin.Context) {
 					cdc.RoutineLoadNameForExtra(t.TaskType, rlExtra, t.SourceDB, name),
 				),
 				"routine_load_status": rl.State,
+				"routine_load_source": rl.Source,
+				"routine_load_reason": rl.Reason,
+				"routine_load_bound":  rlSpec.Bindings[strings.ToLower(name)],
 			})
 		}
 	}

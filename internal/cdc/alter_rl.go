@@ -19,6 +19,8 @@ type AlterRLInput struct {
 	SchemaMode   string
 	Conc         int
 	SourceTables []string
+	// BoundName 平台为该目标表绑定的作业名，优先于规则名。
+	BoundName string
 }
 
 // AlterRLPlan 解析后的一个 Routine Load。多个分库解析到同一个名字时合并为一个，topic 取并集。
@@ -69,8 +71,37 @@ func PlanAlterRoutineLoads(ctx context.Context, db *sql.DB, targetDB, table stri
 	var warns []string
 	byName := map[string]int{}
 	firstIn := map[string]AlterRLInput{}
+	var jobs []TargetRoutineLoad
+	var listErr error
+	if db != nil {
+		jobs, listErr = ListTargetRoutineLoads(ctx, db, targetDB)
+	}
 	for _, in := range inputs {
-		name, found, err := ResolveRoutineLoadName(ctx, db, targetDB, in.Env, in.SourceDB, in.TopicPrefix, table)
+		var name string
+		var found bool
+		var err error
+		if db != nil && listErr == nil {
+			spec := RoutineLoadSpec{TaskType: "alter_schema", Env: in.Env, SourceDB: in.SourceDB, TopicPrefix: in.TopicPrefix}
+			key := strings.ToLower(strings.TrimSpace(table))
+			if b := strings.TrimSpace(in.BoundName); b != "" {
+				spec.Bindings = map[string]string{key: b}
+			}
+			if topic := in.topic(); topic != "" {
+				spec.Topics = map[string][]string{key: {topic}}
+			}
+			rl := ResolveRoutineLoadFromJobs(jobs, spec, table)
+			name, found = rl.Name, RoutineLoadActive(rl.State)
+			if rl.Source == RLSourceAmbiguous {
+				warns = append(warns, fmt.Sprintf("%s：%s", table, rl.Reason))
+			}
+		} else if b := strings.TrimSpace(in.BoundName); b != "" {
+			name = b
+			if db != nil {
+				_, _, found, _, err = lookupRoutineLoad(ctx, db, targetDB, b)
+			}
+		} else {
+			name, found, err = ResolveRoutineLoadName(ctx, db, targetDB, in.Env, in.SourceDB, in.TopicPrefix, table)
+		}
 		if err != nil {
 			warns = append(warns, fmt.Sprintf("未能核对目标端 Routine Load 实际名称（%s）：%s", name, err.Error()))
 		}

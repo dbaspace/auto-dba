@@ -1408,24 +1408,17 @@ export default function CommonQuery() {
 
   function switchEnv(db: any) {
     if (!db || !current || db.id === current.dbId) return
-    const exist = tabs.find((t) => t.dbId === db.id && !t.table && t.key !== current.key)
+    const exist = tabs.find((t) => t.dbId === db.id && !t.table)
     if (exist) {
       selectTab(exist.key)
       return
     }
-    const inst = instMap[db.instance_id] || {}
-    updateCurrent({
-      dbId: db.id,
-      dbName: db.db_name,
-      instanceId: db.instance_id,
-      dbType: inst.db_type || current.dbType,
-      env: resolveDbEnv(db, inst),
-      tag: dbTag(db),
-      result: null,
-      results: undefined,
-      resultIdx: 0,
-      error: '',
-    })
+    const sql = editorSql(current.sql)
+    flushSqlRef.current?.()
+    const tab = newTab(db, { sql })
+    if (!tab.dbType) tab.dbType = current.dbType
+    setTabs((list) => [...list, tab])
+    selectTab(tab.key)
   }
 
   function cycleEnv() {

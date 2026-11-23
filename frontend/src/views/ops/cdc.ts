@@ -342,6 +342,77 @@ export function sourceEndpointLabel(instance: any, extra: any, withName = false)
   return addr || instance?.name || '—'
 }
 
+const RL_SOURCE_TEXT: Record<string, string> = {
+  bound: '绑定',
+  derived: '规则',
+  discovered: '自动识别',
+  ambiguous: '需确认',
+  missing: '不存在',
+}
+
+export function rlSourceText(s: any): string {
+  return RL_SOURCE_TEXT[String(s || '')] || '—'
+}
+
+export function rlSourceTagColor(s: any): string {
+  switch (String(s || '')) {
+    case 'bound':
+      return 'blue'
+    case 'derived':
+      return 'default'
+    case 'discovered':
+      return 'cyan'
+    case 'ambiguous':
+      return 'warning'
+    case 'missing':
+      return 'error'
+    default:
+      return 'default'
+  }
+}
+
+export function targetEndpointBound(extra: any): boolean {
+  return String(extra?.target_host_bound || '') === '1' && !!String(extra?.target_host || '').trim()
+}
+
+/** 目标端生效地址：绑定过时用绑定地址，否则用实例地址；没有登记实例时用任务记下的地址。 */
+export function effectiveTargetEndpoint(extra: any, instance: any): { host: string; port: number } {
+  if (targetEndpointBound(extra) || !instance) {
+    const host = String(extra?.target_host || '').trim()
+    const port = Number(extra?.target_port || 0) || Number(instance?.port || 0)
+    if (host) return { host, port: port > 0 ? port : 0 }
+  }
+  const host = String(instance?.host || instance?.domain_name || '').trim()
+  const port = Number(instance?.port || 0)
+  return { host, port: port > 0 ? port : 0 }
+}
+
+/** 目标端只展示一个生效地址；withName 时带实例名。 */
+export function targetEndpointLabel(instance: any, extra: any, withName = false): string {
+  const { host, port } = effectiveTargetEndpoint(extra, instance)
+  const addr = extraEndpoint(host, port)
+  if (withName && instance?.name) return addr ? `${instance.name} — ${addr}` : instance.name
+  return addr || instance?.name || '—'
+}
+
+/** 实例登记的全部地址（host / domain_name / domains），去重。 */
+export function instanceEndpoints(instance: any): string[] {
+  const seen = new Set<string>()
+  const out: string[] = []
+  const add = (raw: any) => {
+    for (const part of String(raw || '').split(',')) {
+      const v = part.trim()
+      if (!v || seen.has(v.toLowerCase())) continue
+      seen.add(v.toLowerCase())
+      out.push(v)
+    }
+  }
+  add(instance?.host)
+  add(instance?.domain_name)
+  for (const d of instance?.domains || []) add(d)
+  return out
+}
+
 export function instEnv(i: any): string {
   return i?.idc || i?.env || i?.env_code || ''
 }
@@ -759,6 +830,71 @@ export interface ShardGroup {
   pattern: string
   targetTable: string
   members: string[]
+  /** 父任务已有同名分表组，加表后并入该组（同一逻辑 topic / 目标表） */
+  joinParent?: boolean
+}
+
+function isParentShardMapping(m: any): boolean {
+  const src: string[] = (m?.source_tables || []).map((s: any) => String(s || '').trim()).filter(Boolean)
+  const tgt = String(m?.target_table || '').trim()
+  if (m?.is_shard_group || src.length > 1 || String(m?.shard_pattern || '').trim()) return true
+  return !!tgt && src.some((s) => s.toLowerCase() !== tgt.toLowerCase())
+}
+
+function escapeRegExp(s: string): string {
+  return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+}
+
+/**
+ * 加表用：先按数字后缀归组，再把能匹配父任务已有分表组（target + _N / N，与后端分表路由一致）的表
+ * 并进该组，单张新分表也归组，避免被当成单表按物理表名建 topic。
+ */
+export function groupShardTablesWithParents(names: string[], parentMappings: any[]): { groups: ShardGroup[]; singles: string[] } {
+  const base = groupShardTables(names)
+  const parents: { target: string; pattern: string; re: RegExp }[] = []
+  const seen = new Set<string>()
+  for (const m of parentMappings || []) {
+    if (m?.status === 'deleted' || !isParentShardMapping(m)) continue
+    const target = String(m.target_table || '').trim()
+    if (!target || seen.has(target.toLowerCase())) continue
+    seen.add(target.toLowerCase())
+    parents.push({
+      target,
+      pattern: String(m.shard_pattern || '').trim() || `${target}_*`,
+      re: new RegExp(`^${escapeRegExp(target)}(_[0-9]+|[0-9]+)$`),
+    })
+  }
+  if (!parents.length) return base
+  const groups = base.groups.map((g) => ({ ...g, members: [...g.members] }))
+  const byTarget = new Map<string, ShardGroup>()
+  for (const g of groups) {
+    const p = parents.find((x) => x.target.toLowerCase() === String(g.targetTable || '').toLowerCase())
+    if (p) {
+      g.joinParent = true
+      byTarget.set(p.target.toLowerCase(), g)
+    }
+  }
+  const singles: string[] = []
+  for (const s of base.singles) {
+    const p = parents.find((x) => x.re.test(s))
+    if (!p) {
+      singles.push(s)
+      continue
+    }
+    const key = p.target.toLowerCase()
+    let g = byTarget.get(key)
+    if (!g) {
+      g = { base: p.target, pattern: p.pattern, targetTable: p.target, members: [], joinParent: true }
+      byTarget.set(key, g)
+      groups.push(g)
+    }
+    g.members.push(s)
+  }
+  for (const g of groups) {
+    g.members.sort((a, b) => (parseShardSuffix(a)?.num ?? 0) - (parseShardSuffix(b)?.num ?? 0))
+  }
+  groups.sort((a, b) => a.base.localeCompare(b.base))
+  return { groups, singles }
 }
 export function groupShardTables(names: string[]): { groups: ShardGroup[]; singles: string[] } {
   const byBase = new Map<string, { name: string; num: number }[]>()

@@ -56,10 +56,13 @@ type PipelineKafka struct {
 }
 
 type PipelineRoutineLoad struct {
-	Name   string `json:"name"`
-	Table  string `json:"table"`
-	State  string `json:"state"`
-	Reason string `json:"reason,omitempty"`
+	Name       string   `json:"name"`
+	Table      string   `json:"table"`
+	State      string   `json:"state"`
+	Reason     string   `json:"reason,omitempty"`
+	Source     string   `json:"source,omitempty"`
+	Candidates []string `json:"candidates,omitempty"`
+	Bound      string   `json:"bound,omitempty"`
 }
 
 type PipelineStarRocks struct {
@@ -190,7 +193,12 @@ func AggregatePipelineStatus(ctx context.Context, st *store.DB, secret string, o
 	} else {
 		brokers = extra["kafka_bootstrap_servers"]
 	}
-	topics := CollectPipelineTopicNames(prefix, schema, maps, tables)
+	var topics []string
+	if brokers != "" {
+		topics = ResolvePipelineTopicNames(prefix, schema, maps, tables, o.TaskTopicRouters(ctx, t, extra, maps))
+	} else {
+		topics = CollectPipelineTopicNames(prefix, schema, maps, tables)
+	}
 	kafka := &PipelineKafka{State: "UNKNOWN", Brokers: brokers}
 	var kafkaTopics []PipelineKafkaTopic
 	if brokers == "" {
@@ -235,12 +243,12 @@ func AggregatePipelineStatus(ctx context.Context, st *store.DB, secret string, o
 			sr.State = "UNREACHABLE"
 			sr.Message = terr
 		}
-	} else if db, err := dbmig.OpenInstance(ctx, inst, secret, t.TargetDB); err != nil {
+	} else if db, err := dbmig.OpenInstance(ctx, TaskTargetInstance(inst, TaskTargetExtra(st, t, extra)), secret, t.TargetDB); err != nil {
 		sr.State = "UNREACHABLE"
 		sr.Message = err.Error()
 	} else {
 		targets := collectTargetTables(maps, tables)
-		rls = ListRoutineLoadStates(ctx, db, t.TargetDB, targets, t.TaskType, extra["env"], t.SourceDB, prefix, ShardMergedRL(extra))
+		rls = ResolveTaskRoutineLoads(ctx, db, t.TargetDB, TaskRoutineLoadSpec(st, t, extra), targets)
 		db.Close()
 		sr.State = "READY"
 		bad := 0
@@ -499,40 +507,10 @@ func slotState(s *PipelineSlot) string {
 	return "PAUSED"
 }
 
+// ListRoutineLoadStates 没有绑定信息时按规则名和自动识别解析。
 func ListRoutineLoadStates(ctx context.Context, db *sql.DB, targetDB string, tables []string, taskType, env, sourceDB, topicPrefix string, shardMerged bool) []PipelineRoutineLoad {
-	out := make([]PipelineRoutineLoad, 0, len(tables))
-	if db == nil {
-		return out
-	}
-	for _, table := range tables {
-		names := routineLoadProbeNames(taskType, env, sourceDB, topicPrefix, table, shardMerged)
-		item := PipelineRoutineLoad{Name: names[0], Table: table, State: "UNKNOWN"}
-		for i, name := range names {
-			state, reason, found, missing, err := lookupRoutineLoad(ctx, db, targetDB, name)
-			if err != nil {
-				item.Name = name
-				item.Reason = err.Error()
-				break
-			}
-			if found {
-				item.Name = name
-				if state != "" {
-					item.State = state
-				}
-				item.Reason = reason
-				break
-			}
-			if !missing {
-				break
-			}
-			if i == len(names)-1 {
-				item.Name = names[0]
-				item.State = "NOT_FOUND"
-			}
-		}
-		out = append(out, item)
-	}
-	return out
+	spec := RoutineLoadSpec{TaskType: taskType, Env: env, SourceDB: sourceDB, TopicPrefix: topicPrefix, ShardMerged: shardMerged}
+	return ResolveTaskRoutineLoads(ctx, db, targetDB, spec, tables)
 }
 
 // routineLoadProbeNames 先查现行名。现行名不存在时再查早期 rl_表名。

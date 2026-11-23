@@ -455,7 +455,7 @@ func (o *Orchestrator) ReinitPreview(ctx context.Context, taskID string, req Rei
 	res.Configs = maskedPlanConfigs(plans)
 
 	o.previewPG(ctx, t, extra, plans, res)
-	o.previewKafka(ctx, extra, res)
+	o.previewKafka(ctx, t, extra, res)
 	o.previewConnectors(ctx, res.ConnectBaseURLNew, plans, res)
 	o.previewStarRocks(ctx, t, extra, req.resumeRL(), res)
 	return res, nil
@@ -506,11 +506,15 @@ func (o *Orchestrator) previewPG(ctx context.Context, t *store.CDCTask, extra ma
 	}
 }
 
-func (o *Orchestrator) previewKafka(ctx context.Context, extra map[string]string, res *ReinitPreviewResult) {
+func (o *Orchestrator) previewKafka(ctx context.Context, t *store.CDCTask, extra map[string]string, res *ReinitPreviewResult) {
 	brokers := o.resolveKafkaBrokers(extra)
 	schema := defaultStr(extra["source_schema"], "public")
-	topics := CollectTaskKafkaTopics(extra["topic_prefix"], schema, ActiveMappings(ParseMappingsJSON(extra["mappings"])), splitCSV(extra["tables"]))
-	if brokers == "" || len(topics) == 0 {
+	maps := ActiveMappings(ParseMappingsJSON(extra["mappings"]))
+	if brokers == "" {
+		return
+	}
+	topics := ResolveTaskKafkaTopics(extra["topic_prefix"], schema, maps, splitCSV(extra["tables"]), o.TaskTopicRouters(ctx, t, extra, maps))
+	if len(topics) == 0 {
 		return
 	}
 	exist, err := ProbeKafkaTopics(ctx, brokers, topics)

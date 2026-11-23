@@ -15,9 +15,9 @@ func srManualMode(t *store.CDCTask, extra map[string]string) bool {
 }
 
 func (o *Orchestrator) openTargetDB(ctx context.Context, t *store.CDCTask) (*sql.DB, error) {
-	inst, err := o.Store.GetInstance(t.TargetID)
-	if err != nil || inst == nil {
-		return nil, fmt.Errorf("目标实例不存在")
+	inst, err := LoadTaskTargetConn(o.Store, t)
+	if err != nil {
+		return nil, err
 	}
 	db, err := dbmig.OpenInstance(ctx, inst, o.Secret, t.TargetDB)
 	if err != nil {
@@ -42,12 +42,22 @@ func srTableExists(ctx context.Context, db *sql.DB, targetDB, table string) (boo
 	return false, rows.Err()
 }
 
-func routineLoadStateOf(ctx context.Context, db *sql.DB, targetDB, table, taskType, env, sourceDB, topicPrefix string, shardMerged bool) string {
-	states := ListRoutineLoadStates(ctx, db, targetDB, []string{table}, taskType, env, sourceDB, topicPrefix, shardMerged)
+func routineLoadOf(ctx context.Context, db *sql.DB, targetDB, table string, spec RoutineLoadSpec) PipelineRoutineLoad {
+	states := ResolveTaskRoutineLoads(ctx, db, targetDB, spec, []string{table})
 	if len(states) == 0 {
-		return "UNKNOWN"
+		return PipelineRoutineLoad{Name: spec.DerivedName(table), Table: table, State: "UNKNOWN"}
 	}
-	return strings.ToUpper(strings.TrimSpace(states[0].State))
+	rl := states[0]
+	rl.State = strings.ToUpper(strings.TrimSpace(rl.State))
+	return rl
+}
+
+// routineLoadNeedsCreate 作业不存在（含已停止）时才补建；多个候选需人工确认，不补建。
+func routineLoadNeedsCreate(rl PipelineRoutineLoad) bool {
+	if rl.Source == RLSourceAmbiguous {
+		return false
+	}
+	return rl.State == "NOT_FOUND" || rl.State == "UNKNOWN" || rlFinalState(rl.State)
 }
 
 func execSRStatement(ctx context.Context, db *sql.DB, stmt string) error {
@@ -71,10 +81,14 @@ func (o *Orchestrator) previewStarRocks(ctx context.Context, t *store.CDCTask, e
 		}
 		return
 	}
+	spec := TaskRoutineLoadSpec(o.Store, t, extra)
 	db, err := o.openTargetDB(ctx, t)
 	if err != nil {
 		for _, tb := range targets {
-			rlName := RoutineLoadNameForExtra(t.TaskType, extra, t.SourceDB, tb)
+			rlName := spec.DerivedName(tb)
+			if b := spec.Bindings[strings.ToLower(tb)]; b != "" {
+				rlName = b
+			}
 			res.add(ReinitItem{Resource: "routine_load", Name: rlName, Action: ReinitActionUnknown, Message: err.Error()})
 		}
 		res.warn("probe_failed", "StarRocks 探测失败："+err.Error())
@@ -93,11 +107,17 @@ func (o *Orchestrator) previewStarRocks(ctx context.Context, t *store.CDCTask, e
 				continue
 			}
 			exists, _ := srTableExists(ctx, db, t.TargetDB, it.Table)
-			state := routineLoadStateOf(ctx, db, t.TargetDB, it.Table, t.TaskType, extra["env"], t.SourceDB, extra["topic_prefix"], ShardMergedRL(extra))
-			rlExists := state != "NOT_FOUND" && state != "UNKNOWN"
-			rlName := RoutineLoadNameForExtra(t.TaskType, extra, t.SourceDB, it.Table)
+			rl := routineLoadOf(ctx, db, t.TargetDB, it.Table, spec)
+			state := rl.State
+			rlExists := !routineLoadNeedsCreate(rl)
+			rlName := rl.Name
+			if !rlExists && rl.Source != RLSourceAmbiguous {
+				rlName = spec.DerivedName(it.Table)
+			}
 			item := ReinitItem{Resource: "routine_load", Name: rlName, Exists: exists && rlExists}
 			switch {
+			case rl.Source == RLSourceAmbiguous:
+				item.Action, item.Message = ReinitActionWarn, "Routine Load 需确认："+rl.Reason
 			case exists && rlExists:
 				item.Action, item.Message = ReinitActionSkip, fmt.Sprintf("目标表 %s 与 Routine Load 已存在（%s），跳过", it.Table, state)
 			case exists:
@@ -110,7 +130,7 @@ func (o *Orchestrator) previewStarRocks(ctx context.Context, t *store.CDCTask, e
 		return
 	}
 
-	for _, rl := range ListRoutineLoadStates(ctx, db, t.TargetDB, targets, t.TaskType, extra["env"], t.SourceDB, extra["topic_prefix"], ShardMergedRL(extra)) {
+	for _, rl := range ResolveTaskRoutineLoads(ctx, db, t.TargetDB, spec, targets) {
 		state := strings.ToUpper(strings.TrimSpace(rl.State))
 		item := ReinitItem{Resource: "routine_load", Name: rl.Name, Exists: state != "NOT_FOUND"}
 		switch state {
@@ -162,7 +182,7 @@ func (o *Orchestrator) reinitStarRocks(ctx context.Context, t *store.CDCTask, ex
 	}
 	defer db.Close()
 	targets := collectTargetTables(ActiveMappings(ParseMappingsJSON(extra["mappings"])), splitCSV(extra["tables"]))
-	for _, rl := range ListRoutineLoadStates(ctx, db, t.TargetDB, targets, t.TaskType, extra["env"], t.SourceDB, extra["topic_prefix"], ShardMergedRL(extra)) {
+	for _, rl := range ResolveTaskRoutineLoads(ctx, db, t.TargetDB, TaskRoutineLoadSpec(o.Store, t, extra), targets) {
 		switch strings.ToUpper(strings.TrimSpace(rl.State)) {
 		case "PAUSED":
 			if !resume {
@@ -198,6 +218,7 @@ func (o *Orchestrator) provisionStarRocks(ctx context.Context, t *store.CDCTask,
 		return err
 	}
 	defer db.Close()
+	spec := TaskRoutineLoadSpec(o.Store, t, extra)
 	for _, it := range items {
 		if it.Skipped {
 			o.reinitLog(t, "INFO", fmt.Sprintf("表 %s 跳过：%s", it.Table, it.Reason), op)
@@ -213,12 +234,16 @@ func (o *Orchestrator) provisionStarRocks(ctx context.Context, t *store.CDCTask,
 			}
 			o.reinitLog(t, "INFO", "已按原配置创建目标表 "+it.Table, op)
 		}
-		rlName := RoutineLoadNameForExtra(t.TaskType, extra, t.SourceDB, it.Table)
-		state := routineLoadStateOf(ctx, db, t.TargetDB, it.Table, t.TaskType, extra["env"], t.SourceDB, extra["topic_prefix"], ShardMergedRL(extra))
-		if state != "NOT_FOUND" && state != "UNKNOWN" {
-			o.reinitLog(t, "INFO", fmt.Sprintf("Routine Load %s 已存在（%s），跳过", rlName, state), op)
+		rl := routineLoadOf(ctx, db, t.TargetDB, it.Table, spec)
+		if rl.Source == RLSourceAmbiguous {
+			o.reinitLog(t, "WARN", fmt.Sprintf("表 %s 的 Routine Load 需确认，跳过补建：%s", it.Table, rl.Reason), op)
 			continue
 		}
+		if !routineLoadNeedsCreate(rl) {
+			o.reinitLog(t, "INFO", fmt.Sprintf("Routine Load %s 已存在（%s），跳过", rl.Name, rl.State), op)
+			continue
+		}
+		rlName := spec.DerivedName(it.Table)
 		if err := execSRStatement(ctx, db, it.Load); err != nil {
 			return fmt.Errorf("创建 Routine Load %s 失败: %w", rlName, err)
 		}

@@ -237,18 +237,10 @@ func ProbeKafkaTopics(ctx context.Context, brokers string, topics []string) (map
 		return out, fmt.Errorf("kafka dial: %w", err)
 	}
 	defer conn.Close()
-	// 先按待查列表拉元数据，避免全集群 ReadPartitions 漏检；失败再回退全量。
-	names := make([]string, 0, len(out))
-	for t := range out {
-		names = append(names, t)
-	}
-	sort.Strings(names)
-	parts, err := conn.ReadPartitions(names...)
+	// 只拉全量元数据再比对：按名字请求元数据时，broker 开了 auto.create.topics.enable 会把不存在的 topic 建出来。
+	parts, err := conn.ReadPartitions()
 	if err != nil {
-		parts, err = conn.ReadPartitions()
-		if err != nil {
-			return out, err
-		}
+		return out, err
 	}
 	for _, p := range parts {
 		if _, ok := out[p.Topic]; ok {

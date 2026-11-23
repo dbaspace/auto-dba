@@ -672,6 +672,7 @@ func (h *CDCHandler) prepareCDCCreate(c *gin.Context, t *store.CDCTask) error {
 		if len(kept) != len(want) {
 			t.Description = rewriteCDCTaskTables(t.Description, kept)
 		}
+		t.Description, _ = h.canonicalizeAddTableDesc(c.Request.Context(), parentTask, t.Description)
 	}
 	return nil
 }

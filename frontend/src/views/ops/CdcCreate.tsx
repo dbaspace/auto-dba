@@ -55,6 +55,7 @@ import {
   formatSourceScopeLabel,
   formatSrDynamicPartitionDisplay,
   groupShardTables,
+  groupShardTablesWithParents,
   instEnv,
   instVisibleInEnv,
   cdcInstLabel,
@@ -367,6 +368,8 @@ export default function CdcCreate() {
   const [alterDiffByParent, setAlterDiffByParent] = useState<Record<string, AlterDiffItem[]>>({})
   const [migrateByParent, setMigrateByParent] = useState<Record<string, MigrateSqlState>>({})
   const [migrateLoading, setMigrateLoading] = useState(false)
+  const [topicPreview, setTopicPreview] = useState<any[]>([])
+  const [topicPreviewLoading, setTopicPreviewLoading] = useState(false)
 
   const [infraDefaults, setInfraDefaults] = useState<InfraDefaults>({ ...CDC_INFRA_DEFAULTS })
   const [form, setForm] = useState<CdcForm>(() => emptyForm())
@@ -431,20 +434,6 @@ export default function CdcCreate() {
     if (form.source_scope_mode !== 'multi_db') return form.source_db ? [form.source_db] : []
     return filterShardDatabases(sourceDbs, form.source_db_prefix)
   }, [form.source_scope_mode, form.source_db, form.source_db_prefix, sourceDbs])
-
-  const shardBundles = useMemo(() => groupShardTables(tables), [tables])
-  const visibleShardGroups = useMemo(() => {
-    if (!groupShards) return []
-    const q = tableQ.trim().toLowerCase()
-    return shardBundles.groups.filter(
-      (g) => !q || g.base.toLowerCase().includes(q) || g.members.some((n) => n.toLowerCase().includes(q)),
-    )
-  }, [groupShards, tableQ, shardBundles])
-  const visibleSingleTables = useMemo(() => {
-    const q = tableQ.trim().toLowerCase()
-    const names = groupShards ? shardBundles.singles : tables
-    return names.filter((t) => !q || t.toLowerCase().includes(q))
-  }, [groupShards, tableQ, shardBundles, tables])
 
   const shardPreview = useMemo(() => {
     if (discoveredTables.length || discoverLoading) return discoveredTables
@@ -531,6 +520,23 @@ export default function CdcCreate() {
     if (maps.length) return maps
     return parentTables.map((t) => ({ target_table: extra.table_map?.[t] || t, source_tables: [t] }))
   }, [parentMappingRows, selectedParents, parentTasks, form.parent_id, parentTables])
+
+  const shardBundles = useMemo(
+    () => (form.task_type === 'add_table' ? groupShardTablesWithParents(tables, parentMappings) : groupShardTables(tables)),
+    [tables, form.task_type, parentMappings],
+  )
+  const visibleShardGroups = useMemo(() => {
+    if (!groupShards) return []
+    const q = tableQ.trim().toLowerCase()
+    return shardBundles.groups.filter(
+      (g) => !q || g.base.toLowerCase().includes(q) || g.members.some((n) => n.toLowerCase().includes(q)),
+    )
+  }, [groupShards, tableQ, shardBundles])
+  const visibleSingleTables = useMemo(() => {
+    const q = tableQ.trim().toLowerCase()
+    const names = groupShards ? shardBundles.singles : tables
+    return names.filter((t) => !q || t.toLowerCase().includes(q))
+  }, [groupShards, tableQ, shardBundles, tables])
 
   const canAutoAlter = useMemo(() => {
     const p = parentTasks.find((t) => t.id === form.parent_id) || selectedParents[0]
@@ -1961,6 +1967,30 @@ export default function CdcCreate() {
       await loadDebeziumPreview()
       if (f.task_type === 'alter_schema') await loadAlterMigrateSQL()
     }
+    if (nextIsConfirm && f.task_type === 'add_table') void loadAddTableTopicPreview()
+  }
+
+  /** 加表确认页：后端按父任务的分表路由算出将预建的 Kafka topic */
+  async function loadAddTableTopicPreview() {
+    const f = formRef.current
+    const ids = f.parent_ids.length ? f.parent_ids : f.parent_id ? [f.parent_id] : []
+    if (!ids.length) {
+      setTopicPreview([])
+      return
+    }
+    setTopicPreviewLoading(true)
+    try {
+      const { data } = await api.post(
+        '/cdc-sync/tasks/add-table/topic-preview',
+        { ...submitBodyNow(), parent_ids: ids },
+        { timeout: 60000 },
+      )
+      setTopicPreview(data.data?.items || [])
+    } catch {
+      setTopicPreview([])
+    } finally {
+      setTopicPreviewLoading(false)
+    }
   }
 
   /** 每组（单个父任务，或共用目标表的分库父任务）生成一份迁移 SQL；没有差异的父任务不生成 */
@@ -3356,6 +3386,63 @@ export default function CdcCreate() {
                 </Descriptions.Item>
               </Descriptions>
             </Card>
+            {form.task_type === 'add_table' && (topicPreviewLoading || topicPreview.length > 0) && (
+              <Card
+                size="small"
+                className="cdc-card small"
+                title={<span className="card-title">Kafka Topic 预览</span>}
+                loading={topicPreviewLoading}
+              >
+                {topicPreview.map((it) => {
+                  const topics: { name: string; exists: boolean }[] = it.topics || []
+                  const toCreate = topics.filter((t) => !t.exists)
+                  const routed: { name: string; routed_to: string }[] = it.routed || []
+                  const merged: string[] = it.merged || []
+                  return (
+                    <div key={it.parent_id} className="mb">
+                      {topicPreview.length > 1 && <div className="muted mb">{it.parent_name || it.parent_id}</div>}
+                      {it.message && <Alert type="warning" showIcon className="mb" message={it.message} />}
+                      {merged.length > 0 && (
+                        <Alert
+                          type="info"
+                          showIcon
+                          className="mb"
+                          message={`${merged.length} 张表匹配父任务已有分表路由，提交时并入分表组`}
+                          description={merged.slice(0, 20).join('，') + (merged.length > 20 ? ' …' : '')}
+                        />
+                      )}
+                      {routed.length > 0 && (
+                        <Alert
+                          type="warning"
+                          showIcon
+                          className="mb"
+                          message={`${routed.length} 个物理表 topic 会被分表路由改写，不会创建`}
+                          description={
+                            routed
+                              .slice(0, 10)
+                              .map((r) => `${r.name} → ${r.routed_to}`)
+                              .join('，') + (routed.length > 10 ? ' …' : '')
+                          }
+                        />
+                      )}
+                      {it.probe_error && (
+                        <Alert type="warning" showIcon className="mb" message={`Kafka 探测失败：${it.probe_error}`} />
+                      )}
+                      <Descriptions column={1} bordered size="small">
+                        <Descriptions.Item label={`将创建（${toCreate.length}）`}>
+                          {toCreate.length ? toCreate.map((t) => <Tag key={t.name}>{t.name}</Tag>) : '—'}
+                        </Descriptions.Item>
+                        <Descriptions.Item label={`已存在（${topics.length - toCreate.length}）`}>
+                          {topics.length - toCreate.length
+                            ? topics.filter((t) => t.exists).map((t) => <Tag key={t.name} color="green">{t.name}</Tag>)
+                            : '—'}
+                        </Descriptions.Item>
+                      </Descriptions>
+                    </div>
+                  )
+                })}
+              </Card>
+            )}
             {batchAddTablePlan.length > 0 && (
               <Card
                 size="small"
@@ -4098,6 +4185,7 @@ export default function CdcCreate() {
                         <Checkbox checked={isGroupSelected(g)} onChange={(e) => toggleGroup(g, e.target.checked)}>
                           <span className="src-name">{g.targetTable || g.base}</span>
                           <Tag color="warning">分表 {g.members.length}</Tag>
+                          {g.joinParent && <Tag color="processing">将并入分表组 {g.targetTable}</Tag>}
                           {addableTag(g.members)}
                         </Checkbox>
                         <Button type="link" className="expand-btn" onClick={() => toggleExpand(g.base)}>

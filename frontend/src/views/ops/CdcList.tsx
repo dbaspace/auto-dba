@@ -41,7 +41,7 @@ import { useAppSelector } from '../../store'
 import {
   approvalText,
   decodeCdcExtra,
-  endpointLabel,
+  targetEndpointLabel,
   envTagColor,
   sourceEndpointLabel,
   formatSourceScopeLabel,
@@ -651,7 +651,7 @@ export default function CdcList() {
       ellipsis: true,
       render: (_: any, row: any) => {
         const extra = extraOf(row)
-        const addr = endpointLabel(instOf(row.target_instance_id, row.target_instance), extra.target_host, extra.target_port)
+        const addr = targetEndpointLabel(instOf(row.target_instance_id, row.target_instance), extra)
         return (
           <div style={{ lineHeight: 1.4 }}>
             <div>{row.target_instance_id || extra.target_host ? addr : '未配置'}</div>

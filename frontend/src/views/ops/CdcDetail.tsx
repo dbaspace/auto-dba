@@ -29,6 +29,8 @@ import type { ColumnsType } from 'antd/es/table'
 import api from '../../api/request'
 import CdcDebeziumConfigTab from './CdcDebeziumConfigTab'
 import CdcReinitModal from './CdcReinitModal'
+import CdcStaleTopicsCard from './CdcStaleTopicsCard'
+import CdcRoutineLoadRenameModal from './CdcRoutineLoadRenameModal'
 import PipelineVisualization, { PipelineNode } from './PipelineVisualization'
 import ShardSourceTablesGrid from './ShardSourceTablesGrid'
 import {
@@ -49,9 +51,14 @@ import {
   formatLagBytes,
   formatLogTime,
   formatSourceScopeLabel,
-  endpointLabel,
   effectiveSourceEndpoint,
+  effectiveTargetEndpoint,
+  instanceEndpoints,
   sourceEndpointLabel,
+  targetEndpointBound,
+  targetEndpointLabel,
+  rlSourceTagColor,
+  rlSourceText,
   isValidCdcTaskID,
   keyModelLabel,
   LOG_STEP_OPTIONS,
@@ -116,6 +123,11 @@ export default function CdcDetail() {
   const [repairPort, setRepairPort] = useState<number>(5432)
   const [repairOthers, setRepairOthers] = useState(false)
   const [repairing, setRepairing] = useState(false)
+  const [targetEditOpen, setTargetEditOpen] = useState(false)
+  const [targetEditHost, setTargetEditHost] = useState('')
+  const [targetEditPort, setTargetEditPort] = useState<number>(9030)
+  const [targetEditing, setTargetEditing] = useState(false)
+  const [rlEdit, setRlEdit] = useState<{ table: string; name: string } | null>(null)
   const [tableRows, setTableRows] = useState<any[]>([])
   const [tableQ, setTableQ] = useState('')
   const [showDeletedMaps, setShowDeletedMaps] = useState(false)
@@ -189,6 +201,14 @@ export default function CdcDetail() {
     for (const d of source?.domains || []) add(d, source?.name)
     return out
   }, [source])
+  const targetExtra = useMemo(() => {
+    if (targetEndpointBound(extra) || !targetEndpointBound(parentSourceExtra)) return extra
+    return { ...extra, target_host: parentSourceExtra.target_host, target_port: parentSourceExtra.target_port, target_host_bound: '1' }
+  }, [extra, parentSourceExtra])
+  const targetAddressOptions = useMemo(
+    () => instanceEndpoints(target).map((v) => ({ value: v, label: v })),
+    [target],
+  )
   const reviewerOptions = useMemo(() => defaultReviewers, [defaultReviewers])
   const issueReady = approvalIssue?.status === 'pending' && !!approvalIssue.id
   const isInit = task.task_type === 'init'
@@ -813,6 +833,42 @@ export default function CdcDetail() {
     return host ? `${host}${port ? ':' + port : ''}` : ''
   }
 
+  function openTargetEdit() {
+    const { host, port } = effectiveTargetEndpoint(targetExtra, target)
+    setTargetEditHost(host)
+    setTargetEditPort(port > 0 ? port : Number(target?.port || 9030))
+    setTargetEditOpen(true)
+  }
+
+  async function submitTargetEdit(reset = false) {
+    const host = targetEditHost.trim()
+    if (!reset) {
+      if (!host) {
+        message.warning('请填写地址')
+        return
+      }
+      if (!targetEditPort || targetEditPort <= 0 || targetEditPort > 65535) {
+        message.warning('端口无效')
+        return
+      }
+    }
+    setTargetEditing(true)
+    try {
+      const { data } = await api.put(
+        `/cdc-sync/tasks/${task.id}/target-endpoint`,
+        reset ? { reset: true } : { host, port: targetEditPort },
+        { silent: true },
+      )
+      message.success(String(data?.message || '已修改目标端'))
+      setTargetEditOpen(false)
+      await load()
+    } catch (e: any) {
+      message.error(e?.response?.data?.message || e?.message || '修改失败')
+    } finally {
+      setTargetEditing(false)
+    }
+  }
+
   function openRepairSource() {
     const { host, port } = effectiveSourceEndpoint(sourceExtra, source)
     setRepairHost(host)
@@ -1066,14 +1122,30 @@ export default function CdcDetail() {
     {
       title: 'Routine Load',
       key: 'rl',
-      width: 160,
+      width: 220,
       ellipsis: true,
       render: (_, row) => {
         const name = row.routine_load_name || '—'
+        const tip = [name === '—' ? '' : name, row.routine_load_source ? `来源：${rlSourceText(row.routine_load_source)}` : '', row.routine_load_reason || '']
+          .filter(Boolean)
+          .join('\n')
         return (
-          <Tooltip title={name === '—' ? undefined : name}>
+          <Tooltip title={tip ? <span style={{ whiteSpace: 'pre-line' }}>{tip}</span> : undefined}>
             <span className="cdc-map-rl-cell">
               <code>{name}</code>
+              {row.status !== 'deleted' && !pending && row.target_table ? (
+                <Button
+                  type="link"
+                  size="small"
+                  style={{ padding: '0 4px', height: 'auto' }}
+                  onClick={(e) => {
+                    e.stopPropagation()
+                    setRlEdit({ table: row.target_table, name: row.routine_load_name || '' })
+                  }}
+                >
+                  修改
+                </Button>
+              ) : null}
             </span>
           </Tooltip>
         )
@@ -1314,9 +1386,20 @@ export default function CdcDetail() {
                 },
                 {
                   label: '目标端 StarRocks',
-                  children: task.target_instance_id || extra.target_host
-                    ? endpointLabel(target, extra.target_host, extra.target_port, true)
-                    : '未配置',
+                  children: task.target_instance_id || extra.target_host ? (
+                    <div>
+                      <div>{targetEndpointLabel(target, targetExtra, true)}</div>
+                      {isInit && !pending && task.target_instance_id ? (
+                        <Button type="link" size="small" style={{ padding: 0, height: 'auto' }} onClick={openTargetEdit}>
+                          修改目标端
+                        </Button>
+                      ) : !isInit ? (
+                        <span style={{ color: '#8c8c8c', fontSize: 12 }}>请到初始化任务上修改目标端</span>
+                      ) : null}
+                    </div>
+                  ) : (
+                    '未配置'
+                  ),
                 },
                 { label: 'PG 数据库', children: sourceScopeLabel },
                 { label: '目标数据库', children: task.target_db || '未配置' },
@@ -1466,9 +1549,39 @@ export default function CdcDetail() {
                 { title: '目标表', dataIndex: 'table' },
                 { title: 'Routine Load', dataIndex: 'name' },
                 { title: '状态', dataIndex: 'state', width: 140 },
+                {
+                  title: '来源',
+                  dataIndex: 'source',
+                  width: 100,
+                  render: (v: string) => (v ? <Tag color={rlSourceTagColor(v)}>{rlSourceText(v)}</Tag> : '—'),
+                },
+                {
+                  title: '原因',
+                  dataIndex: 'reason',
+                  ellipsis: true,
+                  render: (v: string) =>
+                    v ? (
+                      <Tooltip title={v}>
+                        <span style={{ color: '#8c8c8c' }}>{v}</span>
+                      </Tooltip>
+                    ) : (
+                      '—'
+                    ),
+                },
+                {
+                  title: '操作',
+                  key: 'op',
+                  width: 80,
+                  render: (_: any, r: any) => (
+                    <Button type="link" size="small" disabled={pending} onClick={() => setRlEdit({ table: r.table, name: r.name })}>
+                      修改
+                    </Button>
+                  ),
+                },
               ]}
             />
           )}
+          <CdcStaleTopicsCard taskId={task.id} />
         </Card>
       )}
 
@@ -1900,6 +2013,60 @@ export default function CdcDetail() {
           一并修复同实例、当前地址相同的其它运行中初始化任务
         </Checkbox>
       </Modal>
+
+      <Modal
+        title="修改目标端地址"
+        open={targetEditOpen}
+        onCancel={() => setTargetEditOpen(false)}
+        destroyOnClose
+        footer={
+          <Space>
+            {targetEndpointBound(targetExtra) ? (
+              <Button loading={targetEditing} onClick={() => void submitTargetEdit(true)}>
+                恢复实例默认地址
+              </Button>
+            ) : null}
+            <Button onClick={() => setTargetEditOpen(false)}>取消</Button>
+            <Button type="primary" loading={targetEditing} onClick={() => void submitTargetEdit(false)}>
+              确认修改
+            </Button>
+          </Space>
+        }
+      >
+        <p>当前生效地址：{targetEndpointLabel(target, targetExtra, true)}</p>
+        <p style={{ color: '#8c8c8c', fontSize: 12 }}>
+          只能选目标实例上登记过的地址。保存前会用新地址连一次目标库 {task.target_db || ''}；保存后本任务及其子任务连 StarRocks（建表、Routine Load 操作、状态查询）都走这个地址，实例上其它任务不受影响。
+        </p>
+        <div style={{ marginBottom: 12 }}>
+          <div style={{ marginBottom: 4 }}>地址</div>
+          <AutoComplete
+            style={{ width: '100%' }}
+            value={targetEditHost}
+            options={targetAddressOptions}
+            filterOption={(input, option) => {
+              const q = String(input || '').trim().toLowerCase()
+              return !q || String(option?.value || '').toLowerCase().includes(q)
+            }}
+            onChange={(v) => setTargetEditHost(v)}
+            placeholder="选择或填写实例登记的域名"
+          />
+        </div>
+        <div>
+          <div style={{ marginBottom: 4 }}>端口</div>
+          <InputNumber min={1} max={65535} value={targetEditPort} onChange={(v) => setTargetEditPort(Number(v || 0))} style={{ width: 160 }} />
+        </div>
+      </Modal>
+
+      <CdcRoutineLoadRenameModal
+        taskId={task.id}
+        target={rlEdit}
+        onClose={() => setRlEdit(null)}
+        onDone={() => {
+          setRlEdit(null)
+          void refreshPipeline()
+          void reloadTables()
+        }}
+      />
 
       <Modal title={(ddlTarget || '映射') + ' DDL'} open={ddlOpen} width={720} footer={<Button onClick={() => setDdlOpen(false)}>关闭</Button>} onCancel={() => setDdlOpen(false)}>
         <pre className="cfg-pre">{ddlSQL || '暂无 DDL'}</pre>

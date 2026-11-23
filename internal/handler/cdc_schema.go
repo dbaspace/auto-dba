@@ -86,7 +86,7 @@ func (h *CDCHandler) SchemaDiff(c *gin.Context) {
 	}
 	if init.TargetID != "" && init.TargetDB != "" {
 		if tgt, _ := resolveTaskInstance(h.Store, c, init, init.TargetID); tgt != nil {
-			if db, oerr := dbmig.OpenInstance(ctx, tgt, h.Secret, init.TargetDB); oerr == nil {
+			if db, oerr := dbmig.OpenInstance(ctx, cdc.TaskTargetInstance(tgt, extra), h.Secret, init.TargetDB); oerr == nil {
 				srDB = db
 				srQuery = func(target string) ([]string, error) {
 					return cdc.ListSRColumns(ctx, db, init.TargetDB, target)
@@ -187,7 +187,7 @@ func (h *CDCHandler) SchemaMigrateSQL(c *gin.Context) {
 	srWarn := ""
 	if init.TargetID != "" && targetDB != "" {
 		if tgt, _ := resolveTaskInstance(h.Store, c, init, init.TargetID); tgt != nil {
-			if db, oerr := dbmig.OpenInstance(ctx, tgt, h.Secret, targetDB); oerr == nil {
+			if db, oerr := dbmig.OpenInstance(ctx, cdc.TaskTargetInstance(tgt, extra), h.Secret, targetDB); oerr == nil {
 				defer db.Close()
 				srDB = db
 			} else {
@@ -336,6 +336,7 @@ func (s migrateRLSource) input(target string, sources []string) cdc.AlterRLInput
 		SchemaMode:   s.extra["message_schema_mode"],
 		Conc:         s.conc,
 		SourceTables: src,
+		BoundName:    cdc.ParseRoutineLoadBindings(s.extra)[strings.ToLower(strings.TrimSpace(target))],
 	}
 }
 

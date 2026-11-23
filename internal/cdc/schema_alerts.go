@@ -159,7 +159,7 @@ func ScanSchemaAlerts(ctx context.Context, st *store.DB, secret string, init *st
 		out.Message = terr
 		return out, nil
 	}
-	srDB, serr := dbmig.OpenInstance(ctx, tgt, secret, init.TargetDB)
+	srDB, serr := dbmig.OpenInstance(ctx, TaskTargetInstance(tgt, TaskTargetExtra(st, init, extra)), secret, init.TargetDB)
 	if serr != nil {
 		out.State = SchemaAlertError
 		out.Message = serr.Error()

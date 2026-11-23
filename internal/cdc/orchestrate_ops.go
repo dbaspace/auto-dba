@@ -45,6 +45,7 @@ func (o *Orchestrator) applyAddTable(ctx context.Context, t *store.CDCTask, from
 	}
 	_ = o.Store.UpdateCDCStatus(t.ID, store.StatusRunning, t.ApprovalStatus)
 	o.appendLog(t, "INFO", "orchestrate", "add_table 开始")
+	o.canonicalizeAddTableMappings(ctx, t, parent, extra, parentExtra)
 
 	fromStep = strings.ToLower(strings.TrimSpace(fromStep))
 	if extra["error_step"] != "" && fromStep == "" {
@@ -75,7 +76,7 @@ func (o *Orchestrator) applyAddTable(ctx context.Context, t *store.CDCTask, from
 			}
 		}
 		inheritParentCDCNames(merged, parentExtra)
-		if err := o.stepKafka(ctx, t, merged); err != nil {
+		if err := o.stepKafka(ctx, t, merged, ParseMappingsJSON(parentExtra["mappings"])...); err != nil {
 			extra["error_step"] = "kafka"
 			o.appendLog(t, "ERROR", "kafka", err.Error())
 			o.saveExtra(t, extra)
@@ -153,6 +154,28 @@ func (o *Orchestrator) applyAddTable(ctx context.Context, t *store.CDCTask, from
 	o.saveExtra(t, extra)
 	_ = o.Store.UpdateCDCStatus(t.ID, store.StatusRunning, t.ApprovalStatus)
 	return nil
+}
+
+// canonicalizeAddTableMappings 执行前兜底：会被父任务分表路由改写的单表并入分表组并写回子任务。
+func (o *Orchestrator) canonicalizeAddTableMappings(ctx context.Context, t, parent *store.CDCTask, extra, parentExtra map[string]string) {
+	addMaps := ParseMappingsJSON(extra["mappings"])
+	if len(addMaps) == 0 {
+		return
+	}
+	routers := o.TaskTopicRouters(ctx, parent, parentExtra, ParseMappingsJSON(parentExtra["mappings"]))
+	schema := defaultStr(parentExtra["source_schema"], defaultStr(extra["source_schema"], "public"))
+	_, _, _, prefix := childPipelineNames(extra, parentExtra)
+	next, merged := CanonicalizeAddTableMappings(addMaps, routers, prefix, schema)
+	if len(merged) == 0 {
+		return
+	}
+	b, err := json.Marshal(next)
+	if err != nil {
+		return
+	}
+	extra["mappings"] = string(b)
+	o.saveExtra(t, extra)
+	o.appendLog(t, "INFO", "orchestrate", fmt.Sprintf("%d 张表匹配已有分表路由，已并入分表组: %s", len(merged), JoinSample(merged, 30)))
 }
 
 func (o *Orchestrator) stepAddTablePG(ctx context.Context, t, parent *store.CDCTask, extra, parentExtra map[string]string, tables []string) error {
@@ -406,6 +429,7 @@ func (o *Orchestrator) applyAlterSchema(ctx context.Context, t *store.CDCTask) e
 	if err != nil || inst == nil {
 		return fmt.Errorf("目标实例不存在")
 	}
+	inst = TaskTargetInstance(inst, TaskTargetExtra(o.Store, parent, parseTaskExtra(parent.Description)))
 	db, err := dbmig.OpenInstance(ctx, inst, o.Secret, targetDB)
 	if err != nil {
 		return fmt.Errorf("连接目标端失败: %w", err)

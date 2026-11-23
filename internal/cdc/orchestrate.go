@@ -755,9 +755,9 @@ func (o *Orchestrator) applyTargetSQL(ctx context.Context, t *store.CDCTask, sql
 	if strings.TrimSpace(t.TargetID) == "" || strings.TrimSpace(sqlText) == "" {
 		return nil
 	}
-	inst, err := o.Store.GetInstance(t.TargetID)
-	if err != nil || inst == nil {
-		return fmt.Errorf("目标实例不存在")
+	inst, err := LoadTaskTargetConn(o.Store, t)
+	if err != nil {
+		return err
 	}
 	db, err := dbmig.OpenInstance(ctx, inst, o.Secret, t.TargetDB)
 	if err != nil {
@@ -1021,6 +1021,16 @@ ORDER BY c.ordinal_position`, schema, table)
 	return cols, pks, nil
 }
 
+// AppendLog 供 handler 写任务日志。
+func (o *Orchestrator) AppendLog(t *store.CDCTask, level, step, msg string) {
+	o.appendLog(t, level, step, msg)
+}
+
+// KafkaBrokers 解析任务生效的 Kafka 地址。
+func (o *Orchestrator) KafkaBrokers(extra map[string]string) string {
+	return o.resolveKafkaBrokers(extra)
+}
+
 func (o *Orchestrator) appendLog(t *store.CDCTask, level, step, msg string) {
 	o.appendLogFull(t, "", level, step, msg, "", "")
 }
@@ -1067,7 +1077,9 @@ func (o *Orchestrator) saveExtra(t *store.CDCTask, extra map[string]string) {
 	_ = o.Store.UpdateCDCDescription(t.ID, t.Description)
 }
 
-func (o *Orchestrator) stepKafka(ctx context.Context, t *store.CDCTask, extra map[string]string) error {
+// stepKafka 预建 topic。名字按连接器上的 topic 路由改写，分表只建逻辑 topic；
+// 连接器配置读不到时按 extra 与 routerMaps（加表时传父任务映射）里的分表组推导路由。
+func (o *Orchestrator) stepKafka(ctx context.Context, t *store.CDCTask, extra map[string]string, routerMaps ...TableMapping) error {
 	brokers := o.resolveKafkaBrokers(extra)
 	if brokers == "" {
 		o.appendLog(t, "INFO", "kafka", "Kafka 未配置（连接器 / 覆盖 / 全局均空），跳过预创建 topic")
@@ -1077,7 +1089,13 @@ func (o *Orchestrator) stepKafka(ctx context.Context, t *store.CDCTask, extra ma
 		extra["kafka_bootstrap_servers"] = brokers
 	}
 	schema := defaultStr(extra["source_schema"], "public")
-	topics := CollectTaskKafkaTopics(extra["topic_prefix"], schema, ParseMappingsJSON(extra["mappings"]), splitCSV(extra["tables"]))
+	maps := ParseMappingsJSON(extra["mappings"])
+	raw := CollectTaskKafkaTopics(extra["topic_prefix"], schema, maps, splitCSV(extra["tables"]))
+	routers := o.TaskTopicRouters(ctx, t, extra, append(append([]TableMapping{}, routerMaps...), maps...))
+	topics := ApplyTopicRouters(raw, routers)
+	if routed := subtractFoldTopics(raw, topics); len(routed) > 0 {
+		o.appendLog(t, "INFO", "kafka", fmt.Sprintf("%d 个 topic 会被分表路由改写，不预建: %s", len(routed), JoinSample(routed, 30)))
+	}
 	if len(topics) == 0 {
 		o.appendLog(t, "INFO", "kafka", "无 topic 需预创建 brokers="+brokers+" topic_prefix="+extra["topic_prefix"])
 		return nil
@@ -1130,8 +1148,21 @@ func (o *Orchestrator) routineLoadAction(ctx context.Context, t *store.CDCTask, 
 	if action != "PAUSE" && action != "RESUME" && action != "STOP" {
 		return
 	}
-	inst, err := o.Store.GetInstance(t.TargetID)
-	if err != nil || inst == nil {
+	var tables []string
+	for _, m := range ParseMappingsJSON(extra["mappings"]) {
+		if strings.EqualFold(m.Status, "deleted") {
+			continue
+		}
+		tables = append(tables, m.TargetTable)
+	}
+	tables = append(tables, splitCSV(extra["tables"])...)
+	o.routineLoadActionOn(ctx, t, extra, action, tables)
+}
+
+// routineLoadActionOn 按统一解析出的作业名执行 PAUSE / RESUME / STOP。
+func (o *Orchestrator) routineLoadActionOn(ctx context.Context, t *store.CDCTask, extra map[string]string, action string, tables []string) {
+	inst, err := LoadTaskTargetConn(o.Store, t)
+	if err != nil {
 		o.appendLog(t, "WARN", "starrocks", "目标实例不存在，跳过 Routine Load "+action)
 		return
 	}
@@ -1141,23 +1172,25 @@ func (o *Orchestrator) routineLoadAction(ctx context.Context, t *store.CDCTask, 
 		return
 	}
 	defer db.Close()
-	maps := ParseMappingsJSON(extra["mappings"])
-	names := map[string]struct{}{}
-	add := func(table string) {
-		table = strings.TrimSpace(table)
-		if table == "" {
-			return
-		}
-		names[RoutineLoadNameForExtra(t.TaskType, extra, t.SourceDB, table)] = struct{}{}
-	}
-	for _, m := range maps {
-		if strings.EqualFold(m.Status, "deleted") {
+	var targets []string
+	seen := map[string]struct{}{}
+	for _, tb := range tables {
+		tb = strings.TrimSpace(tb)
+		if tb == "" {
 			continue
 		}
-		add(m.TargetTable)
+		if _, ok := seen[strings.ToLower(tb)]; ok {
+			continue
+		}
+		seen[strings.ToLower(tb)] = struct{}{}
+		targets = append(targets, tb)
 	}
-	for _, tb := range splitCSV(extra["tables"]) {
-		add(tb)
+	names := map[string]struct{}{}
+	for _, rl := range ResolveTaskRoutineLoads(ctx, db, t.TargetDB, TaskRoutineLoadSpec(o.Store, t, extra), targets) {
+		if rlFinalState(rl.State) {
+			continue
+		}
+		names[rl.Name] = struct{}{}
 	}
 	o.execRoutineLoadNames(ctx, db, t, t.TargetDB, names, action)
 }
@@ -1170,26 +1203,7 @@ func (o *Orchestrator) routineLoadActionForTables(ctx context.Context, t *store.
 	if action != "PAUSE" && action != "RESUME" && action != "STOP" {
 		return
 	}
-	inst, err := o.Store.GetInstance(t.TargetID)
-	if err != nil || inst == nil {
-		o.appendLog(t, "WARN", "starrocks", "目标实例不存在，跳过 Routine Load "+action)
-		return
-	}
-	db, err := dbmig.OpenInstance(ctx, inst, o.Secret, t.TargetDB)
-	if err != nil {
-		o.appendLog(t, "WARN", "starrocks", "连接目标端失败，跳过 Routine Load "+action+": "+err.Error())
-		return
-	}
-	defer db.Close()
-	names := map[string]struct{}{}
-	for _, tb := range tables {
-		tb = strings.TrimSpace(tb)
-		if tb == "" {
-			continue
-		}
-		names[RoutineLoadNameForExtra(t.TaskType, extra, t.SourceDB, tb)] = struct{}{}
-	}
-	o.execRoutineLoadNames(ctx, db, t, t.TargetDB, names, action)
+	o.routineLoadActionOn(ctx, t, extra, action, tables)
 }
 
 func (o *Orchestrator) execRoutineLoadNames(ctx context.Context, db *sql.DB, t *store.CDCTask, targetDB string, names map[string]struct{}, action string) {
