@@ -62,6 +62,7 @@ export const Perm = {
     rollback: 'um.action.dns.rollback',
     policy: 'um.action.dns.policy',
     sidebar: 'um.sidebar.config-dns',
+    services: 'um.sidebar.dns-services',
   },
   users: {
     create: 'um.action.users.create',

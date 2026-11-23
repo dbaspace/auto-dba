@@ -18,6 +18,42 @@ import './TicketDetail.css'
 
 const SQL_TYPES = new Set(['ddl', 'dml'])
 
+interface KafkaTicketParams {
+  action?: string
+  topic?: string
+  partition?: number
+  replication?: number
+  cleanup_policy?: string
+  retention_ms?: number
+}
+
+/** Kafka 工单参数：新工单在 need_rollback 里；早期工单只有 sql_content 与说明末行的 key=value。 */
+function kafkaTicketParams(it: any): KafkaTicketParams {
+  let p: KafkaTicketParams = {}
+  try {
+    const raw = String(it?.need_rollback || '').trim()
+    if (raw.startsWith('{')) p = JSON.parse(raw) || {}
+  } catch {
+    p = {}
+  }
+  const [action, target] = String(it?.sql_content || '').trim().split(/\s+/)
+  if (!p.action) p.action = action
+  if (!p.topic && target) p.topic = target.slice(target.lastIndexOf('/') + 1)
+  const lines = String(it?.description || '').trim().split('\n')
+  if (lines.length > 1) {
+    const kv: Record<string, string> = {}
+    for (const f of lines[lines.length - 1].split(/\s+/)) {
+      const i = f.indexOf('=')
+      if (i > 0) kv[f.slice(0, i)] = f.slice(i + 1)
+    }
+    if (!p.partition && kv.partition) p.partition = Number(kv.partition)
+    if (!p.replication && kv.rf) p.replication = Number(kv.rf)
+    if (!p.cleanup_policy && kv.cleanup) p.cleanup_policy = kv.cleanup
+    if (!p.retention_ms && kv.retention) p.retention_ms = Number(kv.retention)
+  }
+  return p
+}
+
 const me: any = (() => {
   try {
     return JSON.parse(localStorage.getItem('user') || '{}')
@@ -595,7 +631,9 @@ export default function TicketDetail() {
         label:
           it.issue_type === 'flashback' || it.issue_type === 'cdc_sync' || it.issue_type === 'migration' || clusterOp
             ? '任务摘要'
-            : '执行SQL',
+            : it.issue_type === 'kafka'
+              ? 'Kafka 操作'
+              : '执行SQL',
         kind: 'sql',
         value: it.sql_content,
       })
@@ -640,6 +678,22 @@ export default function TicketDetail() {
           key: 'perms',
           label: '账号权限',
           value: createdbExtra.permissions.map((p: string) => permissionLabel(p)).join('， '),
+        })
+      }
+    }
+    if (it.issue_type === 'kafka') {
+      const k = kafkaTicketParams(it)
+      if (k.topic) fields.push({ key: 'kafka_topic', label: 'Topic', value: k.topic })
+      if (k.action === 'create_topic') {
+        fields.push({
+          key: 'kafka_spec',
+          label: 'Topic 参数',
+          value: [
+            `Partition ${k.partition || '-'}`,
+            `Replication ${k.replication || '-'}`,
+            `Cleanup ${k.cleanup_policy || '-'}`,
+            `Retention ${k.retention_ms ? `${k.retention_ms} ms` : '-'}`,
+          ].join('，'),
         })
       }
     }

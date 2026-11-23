@@ -104,8 +104,15 @@ func (e *Engine) StartDeploy(clusterID, operator string) (string, error) {
 		return "", fmt.Errorf("请先绑定版本目录 release_id")
 	}
 	if cl.Engine == store.DbDeployEngineDNS {
-		if _, err := dns.ParseDeployOptions(cl.HaOptionsJSON); err != nil {
+		opt, err := dns.ParseDeployOptions(cl.HaOptionsJSON)
+		if err != nil {
 			return "", err
+		}
+		if opt.Adopted {
+			return "", fmt.Errorf("这是接管的已有 DNS 服务，平台不安装、不改写它的 Corefile")
+		}
+		if cl.Status == store.DbDeployStatusReady {
+			cl.HaOptionsJSON = dns.MarkLinked(cl.HaOptionsJSON)
 		}
 	}
 	nodes, err := e.Store.ListDbDeployNodes(cl.ID)
@@ -342,6 +349,9 @@ func (e *Engine) runChange(ctx context.Context, changeID string) error {
 			}
 		} else if ch.Type == store.DbChangeClusterDeploy {
 			cl.Status = store.DbDeployStatusReady
+		}
+		if cl.Engine == store.DbDeployEngineDNS && cl.Status == store.DbDeployStatusReady {
+			cl.HaOptionsJSON = dns.MarkLinked(cl.HaOptionsJSON)
 		}
 		_ = e.Store.UpsertDbDeployCluster(cl)
 		if cl.Status == store.DbDeployStatusReady && strings.TrimSpace(cl.HaClusterID) != "" {

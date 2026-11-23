@@ -502,13 +502,77 @@ func (h *DNSHandler) BatchDeleteRecords(c *gin.Context) {
 	h.submit(c, st, ops, submitOpts{Source: dns.SourceUI, Reason: body.Reason})
 }
 
-// nodeView 心跳表中的节点，附带集群部署信息。
+// nodeView 心跳表中的节点，附带所属服务。Deployed 表示已关联到 DNS 管理（本平台部署或接管）。
 type nodeView struct {
 	dns.Node
 	Deployed    bool   `json:"deployed"`
+	Adopted     bool   `json:"adopted"`
 	Port        int    `json:"port"`
 	MetricsPort int    `json:"metrics_port"`
+	ClusterID   string `json:"cluster_id"`
 	ClusterName string `json:"cluster_name"`
+	Host        string `json:"host"`
+}
+
+func (h *DNSHandler) linkedNodes() []dbdeploy.DNSNode {
+	if h.Engine == nil {
+		return nil
+	}
+	ns, err := h.Engine.ListDNSNodes()
+	if err != nil {
+		return nil
+	}
+	return ns
+}
+
+// matchLinked 心跳节点对应的已关联节点下标：先按心跳 IP，再按登记主机对 IP 或名称。
+func matchLinked(linked []dbdeploy.DNSNode, used []bool, n dns.Node) int {
+	for i, d := range linked {
+		if !used[i] && d.HeartbeatIP != "" && strings.EqualFold(d.HeartbeatIP, n.IP) {
+			return i
+		}
+	}
+	for i, d := range linked {
+		if used[i] || (d.HeartbeatIP != "" && !strings.EqualFold(d.HeartbeatIP, n.IP)) {
+			continue
+		}
+		if strings.EqualFold(d.Host, n.IP) || (n.Name != "" && strings.EqualFold(d.Host, n.Name)) {
+			return i
+		}
+	}
+	return -1
+}
+
+func linkedView(n dns.Node, d dbdeploy.DNSNode) nodeView {
+	return nodeView{
+		Node: n, Deployed: true, Adopted: d.Adopted, Port: d.Port, MetricsPort: d.MetricsPort,
+		ClusterID: d.ClusterID, ClusterName: d.ClusterName, Host: d.Host,
+	}
+}
+
+// joinNodes 把心跳节点与已关联节点对齐。已关联但没有心跳的节点也列出，IP 为空时用登记主机。
+func joinNodes(beats []dns.Node, linked []dbdeploy.DNSNode) []nodeView {
+	used := make([]bool, len(linked))
+	out := make([]nodeView, 0, len(beats)+len(linked))
+	for _, n := range beats {
+		if i := matchLinked(linked, used, n); i >= 0 {
+			used[i] = true
+			out = append(out, linkedView(n, linked[i]))
+			continue
+		}
+		out = append(out, nodeView{Node: n})
+	}
+	for i, d := range linked {
+		if used[i] {
+			continue
+		}
+		ip := d.HeartbeatIP
+		if ip == "" {
+			ip = d.Host
+		}
+		out = append(out, linkedView(dns.Node{IP: ip}, d))
+	}
+	return out
 }
 
 func (h *DNSHandler) ListNodes(c *gin.Context) {
@@ -521,35 +585,7 @@ func (h *DNSHandler) ListNodes(c *gin.Context) {
 		h.fail(c, err)
 		return
 	}
-	deployed := map[string]dbdeploy.DNSNode{}
-	if h.Engine != nil {
-		if ns, err := h.Engine.ListDNSNodes(); err == nil {
-			for _, n := range ns {
-				deployed[strings.ToLower(n.Host)] = n
-			}
-		}
-	}
-	out := make([]nodeView, 0, len(list))
-	seen := map[string]bool{}
-	for _, n := range list {
-		v := nodeView{Node: n}
-		key := strings.ToLower(n.IP)
-		if d, ok := deployed[key]; ok {
-			v.Deployed, v.Port, v.MetricsPort, v.ClusterName = true, d.Port, d.MetricsPort, d.ClusterName
-			seen[key] = true
-		} else if d, ok := deployed[strings.ToLower(n.Name)]; ok {
-			v.Deployed, v.Port, v.MetricsPort, v.ClusterName = true, d.Port, d.MetricsPort, d.ClusterName
-			seen[strings.ToLower(n.Name)] = true
-		}
-		out = append(out, v)
-	}
-	for key, d := range deployed {
-		if seen[key] {
-			continue
-		}
-		out = append(out, nodeView{Node: dns.Node{IP: d.Host}, Deployed: true, Port: d.Port, MetricsPort: d.MetricsPort, ClusterName: d.ClusterName})
-	}
-	c.JSON(http.StatusOK, gin.H{"data": out})
+	c.JSON(http.StatusOK, gin.H{"data": joinNodes(list, h.linkedNodes())})
 }
 
 func actor(c *gin.Context) string {

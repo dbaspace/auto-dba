@@ -3,6 +3,7 @@ package dbdeploy
 import (
 	"context"
 	"encoding/base64"
+	"encoding/json"
 	"fmt"
 	"net"
 	"os"
@@ -155,37 +156,70 @@ func (e *Engine) stepDNSHeartbeat(ctx context.Context, n *store.DbDeployNode, st
 		return err
 	}
 	defer st.Close()
-	if err := st.WaitNode(ctx, n.Host, 30*time.Second); err != nil {
+	ip, err := st.WaitNode(ctx, n.Host, 30*time.Second)
+	if err != nil {
 		return err
 	}
+	if ip != "" && ip != n.HeartbeatIP {
+		_ = e.Store.SetDbDeployNodeHeartbeatIP(n.ID, ip)
+		n.HeartbeatIP = ip
+	}
 	step.LogText = "coredns 表已出现 " + n.Host
+	if ip != "" && !strings.EqualFold(ip, n.Host) {
+		step.LogText += "，心跳 IP " + ip
+	}
 	return nil
 }
 
-// DNSNode 由集群部署安装的 DNS 节点。
+// DNSNode 已关联到 DNS 管理的节点：本平台部署就绪或接管的已有服务。
 type DNSNode struct {
+	NodeID      string `json:"node_id"`
 	Host        string `json:"host"`
+	HeartbeatIP string `json:"heartbeat_ip"`
 	Port        int    `json:"port"`
 	MetricsPort int    `json:"metrics_port"`
 	AgentID     string `json:"-"`
 	ClusterID   string `json:"cluster_id"`
 	ClusterName string `json:"cluster_name"`
+	Adopted     bool   `json:"adopted"`
 }
 
-// ListDNSNodes 列出全部 DNS 集群的节点。
-func (e *Engine) ListDNSNodes() ([]DNSNode, error) {
+// Matches 主机或心跳 IP 等于 key（不区分大小写）。
+func (n DNSNode) Matches(key string) bool {
+	key = strings.TrimSpace(key)
+	if key == "" {
+		return false
+	}
+	return strings.EqualFold(n.Host, key) || (n.HeartbeatIP != "" && strings.EqualFold(n.HeartbeatIP, key))
+}
+
+// DNSService 一条已关联的 DNS 服务及其节点。
+type DNSService struct {
+	Cluster store.DbDeployCluster
+	Options dns.DeployOptions
+	Port    int
+	Nodes   []store.DbDeployNode
+}
+
+// DNSClusterLinked 部署成功过、或是接管的服务。
+func DNSClusterLinked(cl *store.DbDeployCluster, opt dns.DeployOptions) bool {
+	return opt.Adopted || opt.Linked || cl.Status == store.DbDeployStatusReady
+}
+
+// ListDNSServices 列出已关联到 DNS 管理的 DNS 集群。
+func (e *Engine) ListDNSServices() ([]DNSService, error) {
 	cls, err := e.Store.ListDbDeployClusters(store.DbDeployEngineDNS)
 	if err != nil {
 		return nil, err
 	}
-	var out []DNSNode
+	out := []DNSService{}
 	for i := range cls {
-		cl := &cls[i]
+		cl := cls[i]
 		opt, err := dns.ParseDeployOptions(cl.HaOptionsJSON)
-		if err != nil {
+		if err != nil || !DNSClusterLinked(&cl, opt) {
 			continue
 		}
-		_, port, err := splitPort(cl)
+		_, port, err := splitPort(&cl)
 		if err != nil {
 			continue
 		}
@@ -193,11 +227,164 @@ func (e *Engine) ListDNSNodes() ([]DNSNode, error) {
 		if err != nil {
 			return nil, err
 		}
-		for _, n := range nodes {
-			out = append(out, DNSNode{Host: n.Host, Port: port, MetricsPort: opt.MetricsPort, AgentID: n.AgentID, ClusterID: cl.ID, ClusterName: cl.Name})
+		out = append(out, DNSService{Cluster: cl, Options: opt, Port: port, Nodes: nodes})
+	}
+	return out, nil
+}
+
+// ListDNSNodes 列出已关联服务的节点。
+func (e *Engine) ListDNSNodes() ([]DNSNode, error) {
+	svcs, err := e.ListDNSServices()
+	if err != nil {
+		return nil, err
+	}
+	var out []DNSNode
+	for _, s := range svcs {
+		for _, n := range s.Nodes {
+			out = append(out, DNSNode{
+				NodeID: n.ID, Host: n.Host, HeartbeatIP: n.HeartbeatIP, Port: s.Port, MetricsPort: s.Options.MetricsPort,
+				AgentID: n.AgentID, ClusterID: s.Cluster.ID, ClusterName: s.Cluster.Name, Adopted: s.Options.Adopted,
+			})
 		}
 	}
 	return out, nil
+}
+
+// AdoptDNSInput 接管已有 DNS 的登记信息。主机可以填心跳 IP 或节点名。
+type AdoptDNSInput struct {
+	Name     string   `json:"name"`
+	Hosts    []string `json:"hosts"`
+	Listen   string   `json:"listen"`
+	Upstream string   `json:"upstream"`
+	AgentID  string   `json:"agent_id"`
+	Remark   string   `json:"remark"`
+}
+
+// beatIPs 按主机查心跳 IP。未配置解析库或查询失败时返回空表，接管照常登记。
+func (e *Engine) beatIPs(ctx context.Context, hosts []string) map[string]string {
+	out := map[string]string{}
+	if strings.TrimSpace(e.Cfg.DNSDSN) == "" {
+		return out
+	}
+	st, err := dns.Open(e.Cfg.DNSDSN, e.Cfg.DNSNodeUser, e.Cfg.DNSNodePassword, e.Cfg.DNSNodeDB)
+	if err != nil {
+		return out
+	}
+	defer st.Close()
+	for _, h := range hosts {
+		if ip, err := st.NodeIP(ctx, h); err == nil && ip != "" {
+			out[h] = ip
+		}
+	}
+	return out
+}
+
+// AdoptDNS 登记已有 DNS 服务：直接记为就绪，不提交安装变更单，不改写节点上的 Corefile。
+func (e *Engine) AdoptDNS(ctx context.Context, in AdoptDNSInput, tenantID, operator string) (*store.DbDeployCluster, error) {
+	name := strings.TrimSpace(in.Name)
+	if name == "" {
+		return nil, fmt.Errorf("请填写服务名称")
+	}
+	var hosts []string
+	seen := map[string]bool{}
+	for _, h := range in.Hosts {
+		h = strings.TrimSpace(h)
+		if h == "" || seen[strings.ToLower(h)] {
+			continue
+		}
+		seen[strings.ToLower(h)] = true
+		hosts = append(hosts, h)
+	}
+	if len(hosts) == 0 {
+		return nil, fmt.Errorf("请填写或选择节点")
+	}
+	listen := strings.TrimSpace(in.Listen)
+	if listen == "" {
+		listen = "0.0.0.0:53"
+	}
+	raw, err := json.Marshal(dns.DeployOptions{Listen: listen, Upstream: strings.TrimSpace(in.Upstream), Adopted: true})
+	if err != nil {
+		return nil, err
+	}
+	if _, err := dns.ParseDeployOptions(string(raw)); err != nil {
+		return nil, err
+	}
+	agentID := strings.TrimSpace(in.AgentID)
+	if agentID != "" {
+		if a, err := e.Store.GetDbDeployAgent(agentID); err != nil || a == nil {
+			return nil, fmt.Errorf("DB Agent 不存在")
+		}
+	}
+	ips := e.beatIPs(ctx, hosts)
+	linked, err := e.ListDNSNodes()
+	if err != nil {
+		return nil, err
+	}
+	claimed := map[string]bool{}
+	for _, h := range hosts {
+		keys := []string{h}
+		if ip := ips[h]; ip != "" {
+			keys = append(keys, ip)
+		}
+		for _, k := range keys {
+			for _, n := range linked {
+				if n.Matches(k) {
+					return nil, fmt.Errorf("%s 已属于服务「%s」", h, n.ClusterName)
+				}
+			}
+			if claimed[strings.ToLower(k)] {
+				return nil, fmt.Errorf("%s 与本次其它节点是同一个心跳 IP", h)
+			}
+		}
+		for _, k := range keys {
+			claimed[strings.ToLower(k)] = true
+		}
+	}
+	topo := store.DbDeployTopoStandalone
+	if len(hosts) > 1 {
+		topo = store.DbDeployTopoMultiNode
+	}
+	remark := strings.TrimSpace(in.Remark)
+	if remark == "" {
+		remark = "接管已有 DNS"
+	}
+	cl := &store.DbDeployCluster{
+		TenantID: tenantID, Engine: store.DbDeployEngineDNS, Name: name, Topology: topo, DeployKind: store.DbDeployKindSelf,
+		HaOptionsJSON: string(raw), Status: store.DbDeployStatusReady, Remark: remark, CreatedBy: operator, UpdatedBy: operator,
+	}
+	if err := e.Store.UpsertDbDeployCluster(cl); err != nil {
+		return nil, err
+	}
+	for _, h := range hosts {
+		n := &store.DbDeployNode{ClusterID: cl.ID, Role: "dns", Host: h, AgentID: agentID, Status: store.DbNodeReady, Remark: remark}
+		if err := e.Store.UpsertDbDeployNode(n); err != nil {
+			_ = e.Store.DeleteDbDeployCluster(cl.ID)
+			return nil, err
+		}
+		if ip := ips[h]; ip != "" {
+			_ = e.Store.SetDbDeployNodeHeartbeatIP(n.ID, ip)
+		}
+	}
+	return cl, nil
+}
+
+// ReleaseDNS 解除接管：只删登记，不停进程，不动解析记录。本平台部署的服务不在这里删除。
+func (e *Engine) ReleaseDNS(id string) error {
+	cl, err := e.Store.GetDbDeployCluster(id)
+	if err != nil {
+		return err
+	}
+	if cl == nil || cl.Engine != store.DbDeployEngineDNS {
+		return fmt.Errorf("服务不存在")
+	}
+	opt, err := dns.ParseDeployOptions(cl.HaOptionsJSON)
+	if err != nil {
+		return err
+	}
+	if !opt.Adopted {
+		return fmt.Errorf("本平台部署的服务请在集群部署中维护")
+	}
+	return e.Store.DeleteDbDeployCluster(cl.ID)
 }
 
 // DNSQuery 经节点上的 db-agent 向该节点自身内网 IP 查询，来源 IP 即节点地址。返回 agent 给出的 JSON。
@@ -207,7 +394,7 @@ func (e *Engine) DNSQuery(ctx context.Context, host, name, qtype string) (string
 		return "", err
 	}
 	for _, n := range nodes {
-		if !strings.EqualFold(n.Host, strings.TrimSpace(host)) {
+		if !n.Matches(host) {
 			continue
 		}
 		if strings.TrimSpace(n.AgentID) == "" {

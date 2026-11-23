@@ -1820,6 +1820,9 @@ func (h *TicketHandler) executeTicket(ctx context.Context, it *store.Issue) erro
 	if it.IssueType == store.IssueTypeRedis {
 		return h.executeRedisTicket(ctx, it)
 	}
+	if it.IssueType == store.IssueTypeKafka {
+		return h.executeKafkaTicket(ctx, it)
+	}
 	if it.IssueType == store.IssueTypeHA {
 		return h.executeHATicket(ctx, it)
 	}

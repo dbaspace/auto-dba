@@ -1570,8 +1570,13 @@ func (h *KafkaHandler) List(c *gin.Context) {
 func (h *KafkaHandler) Create(c *gin.Context) {
 	var req struct {
 		store.KafkaOrder
-		InstanceID string `json:"instance_id"`
-		Domain     string `json:"domain"`
+		InstanceID    string `json:"instance_id"`
+		Domain        string `json:"domain"`
+		Partition     int    `json:"partition"`
+		Replication   int    `json:"replication"`
+		CleanupPolicy string `json:"cleanup_policy"`
+		RetentionMS   int64  `json:"retention_ms"`
+		ScheduledAt   string `json:"scheduled_at"`
 	}
 	if err := c.ShouldBindJSON(&req); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"message": err.Error()})
@@ -1621,11 +1626,22 @@ func (h *KafkaHandler) Create(c *gin.Context) {
 	if tid := middleware.TenantID(c); tid != "" {
 		_ = h.Store.AssignTenantID("tbl_kafka_orders", t.ID, tid)
 	}
+	params := kafkaTicketParams{
+		Action: strings.ToLower(strings.TrimSpace(t.Action)), Topic: strings.TrimSpace(t.Topic),
+		ScheduledAt: normalizeScheduledAt(req.ScheduledAt),
+	}
+	if params.Action == kafkaActionCreateTopic {
+		params.Partitions = req.Partition
+		params.Replication = req.Replication
+		params.CleanupPolicy = strings.TrimSpace(req.CleanupPolicy)
+		params.RetentionMS = req.RetentionMS
+	}
 	issue := &store.Issue{
 		ID: t.ID, TicketNo: t.TicketNo, IssueType: store.IssueTypeKafka,
 		InstanceID: instanceID, Domain: domain,
 		SQLContent:  fmt.Sprintf("%s %s/%s", t.Action, t.Cluster, t.Topic),
 		Description: t.Description, Submitter: t.Submitter, AssignedTo: t.AssignedTo,
+		NeedRollback: params.JSON(), ScheduledAt: params.ScheduledAt,
 	}
 	stampTenantID(c, func(tid string) {
 		if issue != nil {

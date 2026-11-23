@@ -110,6 +110,14 @@ func ParseDeployOptions(raw string) (DeployOptions, error) {
 	if _, _, err := splitListen(opt.Listen); err != nil {
 		return opt, err
 	}
+	if opt.Adopted {
+		if up := strings.TrimSpace(opt.Upstream); up != "" {
+			if _, _, err := net.SplitHostPort(up); err != nil {
+				return opt, fmt.Errorf("上游 DNS 须为 host:port")
+			}
+		}
+		return opt, nil
+	}
 	if strings.TrimSpace(opt.Upstream) == "" {
 		return opt, fmt.Errorf("请填写上游 DNS")
 	}
@@ -120,6 +128,25 @@ func ParseDeployOptions(raw string) (DeployOptions, error) {
 		return opt, fmt.Errorf("请填写解析库地址")
 	}
 	return opt, nil
+}
+
+// MarkLinked 在部署参数里置 linked，保留其它键。
+func MarkLinked(raw string) string {
+	m := map[string]any{}
+	if s := strings.TrimSpace(raw); s != "" {
+		if err := json.Unmarshal([]byte(s), &m); err != nil {
+			return raw
+		}
+	}
+	if v, _ := m["linked"].(bool); v {
+		return raw
+	}
+	m["linked"] = true
+	b, err := json.Marshal(m)
+	if err != nil {
+		return raw
+	}
+	return string(b)
 }
 
 // EncodeMX 按 hdns 的拆分方式保存为 邮件主机|优先级。

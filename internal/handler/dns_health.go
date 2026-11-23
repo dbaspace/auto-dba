@@ -226,6 +226,9 @@ func (h *DNSHandler) syncMonitorJob() error {
 	var eps []string
 	seen := map[string]bool{}
 	for _, n := range nodes {
+		if n.Adopted {
+			continue
+		}
 		port := n.MetricsPort
 		if port <= 0 {
 			port = dns.DefaultMetricsPort

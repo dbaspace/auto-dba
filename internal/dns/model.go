@@ -81,6 +81,10 @@ type DeployOptions struct {
 	DBHost      string `json:"db_host"`
 	DBPort      int    `json:"db_port"`
 	MetricsPort int    `json:"metrics_port,omitempty"`
+	// Adopted 接管的已有服务：平台不安装、不改写 Corefile。
+	Adopted bool `json:"adopted,omitempty"`
+	// Linked 集群首次部署就绪后置位，之后升级失败也仍在 DNS 管理中。
+	Linked bool `json:"linked,omitempty"`
 }
 
 func NormalizeStatus(s string) string {

@@ -1,23 +1,12 @@
 import React, { useEffect, useMemo, useState } from 'react'
 import { Alert, Button, Card, Col, Row, Select, Space, Tag, Tooltip, message } from 'antd'
+import { Link } from 'react-router-dom'
 import ResponsiveTable from '../../components/ResponsiveTable'
 import ChartBox from '../dashboard/ChartBox'
 import api from '../../api/request'
-import { errMsg, fmtTime } from './dnsApi'
+import { DnsNodeRow, errMsg, fmtTime } from './dnsApi'
 
-interface NodeRow {
-  ip: string
-  name: string
-  updated_time: number
-  data_updated_time: number
-  change_time: number
-  online: boolean
-  synced: boolean
-  deployed: boolean
-  port: number
-  metrics_port: number
-  cluster_name: string
-}
+type NodeRow = DnsNodeRow
 
 interface Series { label: string; points: { t: number; v: number }[] }
 
@@ -86,7 +75,16 @@ export default function DnsNodes() {
           columns={[
             { title: 'IP', dataIndex: 'ip' },
             { title: '名称', dataIndex: 'name' },
-            { title: '集群', dataIndex: 'cluster_name', render: (v: string, r: NodeRow) => r.deployed ? v : <Tooltip title="不是通过集群部署安装的节点"><Tag>外部</Tag></Tooltip> },
+            {
+              title: '服务', dataIndex: 'cluster_name',
+              render: (v: string, r: NodeRow) => (r.deployed ? (
+                <Space size={4}>{r.adopted ? <Tag color="purple">已接管</Tag> : <Tag color="blue">已部署</Tag>}{v}</Space>
+              ) : (
+                <Tooltip title="已向解析库写心跳，还不属于任何服务。可在「服务」页接管。">
+                  <Link to="/dns/services"><Tag color="orange">未接管</Tag></Link>
+                </Tooltip>
+              )),
+            },
             { title: '服务端口', dataIndex: 'port', render: (v: number) => v || '-' },
             {
               title: '心跳', dataIndex: 'online',

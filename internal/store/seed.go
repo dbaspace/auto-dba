@@ -1679,6 +1679,7 @@ func (d *DB) ensureDNSMenus(now string) error {
 		return err
 	}
 	items := []seedMenu{
+		{"m-dns-services", "m-cfg-dns", "服务", "/dns/services", URNSidebarDNSServices, "查看已关联与可接管的 DNS 服务", "cloud", 0},
 		{"m-dns-records", "m-cfg-dns", "解析记录", "/dns/records", URNSidebarDNSRecords, "查看解析记录", "list", 1},
 		{"m-dns-zones", "m-cfg-dns", "域与范围", "/dns/zones", URNSidebarDNSZones, "查看解析域与解析范围", "folder", 2},
 		{"m-dns-nodes", "m-cfg-dns", "节点", "/dns/nodes", URNSidebarDNSNodes, "查看 DNS 节点与指标", "cluster", 3},

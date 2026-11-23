@@ -175,6 +175,15 @@ export default function KafkaOrder() {
         cluster: f.domain,
         topic: f.topic,
         action: f.action,
+        ...(f.action === 'create_topic'
+          ? {
+              partition: f.partition,
+              replication: f.replication,
+              cleanup_policy: f.cleanup_policy,
+              retention_ms: f.retention,
+            }
+          : {}),
+        scheduled_at: f.scheduled_at ? dayjs(f.scheduled_at).format() : '',
         assigned_to: f.assigned_to,
         description: extra.length ? `${f.description}\n${extra.join(' ')}` : f.description,
       })

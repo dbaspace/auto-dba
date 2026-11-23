@@ -124,6 +124,46 @@ export interface DnsOp {
   expect?: any
 }
 
+/** 心跳节点；deployed 表示已关联到 DNS 管理（本平台部署或接管）。 */
+export interface DnsNodeRow {
+  ip: string
+  name: string
+  host?: string
+  updated_time: number
+  data_updated_time: number
+  change_time: number
+  online: boolean
+  synced: boolean
+  deployed: boolean
+  adopted: boolean
+  port: number
+  metrics_port: number
+  cluster_id?: string
+  cluster_name: string
+}
+
+export interface DnsService {
+  id: string
+  name: string
+  source: 'deploy' | 'adopt'
+  status: string
+  listen: string
+  upstream: string
+  port: number
+  node_count: number
+  online_count: number
+  db_connected: boolean
+  remark: string
+  created_by: string
+  created_at: string
+  nodes: DnsNodeRow[]
+}
+
+export async function loadServices(): Promise<{ services: DnsService[]; unmanaged: DnsNodeRow[] }> {
+  const { data } = await api.get('/dns/services')
+  return { services: data.data || [], unmanaged: data.unmanaged || [] }
+}
+
 export function errMsg(e: any, fallback = '操作失败'): string {
   return e?.response?.data?.message || e?.message || fallback
 }

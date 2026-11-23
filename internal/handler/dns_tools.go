@@ -59,8 +59,8 @@ func (h *DNSHandler) nodeServer(node string) (string, error) {
 	if h.Engine != nil {
 		if ns, err := h.Engine.ListDNSNodes(); err == nil {
 			for _, n := range ns {
-				if strings.EqualFold(n.Host, node) {
-					return net.JoinHostPort(n.Host, strconv.Itoa(n.Port)), nil
+				if n.Matches(node) {
+					return net.JoinHostPort(node, strconv.Itoa(n.Port)), nil
 				}
 			}
 		}

@@ -395,28 +395,37 @@ func (s *Store) ListNodes(ctx context.Context, now int64) ([]Node, error) {
 	return out, rows.Err()
 }
 
-// WaitNode 在超时内等到 coredns 表出现该主机（IP 或名称）。
-func (s *Store) WaitNode(ctx context.Context, host string, timeout time.Duration) error {
+// WaitNode 在超时内等到 coredns 表出现该主机（IP 或名称），返回心跳里的 IP。
+func (s *Store) WaitNode(ctx context.Context, host string, timeout time.Duration) (string, error) {
 	deadline := time.Now().Add(timeout)
 	host = strings.TrimSpace(host)
 	for {
-		var n int
-		err := s.db.QueryRowContext(ctx, `SELECT COUNT(1) FROM coredns WHERE ip=$1 OR name=$1`, host).Scan(&n)
+		ip, err := s.NodeIP(ctx, host)
 		if err != nil {
-			return err
+			return "", err
 		}
-		if n > 0 {
-			return nil
+		if ip != "" {
+			return ip, nil
 		}
 		if time.Now().After(deadline) {
-			return fmt.Errorf("等待心跳超时，coredns 表未出现 %s", host)
+			return "", fmt.Errorf("等待心跳超时，coredns 表未出现 %s", host)
 		}
 		select {
 		case <-ctx.Done():
-			return ctx.Err()
+			return "", ctx.Err()
 		case <-time.After(2 * time.Second):
 		}
 	}
+}
+
+// NodeIP 心跳表中 IP 或名称等于 host 的节点 IP；没有时返回空。
+func (s *Store) NodeIP(ctx context.Context, host string) (string, error) {
+	var ip string
+	err := s.db.QueryRowContext(ctx, `SELECT ip FROM coredns WHERE ip=$1 OR name=$1 ORDER BY updated_time DESC LIMIT 1`, strings.TrimSpace(host)).Scan(&ip)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", nil
+	}
+	return strings.TrimSpace(ip), err
 }
 
 func mapDup(err error, msg string) error {

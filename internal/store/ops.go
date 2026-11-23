@@ -812,6 +812,25 @@ func (d *DB) CreateKafka(t *KafkaOrder) error {
 	return err
 }
 
+// GetKafka 按 ID 取 Kafka 工单；不存在返回 nil, nil。
+func (d *DB) GetKafka(id string) (*KafkaOrder, error) {
+	var t KafkaOrder
+	err := d.QueryRow(`SELECT id, ticket_no, cluster, topic, action, status, submitter, assigned_to, description, created_at FROM tbl_kafka_orders WHERE id=?`, id).
+		Scan(&t.ID, &t.TicketNo, &t.Cluster, &t.Topic, &t.Action, &t.Status, &t.Submitter, &t.AssignedTo, &t.Description, &t.CreatedAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &t, nil
+}
+
+func (d *DB) UpdateKafkaStatus(id, status string) error {
+	_, err := d.Exec(`UPDATE tbl_kafka_orders SET status=? WHERE id=?`, status, id)
+	return err
+}
+
 func (d *DB) ListKafka() ([]KafkaOrder, error) {
 	return d.ListKafkaInTenant("")
 }

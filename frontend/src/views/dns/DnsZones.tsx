@@ -7,6 +7,7 @@ import { Perm, usePermission } from '../../hooks/usePermission'
 import {
   Range, STATUS_OPTIONS, Zone, ZonePolicy, errMsg, fmtTime, handleWriteError, handleWriteResult, loadRanges, loadZones,
 } from './dnsApi'
+import DnsServingHint from './DnsServingHint'
 
 interface RoleOpt { id: string; name: string; code: string }
 
@@ -106,6 +107,7 @@ export default function DnsZones() {
 
   return (
     <Space direction="vertical" style={{ width: '100%' }} size={16}>
+      <DnsServingHint />
       <Card
         title="解析域"
         size="small"

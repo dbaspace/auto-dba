@@ -11,6 +11,7 @@ import {
   Issue, RECORD_TYPES, Range, Rec, STATUS_OPTIONS, TTLHold, TTL_OPTIONS, Zone,
   downloadExport, errMsg, fmtTime, handleWriteError, handleWriteResult, loadRanges, loadZones, recordValue,
 } from './dnsApi'
+import DnsServingHint from './DnsServingHint'
 
 const IMPORT_ACTION: Record<string, { text: string; color: string }> = {
   create: { text: '新增', color: 'green' },
@@ -195,6 +196,7 @@ export default function DnsRecords() {
 
   return (
     <div>
+      <DnsServingHint />
       <Space style={{ marginBottom: 12 }} wrap>
         <span>解析域</span>
         <Select

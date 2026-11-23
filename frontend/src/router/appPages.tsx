@@ -31,6 +31,7 @@ import {
   CloudAccounts,
   CloudPolicies,
   CloudPostgres,
+  CloudResourceApply,
   ClusterDeployEngine,
   ClusterDeployHub,
   CmdbAssets,
@@ -52,6 +53,7 @@ import {
   DnsInspect,
   DnsNodes,
   DnsRecords,
+  DnsServices,
   DnsTools,
   DnsZones,
   DolphinOps,
@@ -248,6 +250,11 @@ export function TabPagePanel({ pathname, search }: { pathname: string; search?: 
       <Route path="/ops/cloud/redis" element={<CloudPostgres engine="redis" />} />
       <Route path="/ops/cloud/kafka" element={<CloudPostgres engine="kafka" />} />
       <Route path="/ops/cloud/hosts" element={<CloudPostgres engine="host" />} />
+      <Route path="/ops/cloud/postgres/apply" element={<CloudResourceApply engine="postgres" />} />
+      <Route path="/ops/cloud/mysql/apply" element={<CloudResourceApply engine="mysql" />} />
+      <Route path="/ops/cloud/redis/apply" element={<CloudResourceApply engine="redis" />} />
+      <Route path="/ops/cloud/kafka/apply" element={<CloudResourceApply engine="kafka" />} />
+      <Route path="/ops/cloud/hosts/apply" element={<CloudResourceApply engine="host" />} />
       <Route path="/ops/cloud/policies" element={<CloudPolicies />} />
       <Route path="/ops/cloud/accounts" element={<Navigate to="/config/cloud-accounts" replace />} />
       <Route path="/config/cloud-accounts" element={<CloudAccounts />} />
@@ -301,6 +308,7 @@ export function TabPagePanel({ pathname, search }: { pathname: string; search?: 
       <Route path="/config/environments" element={<Environments />} />
       <Route path="/config/sql-executors" element={<Navigate to="/config/agents?tab=sql" replace />} />
       <Route path="/dns" element={<Navigate to="/dns/records" replace />} />
+      <Route path="/dns/services" element={<DnsServices />} />
       <Route path="/dns/records" element={<DnsRecords />} />
       <Route path="/dns/zones" element={<DnsZones />} />
       <Route path="/dns/nodes" element={<DnsNodes />} />

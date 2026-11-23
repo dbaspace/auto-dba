@@ -160,8 +160,10 @@ type DbDeployNode struct {
 	SystemdUnit    string `json:"systemd_unit,omitempty"`
 	Status         string `json:"status"`
 	Remark         string `json:"remark,omitempty"`
-	CreatedAt      string `json:"created_at"`
-	UpdatedAt      string `json:"updated_at"`
+	// HeartbeatIP DNS 节点在解析库心跳表里的 IP，确认心跳或接管时写入。
+	HeartbeatIP string `json:"heartbeat_ip,omitempty"`
+	CreatedAt   string `json:"created_at"`
+	UpdatedAt   string `json:"updated_at"`
 }
 
 type DbDeployAgent struct {
@@ -353,8 +355,17 @@ func (d *DB) ensureDbDeployTables() error {
 	} {
 		_, _ = d.Exec(`ALTER TABLE tbl_db_deploy_clusters ADD COLUMN IF NOT EXISTS ` + col.name + ` ` + col.def)
 	}
+	if err := d.ensureDbDeployNodeHeartbeatColumn(); err != nil {
+		return err
+	}
 	d.ensureDbDeployConfTables()
 	return nil
+}
+
+// ensureDbDeployNodeHeartbeatColumn 节点查询都会读 heartbeat_ip，迁移跳过时也要补齐。
+func (d *DB) ensureDbDeployNodeHeartbeatColumn() error {
+	_, err := d.Exec(`ALTER TABLE tbl_db_deploy_nodes ADD COLUMN IF NOT EXISTS heartbeat_ip TEXT NOT NULL DEFAULT ''`)
+	return err
 }
 
 func nowDbDeploy() string { return time.Now().UTC().Format(time.RFC3339) }
@@ -504,16 +515,28 @@ func (d *DB) ListDbDeployChangeSteps(changeID string) ([]DbDeployChangeStep, err
 }
 
 func (d *DB) GetDbDeployNode(id string) (*DbDeployNode, error) {
-	row := d.QueryRow(`SELECT id, cluster_id, role, host, port, agent_id, host_instance_id, systemd_unit, status, remark, created_at, updated_at
+	row := d.QueryRow(`SELECT `+dbDeployNodeSelectCols+`
 		FROM tbl_db_deploy_nodes WHERE id=?`, strings.TrimSpace(id))
 	var n DbDeployNode
-	if err := row.Scan(&n.ID, &n.ClusterID, &n.Role, &n.Host, &n.Port, &n.AgentID, &n.HostInstanceID, &n.SystemdUnit, &n.Status, &n.Remark, &n.CreatedAt, &n.UpdatedAt); err != nil {
+	if err := row.Scan(dbDeployNodeScanArgs(&n)...); err != nil {
 		if err == sql.ErrNoRows {
 			return nil, nil
 		}
 		return nil, err
 	}
 	return &n, nil
+}
+
+const dbDeployNodeSelectCols = `id, cluster_id, role, host, port, agent_id, host_instance_id, systemd_unit, status, remark, COALESCE(heartbeat_ip,''), created_at, updated_at`
+
+func dbDeployNodeScanArgs(n *DbDeployNode) []any {
+	return []any{&n.ID, &n.ClusterID, &n.Role, &n.Host, &n.Port, &n.AgentID, &n.HostInstanceID, &n.SystemdUnit, &n.Status, &n.Remark, &n.HeartbeatIP, &n.CreatedAt, &n.UpdatedAt}
+}
+
+// SetDbDeployNodeHeartbeatIP 记下 DNS 节点心跳里的 IP。
+func (d *DB) SetDbDeployNodeHeartbeatIP(id, ip string) error {
+	_, err := d.Exec(`UPDATE tbl_db_deploy_nodes SET heartbeat_ip=?, updated_at=? WHERE id=?`, strings.TrimSpace(ip), nowDbDeploy(), strings.TrimSpace(id))
+	return err
 }
 
 func (d *DB) UpdateDbDeployNodeStatus(id, status string) error {
@@ -971,7 +994,7 @@ func (d *DB) DeleteDbDeployCluster(id string) error {
 }
 
 func (d *DB) ListDbDeployNodes(clusterID string) ([]DbDeployNode, error) {
-	rows, err := d.Query(`SELECT id, cluster_id, role, host, port, agent_id, host_instance_id, systemd_unit, status, remark, created_at, updated_at
+	rows, err := d.Query(`SELECT `+dbDeployNodeSelectCols+`
 		FROM tbl_db_deploy_nodes WHERE cluster_id=? ORDER BY role, host`, strings.TrimSpace(clusterID))
 	if err != nil {
 		return nil, err
@@ -980,7 +1003,7 @@ func (d *DB) ListDbDeployNodes(clusterID string) ([]DbDeployNode, error) {
 	var out []DbDeployNode
 	for rows.Next() {
 		var n DbDeployNode
-		if err := rows.Scan(&n.ID, &n.ClusterID, &n.Role, &n.Host, &n.Port, &n.AgentID, &n.HostInstanceID, &n.SystemdUnit, &n.Status, &n.Remark, &n.CreatedAt, &n.UpdatedAt); err != nil {
+		if err := rows.Scan(dbDeployNodeScanArgs(&n)...); err != nil {
 			return nil, err
 		}
 		out = append(out, n)
@@ -1040,7 +1063,7 @@ func (d *DB) RebindDbDeployNodesAgent(hostInstID string, addrs []string, agentID
 }
 
 func (d *DB) listDbDeployNodesWhere(where string, args ...any) ([]DbDeployNode, error) {
-	rows, err := d.Query(`SELECT id, cluster_id, role, host, port, agent_id, host_instance_id, systemd_unit, status, remark, created_at, updated_at
+	rows, err := d.Query(`SELECT `+dbDeployNodeSelectCols+`
 		FROM tbl_db_deploy_nodes WHERE `+where, args...)
 	if err != nil {
 		return nil, err
@@ -1049,7 +1072,7 @@ func (d *DB) listDbDeployNodesWhere(where string, args ...any) ([]DbDeployNode, 
 	out := []DbDeployNode{}
 	for rows.Next() {
 		var n DbDeployNode
-		if err := rows.Scan(&n.ID, &n.ClusterID, &n.Role, &n.Host, &n.Port, &n.AgentID, &n.HostInstanceID, &n.SystemdUnit, &n.Status, &n.Remark, &n.CreatedAt, &n.UpdatedAt); err != nil {
+		if err := rows.Scan(dbDeployNodeScanArgs(&n)...); err != nil {
 			return nil, err
 		}
 		out = append(out, n)

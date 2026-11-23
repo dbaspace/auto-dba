@@ -99,7 +99,7 @@ func ShouldAutoRun(issueType string) bool {
 	switch strings.ToLower(strings.TrimSpace(issueType)) {
 	case store.IssueTypeDDL, store.IssueTypeDML, store.IssueTypeDCL, store.IssueTypeCreateDB, store.IssueTypeHA,
 		store.IssueTypeSrCluster, store.IssueTypeDbDeploy, store.IssueTypeResourceApply, store.IssueTypeRedis,
-		store.IssueTypeK8sChange, store.IssueTypeBackupRestore, store.IssueTypeDnsChange,
+		store.IssueTypeK8sChange, store.IssueTypeBackupRestore, store.IssueTypeDnsChange, store.IssueTypeKafka,
 		store.IssueTypeCloudPg, store.IssueTypeCloudMysql, store.IssueTypeCloudRedis, store.IssueTypeCloudKafka, store.IssueTypeCloudHost:
 		return true
 	default:
