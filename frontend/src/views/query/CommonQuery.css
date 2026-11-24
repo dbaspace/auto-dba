@@ -277,7 +277,7 @@
   align-items: stretch;
   gap: 4px;
   width: max-content;
-  max-width: 220px;
+  max-width: 360px;
 }
 .env-pick-item {
   display: flex;
@@ -296,9 +296,6 @@
   max-width: 100%;
   overflow: hidden;
   text-overflow: ellipsis;
-}
-.env-pick-item.on {
-  background: var(--app-fill-secondary, #f3f4f6);
 }
 .env-pick-item:hover {
   background: var(--app-fill-tertiary, #e5e7eb);

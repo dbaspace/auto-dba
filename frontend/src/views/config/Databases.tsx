@@ -1604,7 +1604,11 @@ export default function Databases() {
               style={{ width: '100%' }}
               placeholder="请选择实例"
               optionFilterProp="label"
-              options={formInstances.map((i) => ({ value: i.id as string, label: i.name }))}
+              options={formInstances.map((i) => {
+                const name = String(i.name || '').trim()
+                const idc = String(i.idc || '').trim()
+                return { value: i.id as string, label: name && idc ? `${name} · ${idc}` : name || idc }
+              })}
               onChange={(v) => onInstanceChange(v)}
             />
           </div>

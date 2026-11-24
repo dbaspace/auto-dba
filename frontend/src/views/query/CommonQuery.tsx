@@ -354,12 +354,11 @@ function firstTagValue(source: any, key: string): string {
   return ''
 }
 
-function peerEnvLabel(db: any, inst: any, peers: any[], instOf: (row: any) => any): { env: string; label: string; title: string } {
+function peerEnvLabel(db: any, inst: any): { env: string; label: string; title: string } {
   const env = resolveDbEnv(db, inst) || '—'
   const mark = peerMark(db, inst)
   const instName = String(inst?.name || '').trim()
-  const same = peers.filter((row) => (resolveDbEnv(row, instOf(row)) || '—') === env).length
-  const label = same > 1 && mark ? `${env} · ${mark}` : env
+  const label = mark ? `${env} · ${mark}` : env
   const extra = [mark, instName && instName !== mark ? instName : ''].filter(Boolean)
   const title = extra.length ? [env, ...extra].join(' · ') : env
   return { env, label, title }
@@ -1208,8 +1207,8 @@ export default function CommonQuery() {
       instance_id: current.instanceId,
       tags: current.env ? [`idc=${current.env}`] : [],
     }
-    return peerEnvLabel(db, instMap[current.instanceId], envPeers, (row) => instMap[row.instance_id])
-  }, [current, databases, envPeers, instMap])
+    return peerEnvLabel(db, instMap[current.instanceId])
+  }, [current, databases, instMap])
 
   useEffect(() => {
     setEnvPickOpen(false)
@@ -2458,16 +2457,15 @@ export default function CommonQuery() {
                         overlayClassName="env-pick-popover"
                         content={(
                           <div className="env-pick" role="menu">
-                            {envPeers.map((d) => {
-                              const shown = peerEnvLabel(d, instMap[d.instance_id], envPeers, (row) => instMap[row.instance_id])
-                              const on = d.id === current?.dbId
+                            {envPeers.filter((d) => d.id !== current?.dbId).map((d) => {
+                              const shown = peerEnvLabel(d, instMap[d.instance_id])
                               return (
                                 <button
                                   key={d.id}
                                   type="button"
                                   role="menuitem"
                                   title={shown.title}
-                                  className={on ? 'env-pick-item on' : 'env-pick-item'}
+                                  className="env-pick-item"
                                   onClick={() => {
                                     switchEnv(d)
                                     setEnvPickOpen(false)
