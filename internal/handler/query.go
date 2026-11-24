@@ -203,6 +203,11 @@ func (h *DatabaseHandler) Query(c *gin.Context) {
 			c.JSON(http.StatusBadRequest, gin.H{"message": msg})
 			return
 		}
+		if _, msg, blocked := dbprobe.PATForeignDatabase(stmts, inst.DBType, rec.DBName); blocked {
+			h.auditSubmittedQuery(c, req.SQL, rec.DBName, msg, inst, false, 0, 0, reqID)
+			c.JSON(http.StatusBadRequest, gin.H{"message": msg})
+			return
+		}
 	}
 	defLimit, maxLimit := dbprobe.DefaultQueryLimit, dbprobe.MaxQueryLimit
 	if h.Store != nil {
@@ -210,14 +215,36 @@ func (h *DatabaseHandler) Query(c *gin.Context) {
 		maxLimit = h.Store.QueryMaxLimit()
 	}
 	qctx := c.Request.Context()
+	wait := 25 * time.Second
 	if middleware.IsPATAuth(c) {
+		var grant *store.ClientAccessGrant
+		var gerr error
+		if h.Store != nil {
+			grant, gerr = h.Store.ActiveClientAccessGrantForUser(middleware.UserID(c))
+		}
+		if gerr != nil {
+			h.auditSubmittedQuery(c, req.SQL, rec.DBName, gerr.Error(), inst, false, 0, 0, reqID)
+			c.JSON(http.StatusBadRequest, gin.H{"message": gerr.Error()})
+			return
+		}
+		userLimit := grant.EffectiveQueryConcurrency()
+		release, ok := acquirePATQuery(middleware.UserID(c), inst.ID, userLimit)
+		if !ok {
+			h.auditSubmittedQuery(c, req.SQL, rec.DBName, "查询过于频繁", inst, false, 0, 0, reqID)
+			c.JSON(http.StatusTooManyRequests, gin.H{"message": "查询过于频繁"})
+			return
+		}
+		defer release()
 		if dbprobe.ForcePATReadOnlySession(inst.DBType) {
 			qctx = dbprobe.WithReadOnlySession(qctx)
 		}
+		stmtTimeout := grant.EffectiveQueryTimeout()
+		qctx = dbprobe.WithStatementTimeout(qctx, stmtTimeout)
+		wait = stmtTimeout + 5*time.Second
 	} else if h.Store != nil && h.Store.HardenReadOnlySession() {
 		qctx = dbprobe.WithReadOnlySession(qctx)
 	}
-	ctx, cancel := context.WithTimeout(qctx, 25*time.Second)
+	ctx, cancel := context.WithTimeout(qctx, wait)
 	defer cancel()
 
 	if reqID != "" {

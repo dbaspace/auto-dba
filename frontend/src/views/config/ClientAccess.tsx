@@ -18,6 +18,8 @@ interface GrantRow {
   status?: string
   remark?: string
   source_cidrs?: string
+  query_concurrency?: number
+  query_timeout_sec?: number
   created_at?: string
 }
 
@@ -56,8 +58,12 @@ function GrantsPanel() {
   const [formDays, setFormDays] = useState<number | null>(90)
   const [formRemark, setFormRemark] = useState('')
   const [formSources, setFormSources] = useState('')
+  const [formConcurrency, setFormConcurrency] = useState<number | null>(0)
+  const [formTimeout, setFormTimeout] = useState<number | null>(0)
   const [editID, setEditID] = useState('')
   const [editSources, setEditSources] = useState('')
+  const [editConcurrency, setEditConcurrency] = useState<number | null>(0)
+  const [editTimeout, setEditTimeout] = useState<number | null>(0)
   const [userOptionsLoading, setUserOptionsLoading] = useState(false)
   const [platformUsers, setPlatformUsers] = useState<PlatformUser[]>([])
 
@@ -124,6 +130,8 @@ function GrantsPanel() {
     setFormRemark('')
     setFormDays(90)
     setFormSources('')
+    setFormConcurrency(0)
+    setFormTimeout(0)
     setOpen(true)
     void ensurePlatformUsers()
   }
@@ -145,6 +153,8 @@ function GrantsPanel() {
         remark: formRemark.trim(),
         scopes: 'query',
         source_cidrs: formSources.trim(),
+        query_concurrency: formConcurrency || 0,
+        query_timeout_sec: formTimeout || 0,
       })
       message.success('已开通授权，请对方登录后在「我的访问令牌」中自行签发')
       setOpen(false)
@@ -164,8 +174,12 @@ function GrantsPanel() {
       return
     }
     try {
-      await api.put('/client-access/grants/' + editID + '/sources', { source_cidrs: editSources.trim() })
-      message.success('已更新来源地址')
+      await api.put('/client-access/grants/' + editID + '/sources', {
+        source_cidrs: editSources.trim(),
+        query_concurrency: editConcurrency || 0,
+        query_timeout_sec: editTimeout || 0,
+      })
+      message.success('已更新授权')
       setEditID('')
       void load(page)
     } catch (e: any) {
@@ -243,6 +257,18 @@ function GrantsPanel() {
           { title: '范围', dataIndex: 'scopes', width: 100 },
           { title: '来源地址', dataIndex: 'source_cidrs', width: 180, ellipsis: true, render: (v: string) => v || '未设置' },
           {
+            title: '同时查询',
+            dataIndex: 'query_concurrency',
+            width: 100,
+            render: (v: number) => (v > 0 ? String(v) : '默认 2'),
+          },
+          {
+            title: '语句超时',
+            dataIndex: 'query_timeout_sec',
+            width: 110,
+            render: (v: number) => (v > 0 ? `${v} 秒` : '默认 18 秒'),
+          },
+          {
             title: '状态',
             dataIndex: 'status',
             width: 90,
@@ -264,9 +290,11 @@ function GrantsPanel() {
                     onClick={() => {
                       setEditID(r.id || '')
                       setEditSources(r.source_cidrs || '')
+                      setEditConcurrency(r.query_concurrency || 0)
+                      setEditTimeout(r.query_timeout_sec || 0)
                     }}
                   >
-                    来源
+                    修改
                   </Button>
                   <Popconfirm title="确认吊销？关联 PAT 将立即失效" onConfirm={() => revoke(r.id)}>
                     <Button type="link" danger size="small">
@@ -334,15 +362,49 @@ function GrantsPanel() {
             onChange={(e) => setFormSources(e.target.value)}
             rows={3}
           />
+          <InputNumber
+            style={{ width: '100%' }}
+            min={0}
+            addonBefore="同时查询"
+            placeholder="0 表示默认 2"
+            value={formConcurrency as any}
+            onChange={(v) => setFormConcurrency(v)}
+          />
+          <InputNumber
+            style={{ width: '100%' }}
+            min={0}
+            addonBefore="超时(秒)"
+            placeholder="0 表示默认 18，超过 120 按 120 执行"
+            value={formTimeout as any}
+            onChange={(v) => setFormTimeout(v)}
+          />
         </Space>
       </Modal>
-      <Modal title="修改来源地址" open={!!editID} onCancel={() => setEditID('')} onOk={saveSources} okText="保存">
-        <Input.TextArea
-          placeholder={'每行一个 IP 或网段\n例如 61.49.49.50 或 10.0.0.0/8'}
-          value={editSources}
-          onChange={(e) => setEditSources(e.target.value)}
-          rows={4}
-        />
+      <Modal title="修改授权" open={!!editID} onCancel={() => setEditID('')} onOk={saveSources} okText="保存">
+        <Space direction="vertical" style={{ width: '100%' }} size="middle">
+          <Input.TextArea
+            placeholder={'每行一个 IP 或网段\n例如 61.49.49.50 或 10.0.0.0/8'}
+            value={editSources}
+            onChange={(e) => setEditSources(e.target.value)}
+            rows={4}
+          />
+          <InputNumber
+            style={{ width: '100%' }}
+            min={0}
+            addonBefore="同时查询"
+            placeholder="0 表示默认 2"
+            value={editConcurrency as any}
+            onChange={(v) => setEditConcurrency(v)}
+          />
+          <InputNumber
+            style={{ width: '100%' }}
+            min={0}
+            addonBefore="超时(秒)"
+            placeholder="0 表示默认 18，超过 120 按 120 执行"
+            value={editTimeout as any}
+            onChange={(v) => setEditTimeout(v)}
+          />
+        </Space>
       </Modal>
     </>
   )

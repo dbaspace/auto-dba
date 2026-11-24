@@ -1,6 +1,9 @@
 package dbprobe
 
-import "testing"
+import (
+	"strings"
+	"testing"
+)
 
 func TestPATQueryBlocked(t *testing.T) {
 	allowed := []string{
@@ -99,5 +102,52 @@ func TestPATStarRocksShow(t *testing.T) {
 	}
 	if err := IsReadOnlySQL("ADMIN SHOW CONFIG"); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestPATShowDatabasesDenied(t *testing.T) {
+	for _, sql := range []string{"SHOW DATABASES", "SHOW SCHEMAS", "SHOW FULL DATABASES"} {
+		if _, msg, blocked := PATQueryBlocked([]string{sql}); !blocked || msg != patShowDeniedHint {
+			t.Fatalf("%s got blocked=%v msg=%q", sql, blocked, msg)
+		}
+	}
+}
+
+func TestPATForeignDatabase(t *testing.T) {
+	current := "app"
+	blocked := []string{
+		"SELECT * FROM other.secret LIMIT 10",
+		"SELECT * FROM app.t JOIN other.u ON t.id = u.id LIMIT 10",
+		"SHOW TABLES FROM other",
+		"SHOW COLUMNS FROM t FROM other",
+		"SHOW CREATE TABLE other.t",
+		"SELECT * FROM `other`.`secret` LIMIT 1",
+	}
+	for _, sql := range blocked {
+		if _, msg, hit := PATForeignDatabase([]string{sql}, "mysql", current); !hit || !strings.Contains(msg, "other") {
+			t.Fatalf("%s got blocked=%v msg=%q", sql, hit, msg)
+		}
+		if _, _, hit := PATForeignDatabase([]string{sql}, "clickhouse", current); !hit {
+			t.Fatalf("clickhouse should block %s", sql)
+		}
+		if _, _, hit := PATForeignDatabase([]string{sql}, "postgres", current); hit {
+			t.Fatalf("postgres should keep schema access: %s", sql)
+		}
+	}
+	allowed := []string{
+		"SELECT * FROM app.t LIMIT 10",
+		"SELECT t.id FROM app.t t LIMIT 10",
+		"SELECT * FROM information_schema.tables LIMIT 10",
+		"SHOW TABLES",
+		"SHOW TABLES FROM app",
+		"SHOW COLUMNS FROM t",
+	}
+	for _, sql := range allowed {
+		if _, msg, hit := PATForeignDatabase([]string{sql}, "mysql", current); hit {
+			t.Fatalf("%s blocked: %s", sql, msg)
+		}
+		if _, msg, hit := PATForeignDatabase([]string{sql}, "starrocks", current); hit {
+			t.Fatalf("starrocks %s blocked: %s", sql, msg)
+		}
 	}
 }

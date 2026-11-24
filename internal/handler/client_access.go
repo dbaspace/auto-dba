@@ -18,14 +18,16 @@ type ClientAccessHandler struct {
 }
 
 type createGrantReq struct {
-	UserID      string `json:"user_id"`
-	Username    string `json:"username"`
-	TenantID    string `json:"tenant_id"`
-	Scopes      string `json:"scopes"`
-	ExpiresAt   string `json:"expires_at"`
-	Remark      string `json:"remark"`
-	SourceCIDRs string `json:"source_cidrs"`
-	Days        int    `json:"days"` // >0 时按天计算过期
+	UserID           string `json:"user_id"`
+	Username         string `json:"username"`
+	TenantID         string `json:"tenant_id"`
+	Scopes           string `json:"scopes"`
+	ExpiresAt        string `json:"expires_at"`
+	Remark           string `json:"remark"`
+	SourceCIDRs      string `json:"source_cidrs"`
+	Days             int    `json:"days"` // >0 时按天计算过期
+	QueryConcurrency int    `json:"query_concurrency"`
+	QueryTimeoutSec  int    `json:"query_timeout_sec"`
 }
 
 func (h *ClientAccessHandler) ListGrants(c *gin.Context) {
@@ -79,14 +81,20 @@ func (h *ClientAccessHandler) CreateGrant(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"message": err.Error()})
 		return
 	}
+	if req.QueryConcurrency < 0 || req.QueryTimeoutSec < 0 {
+		c.JSON(http.StatusBadRequest, gin.H{"message": "查询配额和语句超时不能为负数"})
+		return
+	}
 	it := &store.ClientAccessGrant{
-		UserID:      uid,
-		TenantID:    tid,
-		Scopes:      req.Scopes,
-		ExpiresAt:   expires,
-		CreatedBy:   middleware.Username(c),
-		Remark:      req.Remark,
-		SourceCIDRs: sources,
+		UserID:           uid,
+		TenantID:         tid,
+		Scopes:           req.Scopes,
+		ExpiresAt:        expires,
+		CreatedBy:        middleware.Username(c),
+		Remark:           req.Remark,
+		SourceCIDRs:      sources,
+		QueryConcurrency: req.QueryConcurrency,
+		QueryTimeoutSec:  req.QueryTimeoutSec,
 	}
 	if err := h.Store.CreateClientAccessGrant(it); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"message": err.Error()})
@@ -100,13 +108,19 @@ func (h *ClientAccessHandler) UpdateGrantSources(c *gin.Context) {
 		return
 	}
 	var req struct {
-		SourceCIDRs string `json:"source_cidrs"`
+		SourceCIDRs      string `json:"source_cidrs"`
+		QueryConcurrency *int   `json:"query_concurrency"`
+		QueryTimeoutSec  *int   `json:"query_timeout_sec"`
 	}
 	if err := c.ShouldBindJSON(&req); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"message": err.Error()})
 		return
 	}
-	if err := h.Store.UpdateClientAccessGrantSources(c.Param("id"), req.SourceCIDRs); err != nil {
+	if (req.QueryConcurrency != nil && *req.QueryConcurrency < 0) || (req.QueryTimeoutSec != nil && *req.QueryTimeoutSec < 0) {
+		c.JSON(http.StatusBadRequest, gin.H{"message": "查询配额和语句超时不能为负数"})
+		return
+	}
+	if err := h.Store.UpdateClientAccessGrantSettings(c.Param("id"), req.SourceCIDRs, req.QueryConcurrency, req.QueryTimeoutSec); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"message": err.Error()})
 		return
 	}

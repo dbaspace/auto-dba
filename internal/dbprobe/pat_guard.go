@@ -122,9 +122,10 @@ func classifyPATShow(stmt string) patShowClass {
 		hasShowPrefix(rest, "SQLBLACKLIST") {
 		return patShowDeny
 	}
+	if hasShowPrefix(rest, "DATABASES") || hasShowPrefix(rest, "SCHEMAS") {
+		return patShowDeny
+	}
 	if hasShowPrefix(rest, "TABLES") ||
-		hasShowPrefix(rest, "DATABASES") ||
-		hasShowPrefix(rest, "SCHEMAS") ||
 		hasShowPrefix(rest, "COLUMNS") ||
 		hasShowPrefix(rest, "FIELDS") ||
 		hasShowPrefix(rest, "INDEX") ||
@@ -135,6 +136,208 @@ func classifyPATShow(stmt string) patShowClass {
 		return patShowAny
 	}
 	return patShowStarRocks
+}
+
+const patForeignDBHint = "PAT 查询不允许访问其他数据库"
+
+// PATForeignDatabase 拒绝 MySQL 系和 ClickHouse 上指向其他库的表名。PostgreSQL 的 schema.table 不在此列。
+func PATForeignDatabase(stmts []string, dbType, currentDB string) (idx int, msg string, blocked bool) {
+	if !patCrossDBEngine(dbType) {
+		return 0, "", false
+	}
+	current := strings.ToLower(strings.TrimSpace(currentDB))
+	for i, stmt := range stmts {
+		if name := foreignDatabase(stmt, current); name != "" {
+			reason := patForeignDBHint + " " + name
+			if len(stmts) > 1 {
+				reason = fmt.Sprintf("第 %d 条 SQL：%s", i+1, reason)
+			}
+			return i, reason, true
+		}
+	}
+	return 0, "", false
+}
+
+func patCrossDBEngine(dbType string) bool {
+	switch family(dbType) {
+	case "mysql", "clickhouse":
+		return true
+	default:
+		return false
+	}
+}
+
+func patDBNameAllowed(name, current string) bool {
+	n := strings.ToLower(strings.TrimSpace(name))
+	if n == "" {
+		return true
+	}
+	if n == "information_schema" {
+		return true
+	}
+	return current != "" && n == current
+}
+
+func foreignDatabase(sql, current string) string {
+	words := sqlWords(sql)
+	for i := 0; i < len(words); i++ {
+		w := strings.ToLower(words[i])
+		if w == "show" {
+			if name := foreignInShow(words, i, current); name != "" {
+				return name
+			}
+			continue
+		}
+		if w == "from" || w == "join" {
+			if name := foreignInTableList(words, &i, current); name != "" {
+				return name
+			}
+		}
+	}
+	return ""
+}
+
+func foreignInShow(words []string, showAt int, current string) string {
+	k := showAt + 1
+	if k < len(words) && strings.EqualFold(words[k], "full") {
+		k++
+	}
+	kind := ""
+	if k < len(words) {
+		kind = strings.ToLower(words[k])
+	}
+	if kind == "create" {
+		for j := k; j < len(words) && j < showAt+8; j++ {
+			lw := strings.ToLower(words[j])
+			if lw != "table" && lw != "view" {
+				continue
+			}
+			qual, _, _ := readDotted(words, j+1)
+			if qual != "" && !patDBNameAllowed(qual, current) {
+				return qual
+			}
+			return ""
+		}
+	}
+	froms := 0
+	for j := showAt + 1; j < len(words); j++ {
+		lw := strings.ToLower(words[j])
+		if lw == "where" || lw == "limit" || lw == "like" || lw == "order" || lw == "union" {
+			break
+		}
+		if lw != "from" {
+			continue
+		}
+		froms++
+		qual, parts, _ := readDotted(words, j+1)
+		if qual != "" && !patDBNameAllowed(qual, current) {
+			return qual
+		}
+		if (kind == "tables" || kind == "open" || froms >= 2) && qual == "" && parts == 1 {
+			name := words[j+1]
+			if !patDBNameAllowed(name, current) {
+				return name
+			}
+		}
+	}
+	return ""
+}
+
+func foreignInTableList(words []string, i *int, current string) string {
+	j := *i + 1
+	for j < len(words) {
+		if words[j] == "," {
+			j++
+			continue
+		}
+		if isTableListEnd(words[j]) {
+			*i = j - 1
+			return ""
+		}
+		qual, parts, next := readDotted(words, j)
+		if parts == 0 {
+			*i = j
+			return ""
+		}
+		if qual != "" && !patDBNameAllowed(qual, current) {
+			*i = next
+			return qual
+		}
+		j = skipAlias(words, next)
+		if j < len(words) && words[j] == "," {
+			continue
+		}
+		*i = j - 1
+		return ""
+	}
+	*i = len(words) - 1
+	return ""
+}
+
+func readDotted(words []string, i int) (qual string, parts int, next int) {
+	if i >= len(words) || words[i] == "." {
+		return "", 0, i
+	}
+	first := words[i]
+	parts = 1
+	j := i + 1
+	if j+1 < len(words) && words[j] == "." && words[j+1] != "." {
+		qual = first
+		parts = 2
+		j += 2
+		if j+1 < len(words) && words[j] == "." && words[j+1] != "." {
+			parts = 3
+			j += 2
+		}
+	}
+	return qual, parts, j
+}
+
+func skipAlias(words []string, i int) int {
+	if i < len(words) && strings.EqualFold(words[i], "as") {
+		i++
+	}
+	if i < len(words) && words[i] != "." && words[i] != "," && !isTableListEnd(words[i]) {
+		i++
+	}
+	return i
+}
+
+func isTableListEnd(w string) bool {
+	switch strings.ToLower(w) {
+	case "where", "on", "using", "group", "order", "limit", "union", "having", "window", "set",
+		"left", "right", "inner", "outer", "full", "cross", "join", "straight_join", "natural",
+		"select", "with", "into", "for", "offset":
+		return true
+	default:
+		return false
+	}
+}
+
+func sqlWords(s string) []string {
+	s = stripIdentQuotes(maskSQLCommentsAndStrings(s))
+	var out []string
+	var b strings.Builder
+	flush := func() {
+		if b.Len() == 0 {
+			return
+		}
+		out = append(out, b.String())
+		b.Reset()
+	}
+	for _, r := range s {
+		switch {
+		case r == '.':
+			flush()
+			out = append(out, ".")
+		case unicode.IsLetter(r) || unicode.IsDigit(r) || r == '_' || r == '$':
+			b.WriteRune(r)
+		default:
+			flush()
+		}
+	}
+	flush()
+	return out
 }
 
 func hasShowPrefix(fields []string, prefix ...string) bool {

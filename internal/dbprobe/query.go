@@ -27,6 +27,34 @@ const MaxExportLimit = 1000000
 
 type readOnlyKey struct{}
 
+type stmtTimeoutKey struct{}
+
+// WithStatementTimeout 让本次查询按给定时长在库端停掉语句。浏览器查询不设置时仍走原来的引擎默认。
+func WithStatementTimeout(ctx context.Context, d time.Duration) context.Context {
+	if ctx == nil || d <= 0 {
+		return ctx
+	}
+	return context.WithValue(ctx, stmtTimeoutKey{}, d)
+}
+
+func statementTimeoutFrom(ctx context.Context) (time.Duration, bool) {
+	if ctx == nil {
+		return 0, false
+	}
+	d, ok := ctx.Value(stmtTimeoutKey{}).(time.Duration)
+	return d, ok && d > 0
+}
+
+func statementTimeoutFor(ctx context.Context, dbType string) time.Duration {
+	if d, ok := statementTimeoutFrom(ctx); ok {
+		return d
+	}
+	if family(dbType) == "postgres" {
+		return InteractiveStmtTimeout
+	}
+	return 0
+}
+
 // WithReadOnlySession 让本次查询在会话上打开只读（PG default_transaction_read_only / MySQL transaction_read_only）。
 func WithReadOnlySession(ctx context.Context) context.Context {
 	if ctx == nil {
@@ -314,11 +342,7 @@ func ExecQuery(ctx context.Context, inst *store.Instance, password, dbName, rawS
 	if err := isReadOnlyQuery(inst.DBType, rawSQL); err != nil {
 		return nil, err
 	}
-	timeout := time.Duration(0)
-	if family(inst.DBType) == "postgres" {
-		timeout = InteractiveStmtTimeout
-	}
-	return runQuery(ctx, inst, password, dbName, rawSQL, clampLimit(limit), timeout)
+	return runQuery(ctx, inst, password, dbName, rawSQL, clampLimit(limit), statementTimeoutFor(ctx, inst.DBType))
 }
 
 func ExecExport(ctx context.Context, inst *store.Instance, password, dbName, rawSQL string, limit int) (*QueryResult, error) {
@@ -344,7 +368,7 @@ func runQuery(ctx context.Context, inst *store.Instance, password, dbName, rawSQ
 	case "postgres":
 		out, err = queryPostgres(ctx, host, inst.Port, user, password, dbName, rawSQL, limit, stmtTimeout)
 	case "mysql":
-		out, err = queryMySQL(ctx, host, inst.Port, user, password, dbName, rawSQL, limit)
+		out, err = queryMySQL(ctx, host, inst.Port, user, password, dbName, rawSQL, limit, dbType, stmtTimeout)
 	case "clickhouse":
 		out, err = queryClickHouse(ctx, host, inst.Port, user, password, dbName, rawSQL, limit)
 	case "sqlserver":
@@ -372,6 +396,13 @@ func runQuery(ctx context.Context, inst *store.Instance, password, dbName, rawSQ
 }
 
 func openMySQL(host string, port int, user, password, dbName string) (*sql.DB, error) {
+	return openMySQLTimeout(host, port, user, password, dbName, 20*time.Second)
+}
+
+func openMySQLTimeout(host string, port int, user, password, dbName string, readTimeout time.Duration) (*sql.DB, error) {
+	if readTimeout < 20*time.Second {
+		readTimeout = 20 * time.Second
+	}
 	cfg := mysql.NewConfig()
 	cfg.User = user
 	cfg.Passwd = password
@@ -379,7 +410,7 @@ func openMySQL(host string, port int, user, password, dbName string) (*sql.DB, e
 	cfg.Addr = fmt.Sprintf("%s:%d", host, port)
 	cfg.DBName = dbName
 	cfg.Timeout = 8 * time.Second
-	cfg.ReadTimeout = 20 * time.Second
+	cfg.ReadTimeout = readTimeout
 	cfg.Params = map[string]string{"charset": "utf8mb4", "parseTime": "true"}
 	db, err := sql.Open("mysql", cfg.FormatDSN())
 	if err != nil {
@@ -523,8 +554,13 @@ func listClickHouseTables(ctx context.Context, host string, port int, user, pass
 	return names, nil
 }
 
-func queryMySQL(ctx context.Context, host string, port int, user, password, dbName, rawSQL string, limit int) (*QueryResult, error) {
-	db, err := openMySQL(host, port, user, password, dbName)
+func queryMySQL(ctx context.Context, host string, port int, user, password, dbName, rawSQL string, limit int, dbType string, _ time.Duration) (*QueryResult, error) {
+	stmtTimeout, _ := statementTimeoutFrom(ctx)
+	readTimeout := 20 * time.Second
+	if stmtTimeout+5*time.Second > readTimeout {
+		readTimeout = stmtTimeout + 5*time.Second
+	}
+	db, err := openMySQLTimeout(host, port, user, password, dbName, readTimeout)
 	if err != nil {
 		return nil, err
 	}
@@ -537,7 +573,35 @@ func queryMySQL(ctx context.Context, host string, port int, user, password, dbNa
 			return nil, fmt.Errorf("设置 transaction_read_only: %w", err)
 		}
 	}
+	if err := setMySQLStatementTimeout(ctx, db, dbType, stmtTimeout); err != nil {
+		return nil, err
+	}
 	return scanQuery(ctx, db, rawSQL, limit)
+}
+
+func setMySQLStatementTimeout(ctx context.Context, db *sql.DB, dbType string, timeout time.Duration) error {
+	if timeout <= 0 {
+		return nil
+	}
+	var q string
+	switch normType(dbType) {
+	case "starrocks":
+		sec := int(timeout / time.Second)
+		if sec < 1 {
+			sec = 1
+		}
+		q = fmt.Sprintf("SET query_timeout = %d", sec)
+	default:
+		ms := int(timeout / time.Millisecond)
+		if ms < 1 {
+			ms = 1
+		}
+		q = fmt.Sprintf("SET SESSION max_execution_time = %d", ms)
+	}
+	if _, err := db.ExecContext(ctx, q); err != nil {
+		return fmt.Errorf("设置语句超时: %w", err)
+	}
+	return nil
 }
 
 func queryPostgres(ctx context.Context, host string, port int, user, password, dbName, rawSQL string, limit int, stmtTimeout time.Duration) (*QueryResult, error) {
@@ -639,6 +703,15 @@ func clickhouseHTTP(ctx context.Context, host string, port int, user, password, 
 	if dbName != "" {
 		q.Set("database", dbName)
 	}
+	clientTimeout := 20 * time.Second
+	if d, ok := statementTimeoutFrom(ctx); ok {
+		sec := int(d / time.Second)
+		if sec < 1 {
+			sec = 1
+		}
+		q.Set("max_execution_time", strconv.Itoa(sec))
+		clientTimeout = d + 5*time.Second
+	}
 	u.RawQuery = q.Encode()
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, u.String(), strings.NewReader(query))
 	if err != nil {
@@ -646,7 +719,7 @@ func clickhouseHTTP(ctx context.Context, host string, port int, user, password, 
 	}
 	req.Header.Set("X-ClickHouse-User", user)
 	req.Header.Set("X-ClickHouse-Key", password)
-	client := &http.Client{Timeout: 20 * time.Second}
+	client := &http.Client{Timeout: clientTimeout}
 	resp, err := client.Do(req)
 	if err != nil {
 		return nil, err

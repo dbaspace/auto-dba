@@ -32,19 +32,51 @@ const (
 
 // ClientAccessGrant 用户本地 AI/CLI/MCP 访问授权。
 type ClientAccessGrant struct {
-	ID          string `json:"id"`
-	UserID      string `json:"user_id"`
-	Username    string `json:"username,omitempty"`
-	Display     string `json:"display_name,omitempty"`
-	TenantID    string `json:"tenant_id,omitempty"`
-	Scopes      string `json:"scopes"` // 逗号分隔，默认 query
-	ExpiresAt   string `json:"expires_at,omitempty"`
-	CreatedBy   string `json:"created_by"`
-	Status      string `json:"status"`
-	Remark      string `json:"remark,omitempty"`
-	SourceCIDRs string `json:"source_cidrs,omitempty"`
-	CreatedAt   string `json:"created_at"`
-	UpdatedAt   string `json:"updated_at"`
+	ID               string `json:"id"`
+	UserID           string `json:"user_id"`
+	Username         string `json:"username,omitempty"`
+	Display          string `json:"display_name,omitempty"`
+	TenantID         string `json:"tenant_id,omitempty"`
+	Scopes           string `json:"scopes"` // 逗号分隔，默认 query
+	ExpiresAt        string `json:"expires_at,omitempty"`
+	CreatedBy        string `json:"created_by"`
+	Status           string `json:"status"`
+	Remark           string `json:"remark,omitempty"`
+	SourceCIDRs      string `json:"source_cidrs,omitempty"`
+	QueryConcurrency int    `json:"query_concurrency"`
+	QueryTimeoutSec  int    `json:"query_timeout_sec"`
+	CreatedAt        string `json:"created_at"`
+	UpdatedAt        string `json:"updated_at"`
+}
+
+const (
+	DefaultPATQueryConcurrency = 2
+	DefaultPATInstanceInflight = 8
+	DefaultPATQueryTimeoutSec  = 18
+	MaxPATQueryTimeoutSec      = 120
+)
+
+// EffectiveQueryConcurrency 未填或 0 时用默认同时在途数。
+func (g *ClientAccessGrant) EffectiveQueryConcurrency() int {
+	if g == nil || g.QueryConcurrency <= 0 {
+		return DefaultPATQueryConcurrency
+	}
+	return g.QueryConcurrency
+}
+
+// EffectiveQueryTimeout 未填或 0 时用默认 18 秒，超过 120 秒按 120 秒。
+func (g *ClientAccessGrant) EffectiveQueryTimeout() time.Duration {
+	sec := DefaultPATQueryTimeoutSec
+	if g != nil && g.QueryTimeoutSec > 0 {
+		sec = g.QueryTimeoutSec
+	}
+	if sec > MaxPATQueryTimeoutSec {
+		sec = MaxPATQueryTimeoutSec
+	}
+	if sec < 1 {
+		sec = DefaultPATQueryTimeoutSec
+	}
+	return time.Duration(sec) * time.Second
 }
 
 // ClientPAT 个人访问令牌（仅存哈希；创建时一次性返回明文）。
@@ -99,6 +131,12 @@ func (d *DB) ensureClientAccessSchema() error {
 		return err
 	}
 	if err = d.ensureColumnIfMissing("tbl_client_access_grants", "source_cidrs", "TEXT NOT NULL DEFAULT ''"); err != nil {
+		return err
+	}
+	if err = d.ensureColumnIfMissing("tbl_client_access_grants", "query_concurrency", "INTEGER NOT NULL DEFAULT 0"); err != nil {
+		return err
+	}
+	if err = d.ensureColumnIfMissing("tbl_client_access_grants", "query_timeout_sec", "INTEGER NOT NULL DEFAULT 0"); err != nil {
 		return err
 	}
 	if _, err = d.db.Exec(`CREATE INDEX IF NOT EXISTS idx_client_access_grants_user ON tbl_client_access_grants(user_id, status)`); err != nil {
@@ -284,25 +322,55 @@ func (d *DB) CreateClientAccessGrant(it *ClientAccessGrant) error {
 		return nerr
 	}
 	it.SourceCIDRs = normalized
+	if it.QueryConcurrency < 0 {
+		it.QueryConcurrency = 0
+	}
+	if it.QueryTimeoutSec < 0 {
+		it.QueryTimeoutSec = 0
+	}
 	_, err := d.Exec(`INSERT INTO tbl_client_access_grants(
-		id, user_id, tenant_id, scopes, expires_at, created_by, status, remark, source_cidrs, created_at, updated_at)
-		VALUES(?,?,?,?,?,?,?,?,?,?,?)`,
-		it.ID, it.UserID, it.TenantID, it.Scopes, it.ExpiresAt, it.CreatedBy, it.Status, it.Remark, it.SourceCIDRs, it.CreatedAt, it.UpdatedAt)
+		id, user_id, tenant_id, scopes, expires_at, created_by, status, remark, source_cidrs, query_concurrency, query_timeout_sec, created_at, updated_at)
+		VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		it.ID, it.UserID, it.TenantID, it.Scopes, it.ExpiresAt, it.CreatedBy, it.Status, it.Remark, it.SourceCIDRs, it.QueryConcurrency, it.QueryTimeoutSec, it.CreatedAt, it.UpdatedAt)
 	return err
 }
 
 func (d *DB) UpdateClientAccessGrantSources(id, raw string) error {
+	return d.UpdateClientAccessGrantSettings(id, raw, nil, nil)
+}
+
+func (d *DB) UpdateClientAccessGrantSettings(id, raw string, concurrency, timeoutSec *int) error {
 	id = strings.TrimSpace(id)
 	if id == "" {
 		return errors.New("id required")
+	}
+	cur, err := d.GetClientAccessGrant(id)
+	if err != nil {
+		return err
+	}
+	if cur == nil || cur.Status != ClientAccessStatusActive {
+		return errors.New("授权不存在或已吊销")
 	}
 	normalized, err := clientaccess.NormalizeSourceCIDRs(raw)
 	if err != nil {
 		return err
 	}
+	conc, timeout := cur.QueryConcurrency, cur.QueryTimeoutSec
+	if concurrency != nil {
+		if *concurrency < 0 {
+			return errors.New("同时在途数不能为负数")
+		}
+		conc = *concurrency
+	}
+	if timeoutSec != nil {
+		if *timeoutSec < 0 {
+			return errors.New("语句超时不能为负数")
+		}
+		timeout = *timeoutSec
+	}
 	now := time.Now().UTC().Format(time.RFC3339)
-	res, err := d.Exec(`UPDATE tbl_client_access_grants SET source_cidrs=?, updated_at=? WHERE id=? AND status=?`,
-		normalized, now, id, ClientAccessStatusActive)
+	res, err := d.Exec(`UPDATE tbl_client_access_grants SET source_cidrs=?, query_concurrency=?, query_timeout_sec=?, updated_at=? WHERE id=? AND status=?`,
+		normalized, conc, timeout, now, id, ClientAccessStatusActive)
 	if err != nil {
 		return err
 	}
@@ -329,7 +397,7 @@ func (d *DB) RevokeClientAccessGrant(id, by string) error {
 }
 
 func (d *DB) GetClientAccessGrant(id string) (*ClientAccessGrant, error) {
-	row := d.QueryRow(`SELECT id, user_id, tenant_id, scopes, expires_at, created_by, status, remark, source_cidrs, created_at, updated_at
+	row := d.QueryRow(`SELECT id, user_id, tenant_id, scopes, expires_at, created_by, status, remark, source_cidrs, query_concurrency, query_timeout_sec, created_at, updated_at
 		FROM tbl_client_access_grants WHERE id=?`, strings.TrimSpace(id))
 	return scanClientAccessGrant(row)
 }
@@ -358,7 +426,7 @@ func (d *DB) ListClientAccessGrants(username, status string, page, pageSize int)
 		return nil, 0, err
 	}
 	q := `SELECT g.id, g.user_id, COALESCE(u.username,''), COALESCE(u.display_name,''),
-		g.tenant_id, g.scopes, g.expires_at, g.created_by, g.status, g.remark, g.source_cidrs, g.created_at, g.updated_at
+		g.tenant_id, g.scopes, g.expires_at, g.created_by, g.status, g.remark, g.source_cidrs, g.query_concurrency, g.query_timeout_sec, g.created_at, g.updated_at
 		FROM tbl_client_access_grants g
 		LEFT JOIN tbl_users u ON u.id=g.user_id ` + where + ` ORDER BY g.created_at DESC LIMIT ? OFFSET ?`
 	args = append(args, pageSize, (page-1)*pageSize)
@@ -371,7 +439,7 @@ func (d *DB) ListClientAccessGrants(username, status string, page, pageSize int)
 	for rows.Next() {
 		var it ClientAccessGrant
 		if err := rows.Scan(&it.ID, &it.UserID, &it.Username, &it.Display, &it.TenantID, &it.Scopes,
-			&it.ExpiresAt, &it.CreatedBy, &it.Status, &it.Remark, &it.SourceCIDRs, &it.CreatedAt, &it.UpdatedAt); err != nil {
+			&it.ExpiresAt, &it.CreatedBy, &it.Status, &it.Remark, &it.SourceCIDRs, &it.QueryConcurrency, &it.QueryTimeoutSec, &it.CreatedAt, &it.UpdatedAt); err != nil {
 			return nil, 0, err
 		}
 		out = append(out, it)
@@ -385,7 +453,7 @@ func (d *DB) ActiveClientAccessGrantForUser(userID string) (*ClientAccessGrant, 
 	if userID == "" {
 		return nil, nil
 	}
-	rows, err := d.Query(`SELECT id, user_id, tenant_id, scopes, expires_at, created_by, status, remark, source_cidrs, created_at, updated_at
+	rows, err := d.Query(`SELECT id, user_id, tenant_id, scopes, expires_at, created_by, status, remark, source_cidrs, query_concurrency, query_timeout_sec, created_at, updated_at
 		FROM tbl_client_access_grants WHERE user_id=? AND status=? ORDER BY created_at DESC`, userID, ClientAccessStatusActive)
 	if err != nil {
 		return nil, err
@@ -393,7 +461,7 @@ func (d *DB) ActiveClientAccessGrantForUser(userID string) (*ClientAccessGrant, 
 	defer rows.Close()
 	for rows.Next() {
 		var it ClientAccessGrant
-		if err := rows.Scan(&it.ID, &it.UserID, &it.TenantID, &it.Scopes, &it.ExpiresAt, &it.CreatedBy, &it.Status, &it.Remark, &it.SourceCIDRs, &it.CreatedAt, &it.UpdatedAt); err != nil {
+		if err := rows.Scan(&it.ID, &it.UserID, &it.TenantID, &it.Scopes, &it.ExpiresAt, &it.CreatedBy, &it.Status, &it.Remark, &it.SourceCIDRs, &it.QueryConcurrency, &it.QueryTimeoutSec, &it.CreatedAt, &it.UpdatedAt); err != nil {
 			return nil, err
 		}
 		if !grantExpired(it.ExpiresAt) {
@@ -405,7 +473,7 @@ func (d *DB) ActiveClientAccessGrantForUser(userID string) (*ClientAccessGrant, 
 
 func scanClientAccessGrant(row *sql.Row) (*ClientAccessGrant, error) {
 	var it ClientAccessGrant
-	err := row.Scan(&it.ID, &it.UserID, &it.TenantID, &it.Scopes, &it.ExpiresAt, &it.CreatedBy, &it.Status, &it.Remark, &it.SourceCIDRs, &it.CreatedAt, &it.UpdatedAt)
+	err := row.Scan(&it.ID, &it.UserID, &it.TenantID, &it.Scopes, &it.ExpiresAt, &it.CreatedBy, &it.Status, &it.Remark, &it.SourceCIDRs, &it.QueryConcurrency, &it.QueryTimeoutSec, &it.CreatedAt, &it.UpdatedAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
