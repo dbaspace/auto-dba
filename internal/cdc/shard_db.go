@@ -226,6 +226,161 @@ func MappingAppliesToDB(m TableMapping, db string) bool {
 	return containsFold(names, db)
 }
 
+// ResolveMappingSourceTables 计算一条映射在某个物理库里要保留的源表。
+// 有 shard_pattern 时用该库实际表名重匹配；匹配为空则回退显式 source_tables。
+// 没有 pattern 的单表始终保留显式表名。不把库里其他未提交的表加进来。
+func ResolveMappingSourceTables(live []string, m TableMapping) []string {
+	explicit := cleanStringSlice(m.SourceTables)
+	if len(explicit) == 0 && strings.TrimSpace(m.TargetTable) != "" {
+		explicit = []string{strings.TrimSpace(m.TargetTable)}
+	}
+	pattern := strings.TrimSpace(m.ShardPattern)
+	if pattern == "" {
+		return explicit
+	}
+	matched, err := FilterTablesByPattern(live, pattern, "")
+	if err != nil || len(matched) == 0 {
+		return explicit
+	}
+	if len(cleanStringSlice(m.SourceTables)) == 0 {
+		return matched
+	}
+	hit := intersectFold(matched, explicit)
+	if len(hit) == 0 {
+		return explicit
+	}
+	return hit
+}
+
+// mappingsScopedToDB 只保留库范围覆盖该物理库的映射，不改 source_tables。
+func mappingsScopedToDB(maps []TableMapping, db string) []TableMapping {
+	var out []TableMapping
+	for _, m := range maps {
+		if MappingAppliesToDB(m, db) {
+			out = append(out, m)
+		}
+	}
+	return out
+}
+
+// resolveSubmittedForDB 计算某个物理库这次工单要使用的映射和源表。
+// liveOK 时与 publication 相同：pattern 在该库重匹配，匹配为空回退显式表名，单表保留显式表名。
+// 连不上或解析为空时，回退为按库范围切开的已保存 source_tables。
+func resolveSubmittedForDB(live []string, liveOK bool, maps []TableMapping, fallback []string, dbName string) ([]TableMapping, []string) {
+	scoped := mappingsScopedToDB(maps, dbName)
+	saved := TablesForShardDB(maps, fallback, dbName)
+	if len(maps) == 0 || !liveOK {
+		return scoped, saved
+	}
+	kept, tables := MappingsResolvedForDB(live, maps, dbName)
+	if len(tables) == 0 {
+		return scoped, saved
+	}
+	return kept, tables
+}
+
+// MappingsResolvedForDB 按库范围和该库现表解析映射。解析结果为空的映射不进入该库。
+func MappingsResolvedForDB(live []string, maps []TableMapping, db string) ([]TableMapping, []string) {
+	var kept []TableMapping
+	var tables []string
+	seen := map[string]struct{}{}
+	for _, m := range maps {
+		if !MappingAppliesToDB(m, db) {
+			continue
+		}
+		src := ResolveMappingSourceTables(live, m)
+		if len(src) == 0 {
+			continue
+		}
+		cp := m
+		cp.SourceTables = src
+		cp.SourceDbNames = nil
+		cp.SourceDbScope = ""
+		kept = append(kept, cp)
+		for _, t := range src {
+			k := strings.ToLower(t)
+			if _, ok := seen[k]; ok {
+				continue
+			}
+			seen[k] = struct{}{}
+			tables = append(tables, t)
+		}
+	}
+	return kept, tables
+}
+
+// MergeResolvedMappings 把本次解析到、子任务还没有的源表补进已有映射。
+// 已有 source_tables、kafka topic、Routine Load 保持不动。
+func MergeResolvedMappings(existing, resolved []TableMapping) ([]TableMapping, bool) {
+	out := append([]TableMapping(nil), existing...)
+	changed := false
+	for _, r := range resolved {
+		tgt := strings.ToLower(strings.TrimSpace(r.TargetTable))
+		idx := -1
+		if tgt != "" {
+			for i := range out {
+				if strings.ToLower(strings.TrimSpace(out[i].TargetTable)) == tgt {
+					idx = i
+					break
+				}
+			}
+		}
+		if idx < 0 {
+			cp := r
+			cp.KafkaTopics = nil
+			cp.RoutineLoadName = ""
+			cp.RoutineLoadStatus = ""
+			out = append(out, cp)
+			changed = true
+			continue
+		}
+		have := map[string]struct{}{}
+		for _, s := range out[idx].SourceTables {
+			have[strings.ToLower(strings.TrimSpace(s))] = struct{}{}
+		}
+		for _, s := range r.SourceTables {
+			s = strings.TrimSpace(s)
+			if s == "" {
+				continue
+			}
+			if _, ok := have[strings.ToLower(s)]; ok {
+				continue
+			}
+			out[idx].SourceTables = append(out[idx].SourceTables, s)
+			have[strings.ToLower(s)] = struct{}{}
+			changed = true
+		}
+	}
+	return out, changed
+}
+
+func intersectFold(a, b []string) []string {
+	want := map[string]struct{}{}
+	for _, s := range b {
+		s = strings.ToLower(strings.TrimSpace(s))
+		if s != "" {
+			want[s] = struct{}{}
+		}
+	}
+	var out []string
+	seen := map[string]struct{}{}
+	for _, s := range a {
+		k := strings.ToLower(strings.TrimSpace(s))
+		if k == "" {
+			continue
+		}
+		if _, ok := want[k]; !ok {
+			continue
+		}
+		if _, dup := seen[k]; dup {
+			continue
+		}
+		seen[k] = struct{}{}
+		out = append(out, strings.TrimSpace(s))
+	}
+	return out
+}
+
 func TablesForShardDB(maps []TableMapping, fallback []string, db string) []string {
 	if len(maps) == 0 {
 		return cleanStringSlice(fallback)

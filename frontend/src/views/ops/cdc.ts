@@ -1320,7 +1320,8 @@ export function buildBatchAddTablePlan(opts: {
       ? new Set(p.existing_tables.map((t: string) => bareTableKey(t)))
       : null
     const notSynced = tables.filter((t) => !syncedSet.has(t.toLowerCase()))
-    const tablesToAdd = existing ? notSynced.filter((t) => existing.has(bareTableKey(t))) : notSynced
+    // 清单没返回的显式表仍提交，不从待加名单删掉。missing 只提示。
+    const tablesToAdd = notSynced
     const missing = existing ? notSynced.filter((t) => !existing.has(bareTableKey(t))) : []
     const skipped = tables.filter((t) => syncedSet.has(t.toLowerCase()))
     let childName = base || `${p.name || p.id}_加表`

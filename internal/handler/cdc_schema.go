@@ -524,8 +524,11 @@ func (h *CDCHandler) BatchAddTable(c *gin.Context) {
 	states := h.parentTableStates(c.Request.Context(), parents)
 	c.Set(ctxCDCAddTablesPrefiltered, true)
 	for idx, p := range parents {
-		kept, _, missing := states[idx].splitAddTables(newTables)
+		kept, occupied, missing := states[idx].splitAddTables(newTables)
 		item := gin.H{"parent_id": p.ID, "parent_name": p.Name}
+		if len(occupied) > 0 {
+			item["skipped_tables"] = occupied
+		}
 		if len(missing) > 0 {
 			item["missing_tables"] = missing
 		}
@@ -544,7 +547,7 @@ func (h *CDCHandler) BatchAddTable(c *gin.Context) {
 		child.TargetID = p.TargetID
 		child.SourceDB = p.SourceDB
 		child.TargetDB = p.TargetDB
-		child.Description = rewriteCDCTaskTables(base.Description, kept)
+		child.Description = rewriteCDCTaskTablesNoted(base.Description, kept, omittedForRemoved(newTables, kept))
 		if child.Name == "" || len(parents) > 1 {
 			child.Name = strings.TrimSpace(base.Name)
 			if child.Name == "" {

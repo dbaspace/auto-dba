@@ -253,7 +253,8 @@ func (h *CDCHandler) parentTableStates(ctx context.Context, parents []*store.CDC
 	return out
 }
 
-// splitAddTables 返回待加、已占用、该库不存在三组表。
+// splitAddTables 返回待加、已占用、清单里没看到的表。
+// 清单没返回的显式表仍留在 kept，不从工单映射删掉。missing 只作提示。
 func (st cdcParentTableState) splitAddTables(want []string) (kept, occupied, missing []string) {
 	kept = subtractFold(want, st.Occupied)
 	occupied = subtractFold(want, kept)
@@ -262,20 +263,29 @@ func (st cdcParentTableState) splitAddTables(want []string) (kept, occupied, mis
 		for _, n := range st.Existing {
 			have[bareTableKey(n)] = struct{}{}
 		}
-		var next []string
 		for _, t := range kept {
-			if _, ok := have[bareTableKey(t)]; ok {
-				next = append(next, t)
-			} else {
+			if _, ok := have[bareTableKey(t)]; !ok {
 				missing = append(missing, t)
 			}
 		}
-		kept = next
 	}
 	return kept, occupied, missing
 }
 
 func rewriteCDCTaskTables(desc string, keep []string) string {
+	return rewriteCDCTaskTablesNoted(desc, keep, nil)
+}
+
+func omittedForRemoved(want, keep []string) []cdc.OmittedTable {
+	removed := subtractFold(want, keep)
+	out := make([]cdc.OmittedTable, 0, len(removed))
+	for _, t := range removed {
+		out = append(out, cdc.OmittedTable{Table: t, Reason: "已同步"})
+	}
+	return out
+}
+
+func rewriteCDCTaskTablesNoted(desc string, keep []string, omitted []cdc.OmittedTable) string {
 	text, extra := splitCDCDescMap(desc)
 	if extra == nil {
 		extra = map[string]any{}
@@ -284,7 +294,21 @@ func rewriteCDCTaskTables(desc string, keep []string) string {
 	for _, t := range keep {
 		keepSet[strings.ToLower(strings.TrimSpace(t))] = struct{}{}
 	}
+	omitBy := map[string]cdc.OmittedTable{}
+	for _, o := range omitted {
+		k := strings.ToLower(strings.TrimSpace(o.Table))
+		if k == "" {
+			continue
+		}
+		if strings.TrimSpace(o.Reason) == "" {
+			o.Reason = "已同步"
+		}
+		omitBy[k] = o
+	}
 	extra["tables"] = keep
+	if len(omitted) > 0 {
+		extra["omitted_tables"] = omitted
+	}
 	if raw, ok := extra["mappings"]; ok {
 		var maps []cdc.TableMapping
 		switch v := raw.(type) {
@@ -300,15 +324,24 @@ func rewriteCDCTaskTables(desc string, keep []string) string {
 			var next []cdc.TableMapping
 			for _, m := range maps {
 				var src []string
+				var dropped []cdc.OmittedTable
 				for _, s := range m.SourceTables {
-					if _, ok := keepSet[strings.ToLower(strings.TrimSpace(s))]; ok {
+					key := strings.ToLower(strings.TrimSpace(s))
+					if _, ok := keepSet[key]; ok {
 						src = append(src, s)
+						continue
+					}
+					if o, ok := omitBy[key]; ok {
+						dropped = append(dropped, o)
 					}
 				}
 				if len(src) == 0 {
 					continue
 				}
 				m.SourceTables = src
+				if len(dropped) > 0 {
+					m.OmittedTables = append(m.OmittedTables, dropped...)
+				}
 				next = append(next, m)
 			}
 			extra["mappings"] = next

@@ -99,7 +99,7 @@ describe('buildBatchAddTablePlan', () => {
     expect(plan[0].tables_to_add).toEqual(['tbl_order_tax_0'])
     expect(plan[0].skipped_tables).toEqual(['a'])
     expect(plan[0].missing_tables).toEqual([])
-    expect(plan[1].tables_to_add).toEqual(['a'])
+    expect(plan[1].tables_to_add).toEqual(['a', 'tbl_order_tax_0'])
     expect(plan[1].missing_tables).toEqual(['tbl_order_tax_0'])
     expect(plan[2].tables_to_add).toEqual(['a', 'tbl_order_tax_0'])
     expect(plan[2].missing_tables).toEqual([])

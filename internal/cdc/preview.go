@@ -19,6 +19,14 @@ type TableMapping struct {
 	KafkaTopics        []string          `json:"kafka_topics,omitempty"`
 	RoutineLoadName    string            `json:"routine_load_name,omitempty"`
 	RoutineLoadStatus  string            `json:"routine_load_status,omitempty"`
+	// OmittedTables 本库未纳入的表。只记录确实跳过的表（已同步或已在该库 publication），不因清单少返回而删除显式表名。
+	OmittedTables []OmittedTable `json:"omitted_tables,omitempty"`
+}
+
+// OmittedTable 工单提交了、但这次没有纳入该库执行的表。
+type OmittedTable struct {
+	Table  string `json:"table"`
+	Reason string `json:"reason"`
 }
 
 type PreviewInput struct {

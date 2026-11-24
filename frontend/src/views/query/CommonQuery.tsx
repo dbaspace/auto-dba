@@ -1408,17 +1408,29 @@ export default function CommonQuery() {
 
   function switchEnv(db: any) {
     if (!db || !current || db.id === current.dbId) return
-    const exist = tabs.find((t) => t.dbId === db.id && !t.table)
-    if (exist) {
-      selectTab(exist.key)
-      return
-    }
     const sql = editorSql(current.sql)
     flushSqlRef.current?.()
-    const tab = newTab(db, { sql })
-    if (!tab.dbType) tab.dbType = current.dbType
-    setTabs((list) => [...list, tab])
-    selectTab(tab.key)
+    const inst = instMap[db.instance_id] || {}
+    const key = current.key
+    sqlLiveRef.current = { key, sql }
+    setTabs((list) => list.map((t) => (t.key === key ? {
+      ...t,
+      dbId: db.id,
+      dbName: db.db_name || t.dbName,
+      dbType: inst.db_type || t.dbType,
+      env: resolveDbEnv(db, inst),
+      instanceId: db.instance_id || '',
+      tag: dbTag(db),
+      table: '',
+      sql,
+      result: null,
+      results: undefined,
+      resultIdx: 0,
+      error: '',
+      executedSql: '',
+      resultKeyword: '',
+      resultPage: 1,
+    } : t)))
   }
 
   function cycleEnv() {
@@ -2443,15 +2455,17 @@ export default function CommonQuery() {
                         onOpenChange={setEnvPickOpen}
                         trigger="click"
                         placement="bottomLeft"
+                        overlayClassName="env-pick-popover"
                         content={(
-                          <div className="env-pick">
+                          <div className="env-pick" role="menu">
                             {envPeers.map((d) => {
                               const shown = peerEnvLabel(d, instMap[d.instance_id], envPeers, (row) => instMap[row.instance_id])
                               const on = d.id === current?.dbId
                               return (
-                                <Tag
+                                <button
                                   key={d.id}
-                                  color={envTagColor(shown.env)}
+                                  type="button"
+                                  role="menuitem"
                                   title={shown.title}
                                   className={on ? 'env-pick-item on' : 'env-pick-item'}
                                   onClick={() => {
@@ -2459,8 +2473,8 @@ export default function CommonQuery() {
                                     setEnvPickOpen(false)
                                   }}
                                 >
-                                  {shown.label}
-                                </Tag>
+                                  <Tag color={envTagColor(shown.env)}>{shown.label}</Tag>
+                                </button>
                               )
                             })}
                           </div>

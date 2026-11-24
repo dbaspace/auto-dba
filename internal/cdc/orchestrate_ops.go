@@ -4,7 +4,6 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"strings"
 	"sync"
@@ -58,17 +57,45 @@ func (o *Orchestrator) applyAddTable(ctx context.Context, t *store.CDCTask, from
 	runDz := fromStep == "" || fromStep == "pg" || fromStep == "debezium" || fromStep == "kafka"
 	runSR := fromStep == "" || fromStep == "pg" || fromStep == "debezium" || fromStep == "kafka" || fromStep == "starrocks"
 
+	pubChanged := map[string]bool{}
 	if runPG {
-		if err := o.stepAddTablePG(ctx, t, parent, extra, parentExtra, tables); err != nil {
+		changed, err := o.stepAddTablePG(ctx, t, parent, extra, parentExtra, tables)
+		if err != nil {
 			extra["error_step"] = "pg"
 			o.appendLog(t, "ERROR", "pg", err.Error())
 			o.saveExtra(t, extra)
 			_ = o.Store.UpdateCDCStatus(t.ID, store.StatusFailed, t.ApprovalStatus)
 			return err
 		}
+		pubChanged = changed
 		o.appendLog(t, "INFO", "pg", "ALTER PUBLICATION ADD 完成；已对本次加入的表设置 REPLICA IDENTITY FULL")
 	}
-	if fromStep == "" || fromStep == "pg" || fromStep == "kafka" {
+	wouldChange := false
+	if runDz {
+		var perr error
+		wouldChange, perr = o.addTableConfigWouldChange(ctx, t, parent, extra, parentExtra, tables)
+		if perr != nil {
+			extra["error_step"] = "debezium"
+			o.appendLog(t, "ERROR", "debezium", perr.Error())
+			o.saveExtra(t, extra)
+			_ = o.Store.UpdateCDCStatus(t.ID, store.StatusFailed, t.ApprovalStatus)
+			return perr
+		}
+	}
+	needSR := addTableNeedsStarRocks(t, extra, parentExtra, tables)
+	pubAny := false
+	for _, v := range pubChanged {
+		if v {
+			pubAny = true
+			break
+		}
+	}
+	// 全量执行时：publication、connector、目标表都没有变化才跳过 Kafka 和 StarRocks。
+	skipDown := fromStep == "" && runPG && !pubAny && !wouldChange && !needSR
+	if skipDown {
+		o.appendLog(t, "INFO", "orchestrate", "表已在 publication，connector 无变更，且没有要新建的 StarRocks 目标，跳过 Kafka 和 StarRocks")
+	}
+	if !skipDown && (fromStep == "" || fromStep == "pg" || fromStep == "kafka") {
 		merged := map[string]string{}
 		for k, v := range parentExtra {
 			merged[k] = v
@@ -88,7 +115,7 @@ func (o *Orchestrator) applyAddTable(ctx context.Context, t *store.CDCTask, from
 		}
 	}
 	if runDz {
-		if err := o.stepAddTableDebezium(ctx, t, parent, extra, parentExtra, tables); err != nil {
+		if _, err := o.stepAddTableDebezium(ctx, t, parent, extra, parentExtra, tables, pubChanged); err != nil {
 			extra["error_step"] = "debezium"
 			o.appendLog(t, "ERROR", "debezium", err.Error())
 			o.saveExtra(t, extra)
@@ -97,7 +124,7 @@ func (o *Orchestrator) applyAddTable(ctx context.Context, t *store.CDCTask, from
 		}
 		o.appendLog(t, "INFO", "debezium", "connector include.list 已合并")
 	}
-	if runSR {
+	if runSR && !skipDown {
 		summary, err := o.provisionAddTableStarRocks(ctx, t, extra, parentExtra, tables)
 		if summary != "" {
 			extra["sr_provision_summary"] = summary
@@ -153,10 +180,19 @@ func (o *Orchestrator) canonicalizeAddTableMappings(ctx context.Context, t, pare
 	o.appendLog(t, "INFO", "orchestrate", fmt.Sprintf("%d 张表匹配已有分表路由，已并入分表组: %s", len(merged), JoinSample(merged, 30)))
 }
 
-func (o *Orchestrator) stepAddTablePG(ctx context.Context, t, parent *store.CDCTask, extra, parentExtra map[string]string, tables []string) error {
+func addTableNeedsStarRocks(t *store.CDCTask, extra, parentExtra map[string]string, tables []string) bool {
+	if extra["auto_create_table"] == "false" || t == nil || strings.TrimSpace(t.TargetID) == "" {
+		return false
+	}
+	need, _ := splitAddTableMapsForProvision(ParseMappingsJSON(extra["mappings"]), ParseMappingsJSON(parentExtra["mappings"]), tables)
+	return len(need) > 0
+}
+
+func (o *Orchestrator) stepAddTablePG(ctx context.Context, t, parent *store.CDCTask, extra, parentExtra map[string]string, tables []string) (map[string]bool, error) {
+	changed := map[string]bool{}
 	inst, err := o.Store.GetInstance(parent.SourceID)
 	if err != nil || inst == nil {
-		return fmt.Errorf("源端实例不存在")
+		return nil, fmt.Errorf("源端实例不存在")
 	}
 	inst = TaskSourceInstance(inst, parentExtra)
 	schema := defaultStr(parentExtra["source_schema"], defaultStr(extra["source_schema"], "public"))
@@ -167,31 +203,67 @@ func (o *Orchestrator) stepAddTablePG(ctx context.Context, t, parent *store.CDCT
 	}
 	maps := ParseMappingsJSON(extra["mappings"])
 	if err := ValidateMappingShardScopes(maps, ResolveShardDBs(parentExtra, parent.SourceDB)); err != nil {
-		return err
+		return nil, err
 	}
 	signalTable := ResolveSignalTable(parentExtra)
-	return runShardStepsSerial(len(bindings), func(i int) error {
+	err = runShardStepsSerial(len(bindings), func(i int) error {
 		b := bindings[i]
-		dbTables := TablesForShardDB(maps, tables, b.DbName)
+		dbTables := o.submittedTablesForDB(ctx, inst, schema, maps, tables, b.DbName)
 		if len(dbTables) == 0 {
 			return nil
 		}
-		riTables, err := o.ensurePublicationAndSlot(ctx, inst, b.DbName, schema, b.PublicationName, b.SlotName, dbTables, true)
+		res, err := o.ensurePublicationAndSlotResult(ctx, inst, b.DbName, schema, b.PublicationName, b.SlotName, dbTables, true)
 		if err != nil {
 			return fmt.Errorf("分库 %s: %w", b.DbName, err)
 		}
 		if err := o.ensureSignalOnDB(ctx, inst, b.DbName, b.PublicationName, signalTable); err != nil {
 			return fmt.Errorf("分库 %s signal: %w", b.DbName, err)
 		}
+		changed[strings.ToLower(b.DbName)] = len(res.Added) > 0 || res.Created
 		msg := "ADD TABLE db=" + b.DbName + " pub=" + b.PublicationName
-		if len(riTables) > 0 {
-			msg += " REPLICA IDENTITY FULL=" + JoinSample(riTables, 20)
+		if len(res.ReplicaIdentity) > 0 {
+			msg += " REPLICA IDENTITY FULL=" + JoinSample(res.ReplicaIdentity, 20)
 		} else {
 			msg += "（表已在 publication，跳过）"
 		}
 		o.appendLog(t, "INFO", "pg", msg)
 		return nil
 	})
+	if err != nil {
+		return changed, err
+	}
+	return changed, nil
+}
+
+// submittedTablesForDB 只取工单已提交、且这条映射属于该库的表。连得上该库时按 pattern 重匹配，匹配为空回退显式表名。
+func (o *Orchestrator) submittedTablesForDB(ctx context.Context, inst *store.Instance, schema string, maps []TableMapping, fallback []string, dbName string) []string {
+	_, tables := o.resolvedSubmittedForDB(ctx, inst, schema, maps, fallback, dbName)
+	return tables
+}
+
+// resolvedSubmittedForDB 返回与 publication 相同的逐库映射和源表，供 connector include 与 snapshot 使用。
+func (o *Orchestrator) resolvedSubmittedForDB(ctx context.Context, inst *store.Instance, schema string, maps []TableMapping, fallback []string, dbName string) ([]TableMapping, []string) {
+	var live []string
+	liveOK := false
+	if o != nil && inst != nil {
+		listed, err := o.listLiveTables(ctx, inst, dbName, schema)
+		if err == nil {
+			live = listed
+			liveOK = true
+		}
+	}
+	return resolveSubmittedForDB(live, liveOK, maps, fallback, dbName)
+}
+
+func (o *Orchestrator) addTableSourceInstance(parent *store.CDCTask, parentExtra map[string]string) *store.Instance {
+	if o == nil || o.Store == nil || parent == nil || strings.TrimSpace(parent.SourceID) == "" {
+		return nil
+	}
+	inst, err := o.Store.GetInstance(parent.SourceID)
+	if err != nil || inst == nil {
+		return nil
+	}
+	return TaskSourceInstance(inst, parentExtra)
 }
 
 func (o *Orchestrator) stepExecuteSnapshot(ctx context.Context, t, parent *store.CDCTask, extra, parentExtra map[string]string) error {
@@ -219,12 +291,7 @@ func (o *Orchestrator) stepExecuteSnapshot(ctx context.Context, t, parent *store
 	}
 	wrote := false
 	for _, b := range bindings {
-		dbMaps := make([]TableMapping, 0, len(maps))
-		for _, m := range maps {
-			if MappingAppliesToDB(m, b.DbName) {
-				dbMaps = append(dbMaps, m)
-			}
-		}
+		dbMaps, _ := o.resolvedSubmittedForDB(ctx, inst, schema, maps, nil, b.DbName)
 		collections := BuildSnapshotDataCollections(schema, dbMaps)
 		if len(collections) == 0 {
 			continue
@@ -257,7 +324,7 @@ func (o *Orchestrator) stepExecuteSnapshot(ctx context.Context, t, parent *store
 	return nil
 }
 
-func (o *Orchestrator) stepAddTableDebezium(ctx context.Context, t, parent *store.CDCTask, extra, parentExtra map[string]string, tables []string) error {
+func (o *Orchestrator) stepAddTableDebezium(ctx context.Context, t, parent *store.CDCTask, extra, parentExtra map[string]string, tables []string, pubChanged map[string]bool) (bool, error) {
 	schema := defaultStr(parentExtra["source_schema"], defaultStr(extra["source_schema"], "public"))
 	pub, slot, connector, _ := childPipelineNames(extra, parentExtra)
 	bindings := ResolveOrBuildShardBindings(parentExtra, parent.SourceDB, pub, slot, connector)
@@ -265,7 +332,9 @@ func (o *Orchestrator) stepAddTableDebezium(ctx context.Context, t, parent *stor
 		bindings = []ShardDbBinding{{DbName: parent.SourceDB, PublicationName: pub, SlotName: slot, ConnectorName: connector}}
 	}
 	maps := ParseMappingsJSON(extra["mappings"])
+	inst := o.addTableSourceInstance(parent, parentExtra)
 	ctx = WithConnectRetryLog(ctx, func(msg string) { o.appendLog(t, "INFO", "debezium", msg) })
+	configChanged := false
 	for _, b := range bindings {
 		name := defaultStr(b.ConnectorName, connector)
 		base := o.persistConnectBase(parentExtra)
@@ -274,33 +343,63 @@ func (o *Orchestrator) stepAddTableDebezium(ctx context.Context, t, parent *stor
 			continue
 		}
 		unlock := lockConnectBase(base)
-		dbMaps := make([]TableMapping, 0, len(maps))
-		for _, m := range maps {
-			if MappingAppliesToDB(m, b.DbName) {
-				dbMaps = append(dbMaps, m)
-			}
-		}
-		dbTables := TablesForShardDB(maps, tables, b.DbName)
+		dbMaps, dbTables := o.resolvedSubmittedForDB(ctx, inst, schema, maps, tables, b.DbName)
 		if len(dbMaps) == 0 && len(dbTables) == 0 {
 			unlock()
 			o.appendLog(t, "INFO", "debezium", fmt.Sprintf("分库 %s 无映射表，跳过 connector=%s", b.DbName, name))
 			continue
 		}
-		err := o.addTableUpdateConnector(ctx, t, parentExtra, base, name, schema, b.DbName, dbTables, dbMaps)
+		changed, err := o.addTableUpdateConnector(ctx, t, parentExtra, base, name, schema, b.DbName, dbTables, dbMaps, pubChanged[strings.ToLower(b.DbName)])
 		unlock()
 		if err != nil {
-			return err
+			return configChanged, err
+		}
+		if changed {
+			configChanged = true
 		}
 	}
-	return nil
+	return configChanged, nil
+}
+
+// addTableConfigWouldChange 只读判断这次加表会不会改 connector 配置，用来决定要不要跳过 Kafka 和 StarRocks。
+func (o *Orchestrator) addTableConfigWouldChange(ctx context.Context, t, parent *store.CDCTask, extra, parentExtra map[string]string, tables []string) (bool, error) {
+	schema := defaultStr(parentExtra["source_schema"], defaultStr(extra["source_schema"], "public"))
+	pub, slot, connector, _ := childPipelineNames(extra, parentExtra)
+	bindings := ResolveOrBuildShardBindings(parentExtra, parent.SourceDB, pub, slot, connector)
+	if len(bindings) == 0 {
+		bindings = []ShardDbBinding{{DbName: parent.SourceDB, PublicationName: pub, SlotName: slot, ConnectorName: connector}}
+	}
+	maps := ParseMappingsJSON(extra["mappings"])
+	inst := o.addTableSourceInstance(parent, parentExtra)
+	for _, b := range bindings {
+		name := defaultStr(b.ConnectorName, connector)
+		if name == "" || o.persistConnectBase(parentExtra) == "" {
+			continue
+		}
+		dbMaps, dbTables := o.resolvedSubmittedForDB(ctx, inst, schema, maps, tables, b.DbName)
+		if len(dbMaps) == 0 && len(dbTables) == 0 {
+			continue
+		}
+		cfg, err := o.ConnectorConfig(ctx, parentExtra, name)
+		if err != nil {
+			return true, nil
+		}
+		if cfg == nil {
+			return true, nil
+		}
+		if MergeAddTableConnectorConfig(cloneStringMap(cfg), schema, dbTables, dbMaps) {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 // addTableUpdateConnector 读取并合并单个 connector 的 include.list，PUT 后重启并等待回到 RUNNING。
 // 调用方持有该 Connect 地址的锁，避免多个加表同时改配置互相触发 rebalance。
-func (o *Orchestrator) addTableUpdateConnector(ctx context.Context, t *store.CDCTask, parentExtra map[string]string, base, name, schema, dbName string, dbTables []string, dbMaps []TableMapping) error {
+func (o *Orchestrator) addTableUpdateConnector(ctx context.Context, t *store.CDCTask, parentExtra map[string]string, base, name, schema, dbName string, dbTables []string, dbMaps []TableMapping, pubChanged bool) (bool, error) {
 	cfg, err := o.ConnectorConfig(ctx, parentExtra, name)
 	if err != nil {
-		return fmt.Errorf("读取 connector %s: %w", name, err)
+		return false, fmt.Errorf("读取 connector %s: %w", name, err)
 	}
 	if cfg == nil {
 		cfg = CurrentConfigFromExtra(parentExtra)
@@ -308,10 +407,20 @@ func (o *Orchestrator) addTableUpdateConnector(ctx context.Context, t *store.CDC
 	before := cloneStringMap(cfg)
 	if !MergeAddTableConnectorConfig(cfg, schema, dbTables, dbMaps) {
 		o.appendLog(t, "INFO", "debezium", fmt.Sprintf("include.list/transforms 无变化，跳过 PUT db=%s connector=%s", dbName, name))
-		return nil
+		if !pubChanged {
+			return false, nil
+		}
+		if err := connectRestartConnectorAndTasks(ctx, base, name); err != nil {
+			return false, fmt.Errorf("publication 已变更，重启 connector %s: %w", name, err)
+		}
+		o.appendLog(t, "INFO", "debezium", "publication 已变更且配置未 PUT，已重启 connector "+name)
+		if err := connectWaitRunning(ctx, base, name, addTableSettleTimeout); err != nil {
+			return false, fmt.Errorf("connector %s 重启后未进入 RUNNING: %w", name, err)
+		}
+		return false, nil
 	}
 	if err := o.PutConnectorConfig(ctx, parentExtra, name, cfg); err != nil {
-		return fmt.Errorf("更新 connector %s 配置: %w", name, err)
+		return false, fmt.Errorf("更新 connector %s 配置: %w", name, err)
 	}
 	addedInclude, shardRouters := describeAddTableConnectorDelta(before, cfg, dbMaps)
 	msg := fmt.Sprintf("db=%s connector=%s 新增 include=%s 分表路由=%s",
@@ -320,16 +429,11 @@ func (o *Orchestrator) addTableUpdateConnector(ctx context.Context, t *store.CDC
 	if o.Store != nil {
 		_, _ = SaveConnectorConfigVersionIfChanged(o.Store, VersionTaskID(t), before, VersionSourceAddTable, "", "")
 	}
-	o.restartConnectorBestEffort(ctx, t, parentExtra, name)
-	switch werr := connectWaitRunning(ctx, base, name, addTableSettleTimeout); {
-	case werr == nil:
-		o.appendLog(t, "INFO", "debezium", "connector "+name+" 及其 task 已 RUNNING")
-	case errors.Is(werr, errNotSettled):
-		o.appendLog(t, "WARN", "debezium", fmt.Sprintf("connector %s 在 %s 内未全部进入 RUNNING，继续后续步骤；请稍后在全链路状态确认", name, addTableSettleTimeout))
-	default:
-		o.appendLog(t, "WARN", "debezium", "connector 状态异常："+werr.Error())
+	if err := connectWaitRunning(ctx, base, name, addTableSettleTimeout); err != nil {
+		return true, fmt.Errorf("connector %s 配置已更新但未进入 RUNNING: %w", name, err)
 	}
-	return nil
+	o.appendLog(t, "INFO", "debezium", "connector "+name+" 配置已更新，等待稳定，不再次 restart")
+	return true, nil
 }
 
 // addTableSettleTimeout 加表 PUT config 后等待 connector 稳定的上限；变量便于单测缩短。

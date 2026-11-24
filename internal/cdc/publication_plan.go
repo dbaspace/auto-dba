@@ -36,6 +36,18 @@ func publicationAllTablesError(pub string) error {
 func planPublicationSlotSQL(addOnly, pubExists, allTables bool, pub, slot, schema string, tables, missing []string) (publicationSlotPlan, error) {
 	var plan publicationSlotPlan
 	if addOnly {
+		if !pubExists {
+			if len(qualifyPGTables(schema, tables)) == 0 {
+				return plan, fmt.Errorf("未指定同步表")
+			}
+			plan.Statements = append(plan.Statements, publicationCreateSQL(pub, schema, tables))
+			plan.Added = append([]string(nil), tables...)
+			plan.ReplicaIdentity = append([]string(nil), tables...)
+			if strings.TrimSpace(slot) != "" {
+				plan.Statements = append(plan.Statements, logicalSlotCreateSQL(slot))
+			}
+			return plan, nil
+		}
 		if len(missing) == 0 {
 			return plan, nil
 		}

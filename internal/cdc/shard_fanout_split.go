@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"auto-dba/internal/dbmig"
 	"auto-dba/internal/store"
 )
 
@@ -135,25 +136,38 @@ func (o *Orchestrator) fanOutShardInit(ctx context.Context, t *store.CDCTask, ex
 	if err != nil {
 		return err
 	}
-	have := map[string]struct{}{}
-	for _, ch := range existing {
-		have[strings.ToLower(strings.TrimSpace(ch.SourceDB))] = struct{}{}
+	have := map[string]*store.CDCTask{}
+	for i := range existing {
+		ch := &existing[i]
+		have[strings.ToLower(strings.TrimSpace(ch.SourceDB))] = ch
 	}
+	inst, err := o.Store.GetInstance(t.SourceID)
+	if err != nil || inst == nil {
+		return fmt.Errorf("源端实例不存在")
+	}
+	inst = TaskSourceInstance(inst, extra)
+	schema := defaultStr(extra["source_schema"], "public")
 	maps := ParseMappingsJSON(extra["mappings"])
-	tables := splitCSV(extra["tables"])
 	var skipped []string
 	var created []string
 	for _, b := range bindings {
-		dbTables := TablesForShardDB(maps, tables, b.DbName)
+		live, lerr := o.listLiveTables(ctx, inst, b.DbName, schema)
+		if lerr != nil {
+			return fmt.Errorf("分库 %s 解析源表失败: %w", b.DbName, lerr)
+		}
+		resolved, dbTables := MappingsResolvedForDB(live, maps, b.DbName)
 		if len(dbTables) == 0 {
 			skipped = append(skipped, b.DbName)
 			o.appendLog(t, "INFO", "orchestrate", "分库 "+b.DbName+" 无命中表，跳过拆分")
 			continue
 		}
-		if _, ok := have[strings.ToLower(b.DbName)]; ok {
+		if ch := have[strings.ToLower(b.DbName)]; ch != nil {
+			if err := o.backfillFanoutChild(ch, resolved, dbTables); err != nil {
+				return fmt.Errorf("分库 %s 补映射失败: %w", b.DbName, err)
+			}
 			continue
 		}
-		childExtra := childInitExtra(extra, t.ID, b, dbTables)
+		childExtra := childInitExtraResolved(extra, t.ID, b, resolved, dbTables)
 		raw, mErr := json.Marshal(childExtra)
 		if mErr != nil {
 			return mErr
@@ -180,7 +194,7 @@ func (o *Orchestrator) fanOutShardInit(ctx context.Context, t *store.CDCTask, ex
 		}
 		created = append(created, fmt.Sprintf("%s(%d 表)", b.DbName, len(dbTables)))
 		o.appendLog(t, "INFO", "orchestrate", fmt.Sprintf("分库 %s → 单库子任务 %s（publication=%s slot=%s connector=%s）", b.DbName, child.ID, b.PublicationName, b.SlotName, b.ConnectorName))
-		have[strings.ToLower(b.DbName)] = struct{}{}
+		have[strings.ToLower(b.DbName)] = child
 	}
 	children, err := o.fanoutChildren(t.ID)
 	if err != nil {
@@ -210,6 +224,69 @@ func (o *Orchestrator) fanOutShardInit(ctx context.Context, t *store.CDCTask, ex
 	}
 	go o.orchestrateFanoutChildren(ids)
 	return nil
+}
+
+func childInitExtraResolved(parent map[string]string, parentID string, b ShardDbBinding, resolved []TableMapping, tables []string) map[string]string {
+	child := childInitExtra(parent, parentID, b, tables)
+	if len(resolved) == 0 {
+		delete(child, "mappings")
+		return child
+	}
+	raw, err := json.Marshal(resolved)
+	if err == nil {
+		child["mappings"] = string(raw)
+	}
+	return child
+}
+
+func (o *Orchestrator) listLiveTables(ctx context.Context, inst *store.Instance, dbName, schema string) ([]string, error) {
+	db, err := dbmig.OpenInstance(ctx, inst, o.Secret, dbName)
+	if err != nil {
+		return nil, err
+	}
+	defer db.Close()
+	return ListPGTables(ctx, db, schema)
+}
+
+func (o *Orchestrator) backfillFanoutChild(ch *store.CDCTask, resolved []TableMapping, tables []string) error {
+	if ch == nil {
+		return nil
+	}
+	extra := parseTaskExtra(ch.Description)
+	merged, changed := MergeResolvedMappings(ParseMappingsJSON(extra["mappings"]), resolved)
+	if !changed {
+		o.appendLog(ch, "INFO", "orchestrate", "分库 "+ch.SourceDB+" 已有子任务，本次解析没有要补的表")
+		return nil
+	}
+	raw, err := json.Marshal(merged)
+	if err != nil {
+		return err
+	}
+	extra["mappings"] = string(raw)
+	extra["tables"] = strings.Join(unionFold(splitCSV(extra["tables"]), tables), ",")
+	o.saveExtra(ch, extra)
+	o.appendLog(ch, "INFO", "orchestrate", "分库 "+ch.SourceDB+" 已有子任务，已补上缺失源表，已有 topic 和 Routine Load 未改")
+	return nil
+}
+
+func unionFold(a, b []string) []string {
+	seen := map[string]struct{}{}
+	var out []string
+	for _, list := range [][]string{a, b} {
+		for _, s := range list {
+			s = strings.TrimSpace(s)
+			if s == "" {
+				continue
+			}
+			k := strings.ToLower(s)
+			if _, ok := seen[k]; ok {
+				continue
+			}
+			seen[k] = struct{}{}
+			out = append(out, s)
+		}
+	}
+	return out
 }
 
 func (o *Orchestrator) orchestrateFanoutChildren(ids []string) {

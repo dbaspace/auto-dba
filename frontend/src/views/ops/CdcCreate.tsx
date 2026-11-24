@@ -3529,22 +3529,17 @@ export default function CdcCreate() {
                     },
                     {
                       title: '跳过',
-                      width: 100,
+                      width: 280,
                       render: (_: any, row: any) => {
-                        const n = row.skipped_tables.length + row.missing_tables.length
-                        const tip = [
-                          row.skipped_tables.length ? `已同步：${row.skipped_tables.join('、')}` : '',
-                          row.missing_tables.length ? `该库不存在：${row.missing_tables.join('、')}` : '',
-                        ]
-                          .filter(Boolean)
-                          .join('\n')
-                        const body = row.skipped ? <Tag color="default">全部跳过</Tag> : n
-                        return tip ? (
-                          <Tooltip title={<span style={{ whiteSpace: 'pre-line' }}>{tip}</span>}>
-                            <span>{body}</span>
-                          </Tooltip>
-                        ) : (
-                          body
+                        const synced: string[] = row.skipped_tables || []
+                        const missing: string[] = row.missing_tables || []
+                        if (!synced.length && !missing.length) return '—'
+                        return (
+                          <div>
+                            {row.skipped ? <Tag color="default">全部跳过</Tag> : null}
+                            {synced.length ? <div>已同步：{synced.join('、')}</div> : null}
+                            {missing.length ? <div>清单未返回：{missing.join('、')}</div> : null}
+                          </div>
                         )
                       },
                     },

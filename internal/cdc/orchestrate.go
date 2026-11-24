@@ -713,7 +713,43 @@ func (o *Orchestrator) ensurePublicationAndSlotResult(ctx context.Context, inst 
 		return res, err
 	}
 	res.ReplicaIdentity = append([]string(nil), plan.ReplicaIdentity...)
+	if err := readbackPublicationTables(ctx, db, schema, pub, tables); err != nil {
+		return res, err
+	}
 	return res, nil
+}
+
+// readbackPublicationTables ADD 或 CREATE 之后回读 publication。仍缺则再 ADD 一次，还缺就失败。
+func readbackPublicationTables(ctx context.Context, db *sql.DB, schema, pub string, expected []string) error {
+	if db == nil || len(qualifyPGTables(schema, expected)) == 0 {
+		return nil
+	}
+	still, err := publicationTablesStillMissing(ctx, db, schema, pub, expected)
+	if err != nil {
+		return err
+	}
+	if len(still) == 0 {
+		return nil
+	}
+	if _, err := db.ExecContext(ctx, publicationAddSQL(pub, schema, still)); err != nil {
+		return fmt.Errorf("回读后再次 ALTER PUBLICATION 失败: %w", err)
+	}
+	still, err = publicationTablesStillMissing(ctx, db, schema, pub, expected)
+	if err != nil {
+		return err
+	}
+	if len(still) > 0 {
+		return fmt.Errorf("tables still missing from publication %s after ALTER ADD: %s", pub, strings.Join(still, ","))
+	}
+	return nil
+}
+
+func publicationTablesStillMissing(ctx context.Context, db *sql.DB, schema, pub string, expected []string) ([]string, error) {
+	have, err := ListPublicationTables(ctx, db, pub)
+	if err != nil {
+		return nil, fmt.Errorf("回读 publication 成员失败: %w", err)
+	}
+	return missingPublicationTables(schema, expected, have), nil
 }
 
 func (o *Orchestrator) dropPublicationTables(ctx context.Context, inst *store.Instance, dbName, schema, pub string, tables []string) error {

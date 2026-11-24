@@ -682,7 +682,7 @@ func (h *CDCHandler) prepareCDCCreate(c *gin.Context, t *store.CDCTask) error {
 			return fmt.Errorf("no new tables to add (all already synced)")
 		}
 		if len(kept) != len(want) {
-			t.Description = rewriteCDCTaskTables(t.Description, kept)
+			t.Description = rewriteCDCTaskTablesNoted(t.Description, kept, omittedForRemoved(want, kept))
 		}
 		t.Description, _ = h.canonicalizeAddTableDesc(c.Request.Context(), parentTask, t.Description)
 	}

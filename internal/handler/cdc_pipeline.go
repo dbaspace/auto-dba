@@ -149,6 +149,7 @@ func (h *CDCHandler) Tables(c *gin.Context) {
 				"is_shard_group": cdc.IsShardMapping(m), "key_columns": m.KeyColumns,
 				"primary_keys": m.KeyColumns, "shard_keys": m.ShardKeys, "partition_column": m.PartitionColumn,
 				"shard_pattern":   m.ShardPattern,
+				"omitted_tables":  m.OmittedTables,
 				"sync_table_mode": cdc.NormalizeSyncTableMode(m.SyncTableMode),
 				"source_db_scope": m.SourceDbScope, "source_db_names": m.SourceDbNames,
 				"status":      firstNonEmpty(m.Status, "active"),

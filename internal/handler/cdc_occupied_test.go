@@ -99,7 +99,7 @@ func TestCdcChildInFlight(t *testing.T) {
 func TestParentTableStateSplitAddTables(t *testing.T) {
 	st := cdcParentTableState{Occupied: []string{"a"}, Existing: []string{"a", "b"}, ExistsChecked: true}
 	kept, occ, missing := st.splitAddTables([]string{"a", "b", "c", "public.b"})
-	if len(kept) != 2 || kept[0] != "b" || kept[1] != "public.b" {
+	if len(kept) != 3 || kept[0] != "b" || kept[1] != "c" || kept[2] != "public.b" {
 		t.Fatalf("kept = %v", kept)
 	}
 	if len(occ) != 1 || occ[0] != "a" || len(missing) != 1 || missing[0] != "c" {

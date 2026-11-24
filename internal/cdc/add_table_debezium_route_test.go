@@ -14,11 +14,11 @@ import (
 )
 
 type addTableConnectStub struct {
-	mu       sync.Mutex
-	configs  map[string]map[string]string
-	puts     []string
+	mu        sync.Mutex
+	configs   map[string]map[string]string
+	puts      []string
 	putBodies map[string]map[string]string
-	calls    []string
+	calls     []string
 }
 
 func (s *addTableConnectStub) handler(w http.ResponseWriter, r *http.Request) {
@@ -101,13 +101,13 @@ func TestStepAddTableDebeziumUsesParentConnectorNotChildExtra(t *testing.T) {
 	defer srv.Close()
 
 	parentExtra := map[string]string{
-		"connect_base_url":   srv.URL,
-		"publication_name":   "ai_beijing_db_bill_29",
-		"slot_name":          "slot_ai_beijing_db_bill_29",
-		"connector_name":     "ai_beijing_db_bill_29",
-		"source_schema":      "public",
-		"env":                "beijing",
-		"debezium_config":    MarshalConfigMap(stub.configs["ai_beijing_db_bill_29"]),
+		"connect_base_url": srv.URL,
+		"publication_name": "ai_beijing_db_bill_29",
+		"slot_name":        "slot_ai_beijing_db_bill_29",
+		"connector_name":   "ai_beijing_db_bill_29",
+		"source_schema":    "public",
+		"env":              "beijing",
+		"debezium_config":  MarshalConfigMap(stub.configs["ai_beijing_db_bill_29"]),
 	}
 	childExtra := map[string]string{
 		// 复现串用：子任务带了 _7 的链路名
@@ -125,7 +125,7 @@ func TestStepAddTableDebeziumUsesParentConnectorNotChildExtra(t *testing.T) {
 	child := &store.CDCTask{ID: "child-add", ParentID: parent.ID, TaskType: "add_table"}
 
 	o := &Orchestrator{}
-	if err := o.stepAddTableDebezium(context.Background(), child, parent, childExtra, parentExtra, tables); err != nil {
+	if _, err := o.stepAddTableDebezium(context.Background(), child, parent, childExtra, parentExtra, tables, nil); err != nil {
 		t.Fatal(err)
 	}
 	if stub.putCount("ai_beijing_db_bill_29") != 1 {
@@ -195,15 +195,15 @@ func TestStepAddTableDebeziumFiltersMappingsPerDB(t *testing.T) {
 		{DbName: "db_b", PublicationName: "pub_b", SlotName: "slot_b", ConnectorName: "conn_b"},
 	})
 	parentExtra := map[string]string{
-		"connect_base_url":   srv.URL,
-		"shard_db":           "true",
-		"source_scope_mode":  "multi_db",
-		"source_db_names":    "db_a,db_b",
-		"publication_name":   "pub_a",
-		"slot_name":          "slot_a",
-		"connector_name":     "conn_a",
-		"source_schema":      "public",
-		"shard_db_bindings":  string(bindings),
+		"connect_base_url":  srv.URL,
+		"shard_db":          "true",
+		"source_scope_mode": "multi_db",
+		"source_db_names":   "db_a,db_b",
+		"publication_name":  "pub_a",
+		"slot_name":         "slot_a",
+		"connector_name":    "conn_a",
+		"source_schema":     "public",
+		"shard_db_bindings": string(bindings),
 	}
 	childExtra := map[string]string{
 		"mappings": mustJSON(t, []TableMapping{{
@@ -217,7 +217,7 @@ func TestStepAddTableDebeziumFiltersMappingsPerDB(t *testing.T) {
 	parent := &store.CDCTask{ID: "p", SourceDB: "db_a", TaskType: "init"}
 	child := &store.CDCTask{ID: "c", ParentID: parent.ID, TaskType: "add_table"}
 	o := &Orchestrator{}
-	if err := o.stepAddTableDebezium(context.Background(), child, parent, childExtra, parentExtra, []string{"orders_0", "orders_1"}); err != nil {
+	if _, err := o.stepAddTableDebezium(context.Background(), child, parent, childExtra, parentExtra, []string{"orders_0", "orders_1"}, nil); err != nil {
 		t.Fatal(err)
 	}
 	if stub.putCount("conn_a") != 1 {
@@ -241,11 +241,11 @@ func TestStepAddTableDebeziumFiltersMappingsPerDB(t *testing.T) {
 func TestStepAddTableDebeziumIdempotentNoPut(t *testing.T) {
 	fastConnectTimers(t)
 	existing := map[string]string{
-		"table.include.list":                       "public.tbl_heartbeat_table,public.tbl_bill_detail(_[0-9]+|[0-9]+)",
-		"transforms":                               "tbl_bill_detail,unwrap",
-		"transforms.unwrap.type":                   "io.debezium.transforms.ExtractNewRecordState",
-		"transforms.tbl_bill_detail.type":          debeziumTransformByLogicalTableRouter,
-		"transforms.tbl_bill_detail.topic.regex":   "(.*)tbl_bill_detail(_[0-9]+|[0-9]+)",
+		"table.include.list":                           "public.tbl_heartbeat_table,public.tbl_bill_detail(_[0-9]+|[0-9]+)",
+		"transforms":                                   "tbl_bill_detail,unwrap",
+		"transforms.unwrap.type":                       "io.debezium.transforms.ExtractNewRecordState",
+		"transforms.tbl_bill_detail.type":              debeziumTransformByLogicalTableRouter,
+		"transforms.tbl_bill_detail.topic.regex":       "(.*)tbl_bill_detail(_[0-9]+|[0-9]+)",
 		"transforms.tbl_bill_detail.topic.replacement": "$1tbl_bill_detail",
 		"transforms.tbl_bill_detail.key.field.name":    "source_table",
 	}
@@ -274,8 +274,8 @@ func TestStepAddTableDebeziumIdempotentNoPut(t *testing.T) {
 	parent := &store.CDCTask{ID: "p", SourceDB: "db_bill_29", TaskType: "init"}
 	child := &store.CDCTask{ID: "c", ParentID: parent.ID, TaskType: "add_table"}
 	o := &Orchestrator{}
-	if err := o.stepAddTableDebezium(context.Background(), child, parent, childExtra, parentExtra,
-		[]string{"tbl_bill_detail_0", "tbl_bill_detail_63"}); err != nil {
+	if _, err := o.stepAddTableDebezium(context.Background(), child, parent, childExtra, parentExtra,
+		[]string{"tbl_bill_detail_0", "tbl_bill_detail_63"}, nil); err != nil {
 		t.Fatal(err)
 	}
 	if len(stub.puts) != 0 {

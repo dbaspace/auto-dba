@@ -84,6 +84,17 @@ function cdcTargetExecMode(extra: { auto_create_table?: boolean; target_host?: s
   return '自动建表 + Routine Load'
 }
 
+function OmittedTablesNote({ items }: { items?: { table?: string; reason?: string }[] }) {
+  const names = (items || []).map((it) => String(it?.table || '').trim()).filter(Boolean)
+  if (!names.length) return null
+  const reason = String(items?.find((it) => it?.reason)?.reason || '已同步')
+  return (
+    <span className="muted" style={{ marginLeft: 8 }}>
+      本库未纳入：{names.join('、')}（{reason}）
+    </span>
+  )
+}
+
 export default function CdcDetail() {
   const navigate = useNavigate()
   const location = useLocation()
@@ -1045,6 +1056,7 @@ export default function CdcDetail() {
             <div className="cdc-map-src-meta">
               <Tag color="orange">分表 {srcs.length}</Tag>
               {row.shard_pattern ? <code>{row.shard_pattern}</code> : null}
+              <OmittedTablesNote items={row.omitted_tables} />
             </div>
             <ShardSourceTablesGrid tables={srcs} />
           </div>
@@ -1052,6 +1064,7 @@ export default function CdcDetail() {
           <div className="cdc-map-src-meta">
             <Tag color="blue">单表</Tag>
             <code>{srcs[0] || '—'}</code>
+            <OmittedTablesNote items={row.omitted_tables} />
           </div>
         )
       },
@@ -1644,6 +1657,16 @@ export default function CdcDetail() {
             </div>
           }
         >
+          {Array.isArray(extra?.omitted_tables) && extra.omitted_tables.length > 0 && (
+            <div className="muted" style={{ marginBottom: 8 }}>
+              本库未纳入：
+              {extra.omitted_tables
+                .map((it: { table?: string }) => String(it?.table || '').trim())
+                .filter(Boolean)
+                .join('、')}
+              （已同步）
+            </div>
+          )}
           <ResponsiveTable
             className="cdc-map-table"
             rowKey={(r) => r.target_table || r.name}

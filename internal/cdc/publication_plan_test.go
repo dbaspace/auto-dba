@@ -41,6 +41,20 @@ func TestPlanPublicationSlotSQL_initCreatesThenAdds(t *testing.T) {
 	}
 }
 
+func TestPlanPublicationSlotSQL_addTableCreatesMissingPublication(t *testing.T) {
+	plan, err := planPublicationSlotSQL(true, false, false, "rt_test_db", "slot_test_db_abc123", "public", []string{"orders"}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	joined := strings.Join(plan.Statements, "\n")
+	if !strings.Contains(joined, "CREATE PUBLICATION") || !strings.Contains(joined, "pg_create_logical_replication_slot") {
+		t.Fatalf("missing pub should be created: %s", joined)
+	}
+	if strings.Contains(joined, "ALTER PUBLICATION") {
+		t.Fatalf("create path should not ALTER: %s", joined)
+	}
+}
+
 func TestPlanPublicationSlotSQL_addTableOnlyAlter(t *testing.T) {
 	plan, err := planPublicationSlotSQL(true, true, false, "rt_test_db", "slot_test_db_abc123", "public", []string{"orders"}, []string{"orders"})
 	if err != nil {
