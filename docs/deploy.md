@@ -27,13 +27,13 @@ KeePlus（进程 `auto-dba`）支持多种打包方式。**构建在有 Node 18+
 
 一体包与后端包解压后工作目录须为**包根**（存在 `deploy/node-agent/bin/node-agent`、`deploy/sql-agent/bin/sql-agent` 等），集群部署和 SQL 执行器 SSH 下发无需再本机构建。
 
-可选环境变量：`GOOS` `GOARCH`（默认 `linux`/`amd64`）、`STAMP`（默认时间戳；发版用 `STAMP=v1.12.174`）、`IMAGE_TAG`、`SKIP_PNPM_INSTALL=1`（已有 `node_modules` 时）。
+可选环境变量：`GOOS` `GOARCH`（默认 `linux`/`amd64`）、`STAMP`（默认时间戳；发版用 `STAMP=v1.12.175`）、`IMAGE_TAG`、`SKIP_PNPM_INSTALL=1`（已有 `node_modules` 时）。
 
 ```bash
-STAMP=v1.12.174 ./scripts/pack_release.sh all
-STAMP=v1.12.174 ./scripts/pack_release.sh backend
-STAMP=v1.12.174 ./scripts/pack_release.sh frontend
-IMAGE_TAG=auto-dba:v1.12.174 ./scripts/pack_release.sh docker
+STAMP=v1.12.175 ./scripts/pack_release.sh all
+STAMP=v1.12.175 ./scripts/pack_release.sh backend
+STAMP=v1.12.175 ./scripts/pack_release.sh frontend
+IMAGE_TAG=auto-dba:v1.12.175 ./scripts/pack_release.sh docker
 ```
 
 ## 发布到 GitHub Release（固定流程）
@@ -46,13 +46,13 @@ IMAGE_TAG=auto-dba:v1.12.174 ./scripts/pack_release.sh docker
 # 已 push 的提交 + 写好 docs/changelog-vX.Y.Z.md 后：
 
 # 推荐：打包 + 打 tag + 创建 Release（一体包）
-PACK=1 ./scripts/publish_github_release.sh v1.12.174
+PACK=1 ./scripts/publish_github_release.sh v1.12.175
 
-# 已有 dist/*-v1.12.174.tgz 时只发版
-./scripts/publish_github_release.sh v1.12.174
+# 已有 dist/*-v1.12.175.tgz 时只发版
+./scripts/publish_github_release.sh v1.12.175
 
 # 发版前顺带删若干旧 Release（不删受仓库 Rules 保护的 tag）
-DELETE_RELEASES='v2.3.6 v2.3.7' PACK=1 ./scripts/publish_github_release.sh v1.12.174
+DELETE_RELEASES='v2.3.6 v2.3.7' PACK=1 ./scripts/publish_github_release.sh v1.12.175
 ```
 
 前提：本机能 `git push origin HEAD`；已安装 `gh`。若 Keychain 无凭据，先手动 push 一次或导出 `GH_TOKEN=...`。
@@ -61,7 +61,8 @@ DELETE_RELEASES='v2.3.6 v2.3.7' PACK=1 ./scripts/publish_github_release.sh v1.12
 
 | 版本 | 要点 |
 |------|------|
-| [v1.12.174](changelog-v1.12.174.md) | **当前推荐**。StarRocks 改表等到 schema change 结束再记耗时，执行时间保留毫秒 |
+| [v1.12.175](changelog-v1.12.175.md) | **当前推荐**。StarRocks 改表耗时改用该次任务的 CreateTime 到 FinishTime，须重下发 sql-agent |
+| [v1.12.174](changelog-v1.12.174.md) | StarRocks 改表等到 schema change 结束再记耗时，执行时间保留毫秒 |
 | [v1.12.173](changelog-v1.12.173.md) | 查询超时提示改为该登记库的读查询超时，未填显示 5 秒 |
 | [v1.12.172](changelog-v1.12.172.md) | 登记库可设置读查询超时，未填默认 5 秒 |
 | [v1.12.171](changelog-v1.12.171.md) | PAT 查询拒绝跨库，并按用户限制同时查询数和语句超时 |

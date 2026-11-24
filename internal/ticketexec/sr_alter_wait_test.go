@@ -55,67 +55,86 @@ func TestParseSRAlterTable(t *testing.T) {
 	}
 }
 
-func TestWaitSRSchemaChangeUntilFinished(t *testing.T) {
+func TestWaitSRAlterIgnoresOldFinished(t *testing.T) {
+	old := srAlterJob{ID: 634095612, State: "FINISHED", Create: time.Date(2026, 11, 24, 11, 59, 52, 0, time.UTC), Finish: time.Date(2026, 11, 24, 12, 0, 8, 0, time.UTC)}
 	calls := 0
-	var ended bool
-	err := waitSRSchemaChange(context.Background(), func(context.Context) ([]string, bool, error) {
+	_, _, found, err := waitSRAlterJob(context.Background(), old.ID, func(context.Context) ([]srAlterJob, bool, error) {
 		calls++
-		if calls == 1 {
-			if ended {
-				t.Fatal("recorded end while still RUNNING")
-			}
-			return []string{"RUNNING"}, true, nil
-		}
-		ended = true
-		return []string{"FINISHED"}, true, nil
+		return []srAlterJob{old}, true, nil
 	}, time.Millisecond)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if calls < 2 || !ended {
-		t.Fatalf("calls=%d ended=%v", calls, ended)
+	if found {
+		t.Fatal("old FINISHED job ended the wait")
+	}
+	if calls < srAlterMissLimit {
+		t.Fatalf("calls=%d", calls)
 	}
 }
 
-func TestWaitSRSchemaChangeCancelled(t *testing.T) {
+func TestWaitSRAlterUsesCreateAndFinish(t *testing.T) {
+	createAt := time.Date(2026, 11, 24, 11, 59, 52, 0, time.UTC)
+	finishAt := time.Date(2026, 11, 24, 12, 0, 8, 0, time.UTC)
 	calls := 0
-	err := waitSRSchemaChange(context.Background(), func(context.Context) ([]string, bool, error) {
+	create, finish, found, err := waitSRAlterJob(context.Background(), 100, func(context.Context) ([]srAlterJob, bool, error) {
 		calls++
 		if calls == 1 {
-			return []string{"RUNNING"}, true, nil
+			return []srAlterJob{
+				{ID: 100, State: "FINISHED"},
+				{ID: 200, State: "RUNNING", Create: createAt},
+			}, true, nil
 		}
-		return []string{"CANCELLED"}, true, nil
+		return []srAlterJob{
+			{ID: 100, State: "FINISHED"},
+			{ID: 200, State: "FINISHED", Create: createAt, Finish: finishAt},
+		}, true, nil
+	}, time.Millisecond)
+	if err != nil || !found {
+		t.Fatalf("found=%v err=%v", found, err)
+	}
+	started, ended := applySRAlterTimes(time.Now(), time.Now(), create, finish, found, time.Time{})
+	if !started.Equal(createAt) || !ended.Equal(finishAt) || ended.Sub(started) != 16*time.Second {
+		t.Fatalf("start=%s end=%s diff=%s", started, ended, ended.Sub(started))
+	}
+}
+
+func TestWaitSRAlterCancelled(t *testing.T) {
+	calls := 0
+	_, _, _, err := waitSRAlterJob(context.Background(), 100, func(context.Context) ([]srAlterJob, bool, error) {
+		calls++
+		if calls == 1 {
+			return []srAlterJob{{ID: 200, State: "RUNNING"}}, true, nil
+		}
+		return []srAlterJob{{ID: 200, State: "CANCELLED"}}, true, nil
 	}, time.Millisecond)
 	if err == nil || !strings.Contains(err.Error(), "已取消") {
 		t.Fatalf("err=%v", err)
 	}
 }
 
-func TestWaitSRSchemaChangeIgnoresOldCancel(t *testing.T) {
-	err := waitSRSchemaChange(context.Background(), func(context.Context) ([]string, bool, error) {
-		return []string{"CANCELLED"}, true, nil
-	}, time.Millisecond)
-	if err != nil {
-		t.Fatal(err)
-	}
-}
-
-func TestWaitSRSchemaChangeUnsupportedKeepsGoing(t *testing.T) {
-	err := waitSRSchemaChange(context.Background(), func(context.Context) ([]string, bool, error) {
+func TestWaitSRAlterUnsupportedKeepsDriverTime(t *testing.T) {
+	_, _, found, err := waitSRAlterJob(context.Background(), 0, func(context.Context) ([]srAlterJob, bool, error) {
 		return nil, false, nil
 	}, time.Millisecond)
-	if err != nil {
-		t.Fatal(err)
+	if err != nil || found {
+		t.Fatalf("found=%v err=%v", found, err)
+	}
+	start := time.Date(2026, 11, 24, 11, 59, 52, 0, time.UTC)
+	end := start.Add(time.Millisecond)
+	gotStart, gotEnd := applySRAlterTimes(start, end, time.Time{}, time.Time{}, false, time.Now())
+	if !gotStart.Equal(start) || !gotEnd.Equal(end) {
+		t.Fatalf("driver times changed: %s %s", gotStart, gotEnd)
 	}
 }
 
-func TestSRAlterOutcomeActiveNotDone(t *testing.T) {
-	wait, cancelled := srAlterOutcome([]string{"FINISHED", "RUNNING"})
-	if !wait || cancelled {
-		t.Fatalf("wait=%v cancelled=%v", wait, cancelled)
+func TestParseSRAlterTime(t *testing.T) {
+	got := parseSRAlterTime("2026-11-24 11:59:52")
+	want := time.Date(2026, 11, 24, 11, 59, 52, 0, time.UTC)
+	if !got.Equal(want) {
+		t.Fatalf("got %s", got)
 	}
-	wait, cancelled = srAlterOutcome([]string{"FINISHED"})
-	if wait || cancelled {
-		t.Fatalf("finished wait=%v cancelled=%v", wait, cancelled)
+	if !parseSRAlterTime("").IsZero() || !parseSRAlterTime("0000-00-00 00:00:00").IsZero() {
+		t.Fatal("empty finish should be zero")
 	}
 }

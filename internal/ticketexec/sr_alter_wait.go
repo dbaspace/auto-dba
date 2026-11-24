@@ -5,13 +5,16 @@ import (
 	"database/sql"
 	"fmt"
 	"regexp"
-	"sort"
 	"strconv"
 	"strings"
 	"time"
 )
 
-const srAlterPollInterval = 2 * time.Second
+const (
+	srAlterPollInterval = 2 * time.Second
+	// 连续这么多次都没有更大的 JobId，就当作这次语句没有异步改表任务。
+	srAlterMissLimit = 3
+)
 
 var srAlterTableRe = regexp.MustCompile("(?is)^alter\\s+table\\s+(?:if\\s+exists\\s+)?(`[^`]+`|[A-Za-z0-9_$]+)(?:\\s*\\.\\s*(`[^`]+`|[A-Za-z0-9_$]+))?")
 
@@ -41,69 +44,112 @@ func quoteSRIdent(s string) string {
 	return "`" + strings.ReplaceAll(s, "`", "``") + "`"
 }
 
-// srAlterOutcome 根据该表的任务状态决定是否继续等。states 按时间从旧到新。
-// 仍有进行中的任务时 wait 为真。最新一条是取消时 cancelled 为真。
-func srAlterOutcome(states []string) (wait, cancelled bool) {
-	last := ""
-	active := ""
-	for _, s := range states {
-		u := strings.ToUpper(strings.TrimSpace(s))
-		if u == "" {
-			continue
-		}
-		last = u
-		switch u {
-		case "PENDING", "WAITING_TXN", "RUNNING", "FINISHING":
-			active = u
-		}
-	}
-	if active != "" {
-		return true, false
-	}
-	if last == "CANCELLED" || last == "CANCELED" {
-		return false, true
-	}
-	return false, false
+// srAlterJob 是 SHOW ALTER TABLE COLUMN 里属于目标表的一条任务。
+type srAlterJob struct {
+	ID     int64
+	State  string
+	Create time.Time
+	Finish time.Time
 }
 
-// waitSRSchemaChange 等到该表没有进行中的 schema change。
-// 查询 ALTER 不受支持时立刻返回，由调用方按驱动返回时刻记结束时间。
-func waitSRSchemaChange(ctx context.Context, poll func(context.Context) ([]string, bool, error), interval time.Duration) error {
+func maxSRAlterJobID(jobs []srAlterJob) int64 {
+	var max int64
+	for _, job := range jobs {
+		if job.ID > max {
+			max = job.ID
+		}
+	}
+	return max
+}
+
+func srAlterActive(state string) bool {
+	switch strings.ToUpper(strings.TrimSpace(state)) {
+	case "PENDING", "WAITING_TXN", "RUNNING", "FINISHING":
+		return true
+	default:
+		return false
+	}
+}
+
+func srAlterCancelled(state string) bool {
+	switch strings.ToUpper(strings.TrimSpace(state)) {
+	case "CANCELLED", "CANCELED":
+		return true
+	default:
+		return false
+	}
+}
+
+// newestSRAlterJob 取 JobId 大于 baseline 的那一条。没有时 ok 为假，旧的 FINISHED 不算本次任务。
+func newestSRAlterJob(jobs []srAlterJob, baseline int64) (srAlterJob, bool) {
+	var best srAlterJob
+	ok := false
+	for _, job := range jobs {
+		if job.ID <= baseline {
+			continue
+		}
+		if !ok || job.ID > best.ID {
+			best = job
+			ok = true
+		}
+	}
+	return best, ok
+}
+
+// applySRAlterTimes 有 CreateTime 和 FinishTime 时用工单起止替换驱动返回时刻。
+func applySRAlterTimes(started, driverEnd, create, finish time.Time, found bool, now time.Time) (time.Time, time.Time) {
+	if !found {
+		return started, driverEnd
+	}
+	if !create.IsZero() && !finish.IsZero() && !finish.Before(create) {
+		return create, finish
+	}
+	if now.IsZero() {
+		now = time.Now()
+	}
+	return started, now
+}
+
+// waitSRAlterJob 等到本次新建的 schema change 结束。
+// found 为假表示没有更大的 JobId，或 SHOW ALTER 不受支持，调用方保持驱动返回时刻。
+func waitSRAlterJob(ctx context.Context, baseline int64, poll func(context.Context) ([]srAlterJob, bool, error), interval time.Duration) (create, finish time.Time, found bool, err error) {
 	if interval <= 0 {
 		interval = srAlterPollInterval
 	}
-	seenActive := false
+	miss := 0
 	for {
-		states, supported, err := poll(ctx)
-		if err != nil {
-			return err
+		jobs, supported, pollErr := poll(ctx)
+		if pollErr != nil {
+			return time.Time{}, time.Time{}, false, pollErr
 		}
 		if !supported {
-			return nil
+			return time.Time{}, time.Time{}, false, nil
 		}
-		wait, cancelled := srAlterOutcome(states)
-		if wait {
-			seenActive = true
-		}
-		// 没见过进行中的任务时，列表里的 CANCELLED 是更早的历史任务，不把本条打失败。
-		if cancelled && seenActive {
-			return fmt.Errorf("StarRocks schema change 已取消")
-		}
-		if !wait {
-			return nil
+		job, ok := newestSRAlterJob(jobs, baseline)
+		if !ok {
+			miss++
+			if miss >= srAlterMissLimit {
+				return time.Time{}, time.Time{}, false, nil
+			}
+		} else if srAlterActive(job.State) {
+			miss = 0
+		} else if srAlterCancelled(job.State) {
+			return time.Time{}, time.Time{}, false, fmt.Errorf("StarRocks schema change 已取消")
+		} else {
+			return job.Create, job.Finish, true, nil
 		}
 		select {
 		case <-ctx.Done():
 			if ctx.Err() == context.DeadlineExceeded {
-				return fmt.Errorf("等待 StarRocks schema change 完成超时")
+				return time.Time{}, time.Time{}, false, fmt.Errorf("等待 StarRocks schema change 完成超时")
 			}
-			return ctx.Err()
+			return time.Time{}, time.Time{}, false, ctx.Err()
 		case <-time.After(interval):
 		}
 	}
 }
 
-func listSRAlterColumnStates(ctx context.Context, db *sql.DB, targetDB, table string) ([]string, bool, error) {
+func listSRAlterJobs(ctx context.Context, db *sql.DB, targetDB, table string) ([]srAlterJob, bool, error) {
 	if db == nil || strings.TrimSpace(targetDB) == "" || strings.TrimSpace(table) == "" {
 		return nil, true, nil
 	}
@@ -127,14 +173,9 @@ func listSRAlterColumnStates(ctx context.Context, db *sql.DB, targetDB, table st
 	}
 	stateIdx := srColIndex(cols, "State")
 	jobIdx := srColIndex(cols, "JobId")
-	type job struct {
-		id    int64
-		hasID bool
-		state string
-		ord   int
-	}
-	var jobs []job
-	ord := 0
+	createIdx := srColIndex(cols, "CreateTime")
+	finishIdx := srColIndex(cols, "FinishTime")
+	var jobs []srAlterJob
 	for rows.Next() {
 		vals := make([]any, len(cols))
 		ptrs := make([]any, len(cols))
@@ -147,34 +188,27 @@ func listSRAlterColumnStates(ctx context.Context, db *sql.DB, targetDB, table st
 		if nameIdx >= 0 && !strings.EqualFold(srCell(vals[nameIdx]), table) {
 			continue
 		}
-		state := ""
+		item := srAlterJob{}
 		if stateIdx >= 0 {
-			state = srCell(vals[stateIdx])
+			item.State = srCell(vals[stateIdx])
 		}
-		item := job{state: state, ord: ord}
-		ord++
 		if jobIdx >= 0 {
-			if n, err := strconv.ParseInt(srCell(vals[jobIdx]), 10, 64); err == nil {
-				item.id = n
-				item.hasID = true
+			if n, err := strconv.ParseInt(strings.TrimSpace(srCell(vals[jobIdx])), 10, 64); err == nil {
+				item.ID = n
 			}
+		}
+		if createIdx >= 0 {
+			item.Create = srTimeCell(vals[createIdx])
+		}
+		if finishIdx >= 0 {
+			item.Finish = srTimeCell(vals[finishIdx])
 		}
 		jobs = append(jobs, item)
 	}
 	if err := rows.Err(); err != nil {
 		return nil, true, err
 	}
-	sort.SliceStable(jobs, func(i, j int) bool {
-		if jobs[i].hasID && jobs[j].hasID && jobs[i].id != jobs[j].id {
-			return jobs[i].id < jobs[j].id
-		}
-		return jobs[i].ord < jobs[j].ord
-	})
-	out := make([]string, 0, len(jobs))
-	for _, j := range jobs {
-		out = append(out, j.state)
-	}
-	return out, true, nil
+	return jobs, true, nil
 }
 
 func srColIndex(cols []string, name string) int {
@@ -194,7 +228,45 @@ func srCell(v any) string {
 		return t
 	case []byte:
 		return string(t)
+	case time.Time:
+		return t.UTC().Format("2006-01-02 15:04:05")
 	default:
 		return fmt.Sprint(t)
 	}
+}
+
+func srTimeCell(v any) time.Time {
+	switch t := v.(type) {
+	case time.Time:
+		if t.IsZero() {
+			return time.Time{}
+		}
+		return t.UTC()
+	case *time.Time:
+		if t == nil || t.IsZero() {
+			return time.Time{}
+		}
+		return t.UTC()
+	default:
+		return parseSRAlterTime(srCell(v))
+	}
+}
+
+func parseSRAlterTime(s string) time.Time {
+	s = strings.TrimSpace(s)
+	if s == "" || strings.EqualFold(s, "null") || strings.HasPrefix(s, "0000-00-00") {
+		return time.Time{}
+	}
+	for _, layout := range []string{
+		"2006-01-02 15:04:05",
+		"2006-01-02 15:04:05.000",
+		"2006-01-02 15:04:05.000000",
+		time.RFC3339,
+		time.RFC3339Nano,
+	} {
+		if t, err := time.ParseInLocation(layout, s, time.UTC); err == nil {
+			return t
+		}
+	}
+	return time.Time{}
 }

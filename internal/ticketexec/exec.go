@@ -680,6 +680,7 @@ func execOne(ctx context.Context, db *sql.DB, t Target, stmt string, collect *Re
 		}
 	}
 	started := time.Now()
+	alterDB, alterTable, trackAlter, baseline := srAlterBaseline(stmtCtx, db, t, stmt)
 	ret, err := db.ExecContext(stmtCtx, stmt)
 	if err != nil {
 		if per > 0 && errors.Is(stmtCtx.Err(), context.DeadlineExceeded) && ctx.Err() == nil {
@@ -689,23 +690,38 @@ func execOne(ctx context.Context, db *sql.DB, t Target, stmt string, collect *Re
 		return err
 	}
 	ended := time.Now()
-	if EngineOf(t.DBType) == "starrocks" {
-		if schema, table, ok := parseSRAlterTable(stmt); ok {
-			dbName := schema
-			if dbName == "" {
-				dbName = t.DBName
-			}
-			if waitErr := waitSRSchemaChange(stmtCtx, func(c context.Context) ([]string, bool, error) {
-				return listSRAlterColumnStates(c, db, dbName, table)
-			}, srAlterPollInterval); waitErr != nil {
-				collect.appendFailure(t, stmt, started, waitErr)
-				return waitErr
-			}
-			ended = time.Now()
+	if trackAlter {
+		create, finish, found, waitErr := waitSRAlterJob(stmtCtx, baseline, func(c context.Context) ([]srAlterJob, bool, error) {
+			return listSRAlterJobs(c, db, alterDB, alterTable)
+		}, srAlterPollInterval)
+		if waitErr != nil {
+			collect.appendFailure(t, stmt, started, waitErr)
+			return waitErr
 		}
+		started, ended = applySRAlterTimes(started, ended, create, finish, found, time.Now())
 	}
 	collect.appendSuccess(t, stmt, started, ended, rowsAffected(ret))
 	return nil
+}
+
+// srAlterBaseline 执行前记下该表已有 schema change 的最大 JobId。查不到时不跟踪，语句照常执行。
+func srAlterBaseline(ctx context.Context, db *sql.DB, t Target, stmt string) (dbName, table string, track bool, baseline int64) {
+	if EngineOf(t.DBType) != "starrocks" {
+		return "", "", false, 0
+	}
+	schema, table, ok := parseSRAlterTable(stmt)
+	if !ok {
+		return "", "", false, 0
+	}
+	dbName = schema
+	if dbName == "" {
+		dbName = t.DBName
+	}
+	jobs, supported, err := listSRAlterJobs(ctx, db, dbName, table)
+	if err != nil || !supported {
+		return dbName, table, false, 0
+	}
+	return dbName, table, true, maxSRAlterJobID(jobs)
 }
 
 func longTimeoutHint(stmt string) string {
