@@ -79,11 +79,15 @@
 .query-page .tree-wrap {
   flex: 1;
   min-height: 0;
-  overflow: auto;
+  overflow: hidden;
   padding: 0 8px 12px 12px;
 }
 .query-page .tree-wrap .ant-spin-container {
   height: 100%;
+}
+.query-page .tree-box {
+  height: 100%;
+  min-height: 0;
 }
 .query-page .tree-wrap .ant-tree-indent-unit {
   display: inline-block;

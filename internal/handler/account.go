@@ -36,13 +36,68 @@ func enrichAccount(st *store.DB, it *store.DBAccount) {
 	it.InstanceName = inst.Name
 	it.Host = inst.Host
 	it.Port = inst.Port
-	it.DomainName = inst.DomainName
+	it.DomainName = accountBoundDomains(lookupAccountDatabase(st, it), inst)
 	if it.DBType == "" {
 		it.DBType = inst.DBType
 	}
 	if it.IDC == "" {
 		it.IDC = inst.IDC
 	}
+}
+
+func lookupAccountDatabase(st *store.DB, it *store.DBAccount) *store.Database {
+	if st == nil || it == nil {
+		return nil
+	}
+	if id := strings.TrimSpace(it.DatabaseID); id != "" {
+		if db, err := st.GetDatabase(id); err == nil && db != nil {
+			return db
+		}
+	}
+	if name := strings.TrimSpace(it.DBName); name != "" {
+		if db, err := st.FindDatabase(it.InstanceID, name); err == nil && db != nil {
+			return db
+		}
+	}
+	return nil
+}
+
+// accountBoundDomains 与已登记库展示一致：库 domains，其次 tags 的 domain=。
+// 库已有绑定时不带实例上的其它域名。库本身未绑定时才回退实例主域名。
+func accountBoundDomains(db *store.Database, inst *store.Instance) string {
+	seen := map[string]struct{}{}
+	var out []string
+	add := func(raw string) {
+		v := strings.TrimSpace(raw)
+		if v == "" {
+			return
+		}
+		key := strings.ToLower(v)
+		if _, ok := seen[key]; ok {
+			return
+		}
+		seen[key] = struct{}{}
+		out = append(out, v)
+	}
+	if db != nil {
+		for _, d := range db.Domains {
+			add(d)
+		}
+		for _, raw := range db.Tags {
+			t := strings.TrimSpace(raw)
+			i := strings.Index(t, "=")
+			if i <= 0 {
+				continue
+			}
+			if strings.EqualFold(strings.TrimSpace(t[:i]), "domain") {
+				add(t[i+1:])
+			}
+		}
+	}
+	if len(out) == 0 && inst != nil {
+		add(inst.DomainName)
+	}
+	return strings.Join(out, ", ")
 }
 
 func (h *AccountHandler) enrichAccountTenants(list []store.DBAccount) {

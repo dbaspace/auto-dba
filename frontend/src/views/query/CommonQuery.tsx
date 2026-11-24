@@ -495,6 +495,7 @@ export default function CommonQuery() {
   const [treeLoading, setTreeLoading] = useState(false)
   const [catalogReady, setCatalogReady] = useState(false)
   const [keyword, setKeyword] = useState('')
+  const [filterKeyword, setFilterKeyword] = useState('')
   const [envFilter, setEnvFilter] = useState('')
   const [envPickOpen, setEnvPickOpen] = useState(false)
   const [envOptions, setEnvOptions] = useState<string[]>([])
@@ -528,6 +529,11 @@ export default function CommonQuery() {
   const selectionRestoreRef = useRef<{ start: number; end: number; sql: string } | null>(null)
   const collapseSelectionRef = useRef(false)
   const revealDbRef = useRef('')
+  const pendingRevealRef = useRef(false)
+  const filterKwSeenRef = useRef('')
+  const treeBoxRef = useRef<HTMLDivElement>(null)
+  const treeRef = useRef<any>(null)
+  const [treeHeight, setTreeHeight] = useState(0)
   const pendingStoreRef = useRef<{ item: FavItem | HistItem; source: 'fav' | 'hist' } | null>(null)
   const [selectionEpoch, setSelectionEpoch] = useState(0)
   const tabPointerRef = useRef<{ key: string; x: number; y: number; dragging: boolean; pointerId: number } | null>(null)
@@ -668,14 +674,42 @@ export default function CommonQuery() {
     })
   }, [dbTypeOf, dbTagText])
 
+  const searchIndex = useMemo(() => {
+    const map = new Map<string, string>()
+    for (const db of databases) {
+      const id = String(db?.id || '')
+      if (!id) continue
+      const hay = [
+        String(db.db_name || ''),
+        dbTags(db).join(' '),
+        instanceHint(db),
+      ].join(' ').toLowerCase()
+      map.set(id, hay)
+    }
+    return map
+  }, [databases, instanceHint])
+
+  useEffect(() => {
+    if (!keyword.trim()) {
+      setFilterKeyword(keyword)
+      return
+    }
+    const timer = window.setTimeout(() => setFilterKeyword(keyword), 150)
+    return () => window.clearTimeout(timer)
+  }, [keyword])
+
   const matchKeyword = useCallback((db: any) => {
-    const kw = keyword.trim().toLowerCase()
+    const kw = filterKeyword.trim().toLowerCase()
     if (!kw) return true
-    if (String(db.db_name || '').toLowerCase().includes(kw)) return true
-    if (dbTags(db).join(' ').toLowerCase().includes(kw)) return true
-    if (instanceHint(db).toLowerCase().includes(kw)) return true
-    return false
-  }, [keyword, instanceHint])
+    const hay = searchIndex.get(String(db?.id || ''))
+    if (hay != null) return hay.includes(kw)
+    const fallback = [
+      String(db?.db_name || ''),
+      dbTags(db).join(' '),
+      instanceHint(db),
+    ].join(' ').toLowerCase()
+    return fallback.includes(kw)
+  }, [filterKeyword, searchIndex, instanceHint])
 
   const groupedDbs = useCallback(() => {
     const groups = new Map<string, any[]>()
@@ -695,7 +729,7 @@ export default function CommonQuery() {
   }, [databases, envFilter, matchKeyword, dbEnv, dbTypeOf, sortDbs])
 
   function highlightLabel(text: any): React.ReactNode {
-    const kw = keyword.trim()
+    const kw = filterKeyword.trim()
     const raw = String(text || '')
     if (!kw) return raw
     const idx = raw.toLowerCase().indexOf(kw.toLowerCase())
@@ -735,7 +769,7 @@ export default function CommonQuery() {
       return <span className="tree-node"><span className="tree-label muted">{data.label}</span></span>
     }
     return <span className="tree-node"><span className="tree-label">{highlightLabel(data.label)}</span></span>
-  }, [keyword])
+  }, [filterKeyword])
 
   const buildNode = useCallback((raw: any, isLeaf: boolean, children?: DataNode[]): DataNode => {
     const node: DataNode = {
@@ -837,7 +871,7 @@ export default function CommonQuery() {
 
   useEffect(() => {
     if (databases.length) rebuildTree()
-  }, [databases, envFilter, keyword, rebuildTree])
+  }, [databases, envFilter, filterKeyword, rebuildTree])
 
   const onLoadData = useCallback((node: any): Promise<void> => {
     const data = node.raw || {}
@@ -865,61 +899,87 @@ export default function CommonQuery() {
   }, [buildNode, fetchTables])
 
   useEffect(() => {
+    const kwChanged = filterKwSeenRef.current !== filterKeyword
+    filterKwSeenRef.current = filterKeyword
     const dbId = current?.dbId
     if (!dbId) {
       revealDbRef.current = ''
+      pendingRevealRef.current = false
       setSelectedKeys((prev) => (prev.length ? [] : prev))
       return
     }
     const db = databases.find((d) => d.id === dbId)
     if (!db) return
     const envName = dbEnv(db)
+    const hidden = (envFilter && envName !== envFilter) || !matchKeyword(db)
     if (revealDbRef.current !== dbId) {
       revealDbRef.current = dbId
-      const hiddenByEnv = !!(envFilter && envName !== envFilter)
-      const hiddenByKw = !matchKeyword(db)
-      if (hiddenByEnv || hiddenByKw) {
-        if (hiddenByEnv) setEnvFilter('')
-        if (hiddenByKw) setKeyword('')
+      pendingRevealRef.current = true
+      if (hidden) {
+        if (envFilter && envName !== envFilter) setEnvFilter('')
+        if (!matchKeyword(db)) {
+          setKeyword('')
+          setFilterKeyword('')
+        }
         return
       }
     }
-    if ((envFilter && envName !== envFilter) || !matchKeyword(db)) return
+    // 搜索只改过滤结果。当前页签没换时，不展开库、不拉表。
+    if (!pendingRevealRef.current) {
+      if (kwChanged && !hidden) {
+        setSelectedKeys((prev) => (prev.length === 1 && prev[0] === db.id ? prev : [db.id]))
+      }
+      return
+    }
+    if (hidden) return
     setSelectedKeys((prev) => (prev.length === 1 && prev[0] === db.id ? prev : [db.id]))
+    const node = findTreeNode(treeData, db.id)
+    if (!node) return
+    pendingRevealRef.current = false
     const envKey = `env:${envName}`
     setExpandedKeys((prev) => {
       if (prev.includes(envKey) && prev.includes(db.id)) return prev
       return Array.from(new Set([...prev, envKey, db.id]))
     })
-    const node = findTreeNode(treeData, db.id)
-    if (node && !node.children?.length) {
-      const inst = instMap[db.instance_id] || {}
-      void fetchTables(db.id).then(({ names, error }) => {
-        const children = !names.length
-          ? [buildNode({ id: `${db.id}__empty`, label: error || '暂无表', type: 'empty' }, true)]
-          : [...names].sort(cmpName).map((name) => buildNode({
-            id: `${db.id}__${name}`,
-            label: name,
-            type: 'table',
-            dbId: db.id,
-            table: name,
-            env: envName,
-            dbType: inst.db_type,
-          }, true))
-        updateTreeChildren(db.id, children)
-      })
+    if (node.children?.length) return
+    const inst = instMap[db.instance_id] || {}
+    void fetchTables(db.id).then(({ names, error }) => {
+      const children = !names.length
+        ? [buildNode({ id: `${db.id}__empty`, label: error || '暂无表', type: 'empty' }, true)]
+        : [...names].sort(cmpName).map((name) => buildNode({
+          id: `${db.id}__${name}`,
+          label: name,
+          type: 'table',
+          dbId: db.id,
+          table: name,
+          env: envName,
+          dbType: inst.db_type,
+        }, true))
+      updateTreeChildren(db.id, children)
+    })
+  }, [current?.dbId, databases, filterKeyword, envFilter, treeData, dbEnv, matchKeyword, fetchTables, buildNode, instMap])
+
+  useLayoutEffect(() => {
+    const el = treeBoxRef.current
+    if (!el) return
+    const apply = () => {
+      const h = el.clientHeight
+      setTreeHeight((prev) => (prev === h ? prev : h))
     }
-  }, [current?.dbId, databases, keyword, envFilter, treeData, dbEnv, matchKeyword, fetchTables, buildNode, instMap])
+    apply()
+    const ro = new ResizeObserver(apply)
+    ro.observe(el)
+    return () => ro.disconnect()
+  }, [leftCollapsed])
 
   useEffect(() => {
-    if (!selectedKeys.length) return
+    if (!selectedKeys.length || treeHeight <= 0) return
+    const key = selectedKeys[0]
     const frame = requestAnimationFrame(() => {
-      const root = document.querySelector('.query-page .tree-wrap')
-      const el = root?.querySelector('.ant-tree-treenode-selected')
-      if (el instanceof HTMLElement) el.scrollIntoView({ block: 'nearest' })
+      treeRef.current?.scrollTo?.({ key, align: 'auto' })
     })
     return () => cancelAnimationFrame(frame)
-  }, [selectedKeys])
+  }, [selectedKeys, treeHeight])
 
   function updateTreeChildren(key: React.Key, children: DataNode[]) {
     setTreeData((list) => {
@@ -2259,19 +2319,24 @@ export default function CommonQuery() {
             />
           </div>
           <Spin spinning={treeLoading} wrapperClassName="tree-wrap">
-            {hasTreeData ? (
-              <Tree
-                treeData={treeData}
-                loadData={onLoadData}
-                expandedKeys={expandedKeys}
-                selectedKeys={selectedKeys}
-                onExpand={(keys) => setExpandedKeys(keys)}
-                expandAction="click"
-                titleRender={renderNodeTitle}
-                onSelect={onTreeSelect}
-                blockNode
-              />
-            ) : (!treeLoading ? <div className="tree-empty">暂无数据</div> : null)}
+            <div ref={treeBoxRef} className="tree-box">
+              {hasTreeData && treeHeight > 0 ? (
+                <Tree
+                  ref={treeRef}
+                  virtual
+                  height={treeHeight}
+                  treeData={treeData}
+                  loadData={onLoadData}
+                  expandedKeys={expandedKeys}
+                  selectedKeys={selectedKeys}
+                  onExpand={(keys) => setExpandedKeys(keys)}
+                  expandAction="click"
+                  titleRender={renderNodeTitle}
+                  onSelect={onTreeSelect}
+                  blockNode
+                />
+              ) : (!treeLoading && !hasTreeData ? <div className="tree-empty">暂无数据</div> : null)}
+            </div>
           </Spin>
         </div>
         <div

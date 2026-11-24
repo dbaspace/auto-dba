@@ -79,6 +79,9 @@ func applyPGSchema(ctx context.Context, src, tgt *sql.DB, o *store.MigrationObje
 		return nil, err
 	}
 	for _, stmt := range plan.Body {
+		if err := checkIndexAccessMethod(ctx, src, tgt, stmt); err != nil {
+			return nil, err
+		}
 		if err := execSQL(ctx, tgt, "结构迁移", stmt); err != nil {
 			return nil, err
 		}

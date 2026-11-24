@@ -52,9 +52,11 @@ function fmtTime(v: any) {
 }
 
 function domainText(row: any) {
-  const host = row.domain_name || row.host
-  if (!host) return row.instance_name || '—'
-  return row.port ? `${host}:${row.port}` : host
+  const raw = String(row.domain_name || row.host || '').trim()
+  if (!raw) return row.instance_name || '—'
+  const parts = raw.split(',').map((s) => s.trim()).filter(Boolean)
+  if (!row.port) return parts.join(', ')
+  return parts.map((host) => (host.includes(':') ? host : `${host}:${row.port}`)).join(', ')
 }
 
 function instLabel(i: any) {

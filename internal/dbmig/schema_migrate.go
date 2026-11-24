@@ -144,37 +144,152 @@ func extensionInstallError(ext, sqlText string, err error) error {
 	return fmt.Errorf("安装 PostgreSQL 扩展 %s 失败: %w\n请在目标实例安装对应扩展包（如 postgis）并授权后重试\nSQL: %s", ext, err, sqlText)
 }
 
-func preparePGDatabase(ctx context.Context, src, tgt *sql.DB) error {
-	if err := applyPGExtensions(ctx, src, tgt); err != nil {
-		return err
+func extensionUpdateError(ext, srcVer, tgtVer, sqlText string, err error) error {
+	hint := fmt.Sprintf("请在目标实例安装更新的 %s 扩展包后，执行 ALTER EXTENSION %s UPDATE 再重试", ext, quoteIdent("postgres", ext))
+	if strings.EqualFold(ext, "vector") {
+		hint = "请在目标机安装 pgvector 0.5 及以上，然后执行 ALTER EXTENSION \"vector\" UPDATE 再重试"
 	}
-	return applyPGTextSearchConfigs(ctx, src, tgt)
+	return fmt.Errorf("升级 PostgreSQL 扩展 %s 失败: %w\n源版本 %s，目标版本 %s\n%s\nSQL: %s", ext, err, extVersionLabel(srcVer), extVersionLabel(tgtVer), hint, sqlText)
 }
 
-func applyPGExtensions(ctx context.Context, src, tgt *sql.DB) error {
+func extVersionLabel(v string) string {
+	v = strings.TrimSpace(v)
+	if v == "" {
+		return "未安装"
+	}
+	return v
+}
+
+func extensionVersionNote(ext, srcVer, tgtBefore, tgtAfter string) string {
+	return fmt.Sprintf("扩展 %s：源 %s，目标升级前 %s，升级后 %s", ext, extVersionLabel(srcVer), extVersionLabel(tgtBefore), extVersionLabel(tgtAfter))
+}
+
+func preparePGDatabase(ctx context.Context, src, tgt *sql.DB) ([]string, error) {
+	notes, err := applyPGExtensions(ctx, src, tgt)
+	if err != nil {
+		return notes, err
+	}
+	if err := applyPGTextSearchConfigs(ctx, src, tgt); err != nil {
+		return notes, err
+	}
+	return notes, nil
+}
+
+func pgExtensionVersion(ctx context.Context, db *sql.DB, name string) (string, error) {
+	var v string
+	err := db.QueryRowContext(ctx, `SELECT extversion FROM pg_extension WHERE extname = $1`, name).Scan(&v)
+	if err == sql.ErrNoRows {
+		return "", nil
+	}
+	return strings.TrimSpace(v), err
+}
+
+func applyPGExtensions(ctx context.Context, src, tgt *sql.DB) ([]string, error) {
 	rows, err := src.QueryContext(ctx, `SELECT extname FROM pg_extension ORDER BY 1`)
 	if err != nil {
-		return fmt.Errorf("读取源库扩展失败: %w", err)
+		return nil, fmt.Errorf("读取源库扩展失败: %w", err)
 	}
 	defer rows.Close()
 	var names []string
 	for rows.Next() {
 		var n string
 		if err := rows.Scan(&n); err != nil {
-			return err
+			return nil, err
 		}
 		names = append(names, n)
 	}
 	if err := rows.Err(); err != nil {
-		return err
+		return nil, err
 	}
+	var notes []string
 	for _, ext := range filterPGExtensions(names) {
-		stmt := "CREATE EXTENSION IF NOT EXISTS " + quoteIdent("postgres", ext)
-		if _, err := tgt.ExecContext(ctx, stmt); err != nil {
-			return extensionInstallError(ext, stmt, err)
+		srcVer, err := pgExtensionVersion(ctx, src, ext)
+		if err != nil {
+			return notes, fmt.Errorf("读取源库扩展 %s 版本失败: %w", ext, err)
 		}
+		tgtBefore, err := pgExtensionVersion(ctx, tgt, ext)
+		if err != nil {
+			return notes, fmt.Errorf("读取目标库扩展 %s 版本失败: %w", ext, err)
+		}
+		create := "CREATE EXTENSION IF NOT EXISTS " + quoteIdent("postgres", ext)
+		if _, err := tgt.ExecContext(ctx, create); err != nil {
+			return notes, extensionInstallError(ext, create, err)
+		}
+		upd := "ALTER EXTENSION " + quoteIdent("postgres", ext) + " UPDATE"
+		if _, err := tgt.ExecContext(ctx, upd); err != nil {
+			tgtNow, _ := pgExtensionVersion(ctx, tgt, ext)
+			if strings.TrimSpace(tgtNow) == "" {
+				tgtNow = tgtBefore
+			}
+			return notes, extensionUpdateError(ext, srcVer, tgtNow, upd, err)
+		}
+		tgtAfter, err := pgExtensionVersion(ctx, tgt, ext)
+		if err != nil {
+			return notes, fmt.Errorf("读取目标库扩展 %s 版本失败: %w", ext, err)
+		}
+		notes = append(notes, extensionVersionNote(ext, srcVer, tgtBefore, tgtAfter))
 	}
-	return nil
+	return notes, nil
+}
+
+var reIndexUsing = regexp.MustCompile(`(?i)\bUSING\s+([A-Za-z_][A-Za-z0-9_]*)`)
+
+func indexAccessMethod(stmt string) string {
+	s := strings.TrimSpace(stmt)
+	upper := strings.ToUpper(s)
+	if !strings.HasPrefix(upper, "CREATE INDEX") && !strings.HasPrefix(upper, "CREATE UNIQUE INDEX") {
+		return ""
+	}
+	m := reIndexUsing.FindStringSubmatch(s)
+	if len(m) < 2 {
+		return ""
+	}
+	return m[1]
+}
+
+func builtinAccessMethod(am string) bool {
+	switch strings.ToLower(strings.TrimSpace(am)) {
+	case "btree", "hash", "gist", "spgist", "gin", "brin":
+		return true
+	default:
+		return false
+	}
+}
+
+func pgAccessMethodExists(ctx context.Context, db *sql.DB, am string) (bool, error) {
+	var n int
+	err := db.QueryRowContext(ctx, `SELECT 1 FROM pg_am WHERE amname = $1`, am).Scan(&n)
+	if err == sql.ErrNoRows {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+func hnswAccessMethodError(srcVer, tgtVer string) error {
+	return fmt.Errorf("目标库没有 hnsw 访问方法。源库 vector 版本 %s，目标库 vector 版本 %s。请在目标机安装 pgvector 0.5 及以上，执行 ALTER EXTENSION \"vector\" UPDATE 后重试。不要把该索引改成 ivfflat", extVersionLabel(srcVer), extVersionLabel(tgtVer))
+}
+
+func checkIndexAccessMethod(ctx context.Context, src, tgt *sql.DB, stmt string) error {
+	am := indexAccessMethod(stmt)
+	if am == "" || builtinAccessMethod(am) {
+		return nil
+	}
+	ok, err := pgAccessMethodExists(ctx, tgt, am)
+	if err != nil {
+		return fmt.Errorf("检查访问方法 %s 失败: %w", am, err)
+	}
+	if ok {
+		return nil
+	}
+	if strings.EqualFold(am, "hnsw") {
+		srcVer, _ := pgExtensionVersion(ctx, src, "vector")
+		tgtVer, _ := pgExtensionVersion(ctx, tgt, "vector")
+		return hnswAccessMethodError(srcVer, tgtVer)
+	}
+	return fmt.Errorf("目标库没有访问方法 %s，无法执行索引\nSQL: %s", am, strings.TrimSpace(stmt))
 }
 
 func pgSourceRelationError(found bool, relkind, schema, table string) error {

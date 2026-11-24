@@ -276,7 +276,11 @@ func (e *Engine) execute(ctx context.Context, t *store.MigrationTask, resume boo
 			if err != nil {
 				return err
 			}
-			if err := preparePGDatabase(ctx, pair.src, pair.tgt); err != nil {
+			notes, err := preparePGDatabase(ctx, pair.src, pair.tgt)
+			for _, note := range notes {
+				e.logf(t.ID, "INFO", "%s", note)
+			}
+			if err != nil {
 				return err
 			}
 		}

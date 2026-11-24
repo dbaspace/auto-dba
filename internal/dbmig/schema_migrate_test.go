@@ -160,6 +160,35 @@ func TestFilterExtensionsAndInstallError(t *testing.T) {
 	if !strings.Contains(err.Error(), "postgis") || !strings.Contains(err.Error(), "请在目标实例安装对应扩展包") {
 		t.Fatal(err)
 	}
+	up := extensionUpdateError("vector", "0.7.0", "0.4.2", `ALTER EXTENSION "vector" UPDATE`, errTest("no update path"))
+	if !strings.Contains(up.Error(), "0.7.0") || !strings.Contains(up.Error(), "0.4.2") || !strings.Contains(up.Error(), "pgvector 0.5") {
+		t.Fatal(up)
+	}
+	note := extensionVersionNote("vector", "0.7.0", "0.4.2", "0.7.0")
+	if note != "扩展 vector：源 0.7.0，目标升级前 0.4.2，升级后 0.7.0" {
+		t.Fatal(note)
+	}
+}
+
+func TestIndexAccessMethodAndHNSWError(t *testing.T) {
+	stmt := `CREATE INDEX idx_agent_knowledge_chunk_embedding ON "public"."tbl_agent_knowledge_chunk" USING hnsw (embedding vector_cosine_ops)`
+	if got := indexAccessMethod(stmt); got != "hnsw" {
+		t.Fatalf("am %q", got)
+	}
+	if got := indexAccessMethod(`CREATE INDEX questions_name_idx ON public.questions USING btree (name)`); got != "btree" {
+		t.Fatalf("btree %q", got)
+	}
+	if indexAccessMethod(`CREATE TABLE t (id int)`) != "" {
+		t.Fatal("table should not have an access method")
+	}
+	err := hnswAccessMethodError("0.7.0", "0.4.2")
+	msg := err.Error()
+	if !strings.Contains(msg, "hnsw") || !strings.Contains(msg, "0.7.0") || !strings.Contains(msg, "0.4.2") || !strings.Contains(msg, "pgvector 0.5") || !strings.Contains(msg, "ivfflat") {
+		t.Fatal(msg)
+	}
+	if !builtinAccessMethod("btree") || builtinAccessMethod("hnsw") {
+		t.Fatal("builtin classification")
+	}
 }
 
 type errTest string
