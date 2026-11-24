@@ -59,6 +59,7 @@ func (d *DB) migrate() error {
 			role_ids TEXT NOT NULL DEFAULT '[]',
 			tags TEXT NOT NULL DEFAULT '[]',
 			domains TEXT NOT NULL DEFAULT '[]',
+			query_timeout_sec INTEGER NOT NULL DEFAULT 0,
 			created_at TEXT NOT NULL,
 			updated_at TEXT NOT NULL,
 			UNIQUE(instance_id, db_name)
@@ -398,6 +399,7 @@ func (d *DB) ensureDatabaseMetaColumns() error {
 		{"role_ids", "TEXT NOT NULL DEFAULT '[]'"},
 		{"tags", "TEXT NOT NULL DEFAULT '[]'"},
 		{"domains", "TEXT NOT NULL DEFAULT '[]'"},
+		{"query_timeout_sec", "INTEGER NOT NULL DEFAULT 0"},
 	} {
 		var n int
 		err := d.db.QueryRow(`
@@ -416,7 +418,14 @@ func (d *DB) ensureDatabaseMetaColumns() error {
 	if _, err := d.db.Exec(`CREATE INDEX IF NOT EXISTS idx_databases_tenant ON tbl_databases(tenant_id)`); err != nil {
 		return err
 	}
+	if err := d.ensureDatabaseQueryTimeoutColumn(); err != nil {
+		return err
+	}
 	return d.ensureConnectorsTable()
+}
+
+func (d *DB) ensureDatabaseQueryTimeoutColumn() error {
+	return d.ensureColumnIfMissing("tbl_databases", "query_timeout_sec", "INTEGER NOT NULL DEFAULT 0")
 }
 
 func (d *DB) ensureConnectorsTable() error {

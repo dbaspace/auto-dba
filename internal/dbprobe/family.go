@@ -32,6 +32,16 @@ func ForcePATReadOnlySession(dbType string) bool {
 	}
 }
 
+// SupportsStatementTimeout 这些引擎可以在读查询前设置库端语句超时。
+func SupportsStatementTimeout(dbType string) bool {
+	switch family(dbType) {
+	case "postgres", "mysql", "clickhouse":
+		return true
+	default:
+		return false
+	}
+}
+
 func family(dbType string) string {
 	switch normType(dbType) {
 	case "postgres", "cockroachdb":

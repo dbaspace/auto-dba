@@ -9,8 +9,35 @@ import (
 	"github.com/google/uuid"
 )
 
-const databaseCols = `id, COALESCE(tenant_id,''), instance_id, db_name, approvers, visibility, access_users, role_ids, tags, domains, created_at, updated_at`
-const databaseInsertCols = `id, instance_id, db_name, approvers, visibility, access_users, role_ids, tags, domains, created_at, updated_at`
+const (
+	DefaultDatabaseQueryTimeoutSec = 5
+	MaxDatabaseQueryTimeoutSec     = 120
+)
+
+const databaseCols = `id, COALESCE(tenant_id,''), instance_id, db_name, approvers, visibility, access_users, role_ids, tags, domains, query_timeout_sec, created_at, updated_at`
+const databaseInsertCols = `id, instance_id, db_name, approvers, visibility, access_users, role_ids, tags, domains, query_timeout_sec, created_at, updated_at`
+
+// EffectiveQueryTimeout 未填或小于等于 0 时按 5 秒，超过 120 秒按 120 秒。
+func (it *Database) EffectiveQueryTimeout() time.Duration {
+	sec := DefaultDatabaseQueryTimeoutSec
+	if it != nil && it.QueryTimeoutSec > 0 {
+		sec = it.QueryTimeoutSec
+	}
+	if sec > MaxDatabaseQueryTimeoutSec {
+		sec = MaxDatabaseQueryTimeoutSec
+	}
+	if sec < 1 {
+		sec = DefaultDatabaseQueryTimeoutSec
+	}
+	return time.Duration(sec) * time.Second
+}
+
+func validateDatabaseQueryTimeout(sec int) error {
+	if sec < 0 {
+		return errors.New("读查询超时不能为负数")
+	}
+	return nil
+}
 
 func normalizeDatabase(it *Database) {
 	if it.Approvers == nil {
@@ -34,7 +61,7 @@ func scanDatabase(scanner interface {
 	var it Database
 	var approvers, visibility, accessUsers, roleIDs, tags, domains sql.NullString
 	if err := scanner.Scan(
-		&it.ID, &it.TenantID, &it.InstanceID, &it.DBName, &approvers, &visibility, &accessUsers, &roleIDs, &tags, &domains, &it.CreatedAt, &it.UpdatedAt,
+		&it.ID, &it.TenantID, &it.InstanceID, &it.DBName, &approvers, &visibility, &accessUsers, &roleIDs, &tags, &domains, &it.QueryTimeoutSec, &it.CreatedAt, &it.UpdatedAt,
 	); err != nil {
 		return nil, err
 	}
@@ -466,10 +493,13 @@ func (d *DB) CreateDatabase(it *Database) error {
 	}
 	it.CreatedAt, it.UpdatedAt = now, now
 	normalizeDatabase(it)
+	if err := validateDatabaseQueryTimeout(it.QueryTimeoutSec); err != nil {
+		return err
+	}
 	_, err := d.Exec(
-		`INSERT INTO tbl_databases(`+databaseInsertCols+`) VALUES(?,?,?,?,?,?,?,?,?,?,?)`,
+		`INSERT INTO tbl_databases(`+databaseInsertCols+`) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)`,
 		it.ID, it.InstanceID, it.DBName, encodeJSON(it.Approvers), it.Visibility,
-		encodeJSON(it.AccessUsers), encodeJSON(it.RoleIDs), encodeJSON(it.Tags), encodeJSON(it.Domains), it.CreatedAt, it.UpdatedAt,
+		encodeJSON(it.AccessUsers), encodeJSON(it.RoleIDs), encodeJSON(it.Tags), encodeJSON(it.Domains), it.QueryTimeoutSec, it.CreatedAt, it.UpdatedAt,
 	)
 	if err != nil {
 		return err
@@ -483,9 +513,12 @@ func (d *DB) CreateDatabase(it *Database) error {
 func (d *DB) UpdateDatabase(it *Database) error {
 	it.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
 	normalizeDatabase(it)
+	if err := validateDatabaseQueryTimeout(it.QueryTimeoutSec); err != nil {
+		return err
+	}
 	_, err := d.Exec(
-		`UPDATE tbl_databases SET db_name=?, approvers=?, visibility=?, access_users=?, role_ids=?, tags=?, domains=?, updated_at=? WHERE id=?`,
-		it.DBName, encodeJSON(it.Approvers), it.Visibility, encodeJSON(it.AccessUsers), encodeJSON(it.RoleIDs), encodeJSON(it.Tags), encodeJSON(it.Domains), it.UpdatedAt, it.ID,
+		`UPDATE tbl_databases SET db_name=?, approvers=?, visibility=?, access_users=?, role_ids=?, tags=?, domains=?, query_timeout_sec=?, updated_at=? WHERE id=?`,
+		it.DBName, encodeJSON(it.Approvers), it.Visibility, encodeJSON(it.AccessUsers), encodeJSON(it.RoleIDs), encodeJSON(it.Tags), encodeJSON(it.Domains), it.QueryTimeoutSec, it.UpdatedAt, it.ID,
 	)
 	if err == nil {
 		d.MaybeSnapshotDatabase(it, "")

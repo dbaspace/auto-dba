@@ -112,20 +112,21 @@ type Instance struct {
 }
 
 type Database struct {
-	ID           string   `json:"id"`
-	TenantID     string   `json:"tenant_id,omitempty"`
-	TenantName   string   `json:"tenant_name,omitempty"`
-	InstanceID   string   `json:"instance_id"`
-	InstanceName string   `json:"instance_name,omitempty"`
-	DBName       string   `json:"db_name"`
-	Domains      []string `json:"domains"`
-	Approvers    []string `json:"approvers"`
-	Visibility   string   `json:"visibility"`
-	AccessUsers  []string `json:"access_users"`
-	RoleIDs      []string `json:"role_ids"`
-	Tags         []string `json:"tags"`
-	CreatedAt    string   `json:"created_at"`
-	UpdatedAt    string   `json:"updated_at"`
+	ID              string   `json:"id"`
+	TenantID        string   `json:"tenant_id,omitempty"`
+	TenantName      string   `json:"tenant_name,omitempty"`
+	InstanceID      string   `json:"instance_id"`
+	InstanceName    string   `json:"instance_name,omitempty"`
+	DBName          string   `json:"db_name"`
+	Domains         []string `json:"domains"`
+	Approvers       []string `json:"approvers"`
+	Visibility      string   `json:"visibility"`
+	AccessUsers     []string `json:"access_users"`
+	RoleIDs         []string `json:"role_ids"`
+	Tags            []string `json:"tags"`
+	QueryTimeoutSec int      `json:"query_timeout_sec"`
+	CreatedAt       string   `json:"created_at"`
+	UpdatedAt       string   `json:"updated_at"`
 }
 
 type GlobalArg struct {

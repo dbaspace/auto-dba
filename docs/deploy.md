@@ -27,13 +27,13 @@ KeePlus（进程 `auto-dba`）支持多种打包方式。**构建在有 Node 18+
 
 一体包与后端包解压后工作目录须为**包根**（存在 `deploy/node-agent/bin/node-agent`、`deploy/sql-agent/bin/sql-agent` 等），集群部署和 SQL 执行器 SSH 下发无需再本机构建。
 
-可选环境变量：`GOOS` `GOARCH`（默认 `linux`/`amd64`）、`STAMP`（默认时间戳；发版用 `STAMP=v1.12.171`）、`IMAGE_TAG`、`SKIP_PNPM_INSTALL=1`（已有 `node_modules` 时）。
+可选环境变量：`GOOS` `GOARCH`（默认 `linux`/`amd64`）、`STAMP`（默认时间戳；发版用 `STAMP=v1.12.172`）、`IMAGE_TAG`、`SKIP_PNPM_INSTALL=1`（已有 `node_modules` 时）。
 
 ```bash
-STAMP=v1.12.171 ./scripts/pack_release.sh all
-STAMP=v1.12.171 ./scripts/pack_release.sh backend
-STAMP=v1.12.171 ./scripts/pack_release.sh frontend
-IMAGE_TAG=auto-dba:v1.12.171 ./scripts/pack_release.sh docker
+STAMP=v1.12.172 ./scripts/pack_release.sh all
+STAMP=v1.12.172 ./scripts/pack_release.sh backend
+STAMP=v1.12.172 ./scripts/pack_release.sh frontend
+IMAGE_TAG=auto-dba:v1.12.172 ./scripts/pack_release.sh docker
 ```
 
 ## 发布到 GitHub Release（固定流程）
@@ -46,13 +46,13 @@ IMAGE_TAG=auto-dba:v1.12.171 ./scripts/pack_release.sh docker
 # 已 push 的提交 + 写好 docs/changelog-vX.Y.Z.md 后：
 
 # 推荐：打包 + 打 tag + 创建 Release（一体包）
-PACK=1 ./scripts/publish_github_release.sh v1.12.171
+PACK=1 ./scripts/publish_github_release.sh v1.12.172
 
-# 已有 dist/*-v1.12.171.tgz 时只发版
-./scripts/publish_github_release.sh v1.12.171
+# 已有 dist/*-v1.12.172.tgz 时只发版
+./scripts/publish_github_release.sh v1.12.172
 
 # 发版前顺带删若干旧 Release（不删受仓库 Rules 保护的 tag）
-DELETE_RELEASES='v2.3.6 v2.3.7' PACK=1 ./scripts/publish_github_release.sh v1.12.171
+DELETE_RELEASES='v2.3.6 v2.3.7' PACK=1 ./scripts/publish_github_release.sh v1.12.172
 ```
 
 前提：本机能 `git push origin HEAD`；已安装 `gh`。若 Keychain 无凭据，先手动 push 一次或导出 `GH_TOKEN=...`。
@@ -61,7 +61,8 @@ DELETE_RELEASES='v2.3.6 v2.3.7' PACK=1 ./scripts/publish_github_release.sh v1.12
 
 | 版本 | 要点 |
 |------|------|
-| [v1.12.171](changelog-v1.12.171.md) | **当前推荐**。PAT 查询拒绝跨库，并按用户限制同时查询数和语句超时 |
+| [v1.12.172](changelog-v1.12.172.md) | **当前推荐**。登记库可设置读查询超时，未填默认 5 秒 |
+| [v1.12.171](changelog-v1.12.171.md) | PAT 查询拒绝跨库，并按用户限制同时查询数和语句超时 |
 | [v1.12.170](changelog-v1.12.170.md) | 查询选中不再重影，字段提示只取当前语句；迁移忽略 NOT VALID，单表失败可继续，旧版 pgvector 跳过 HNSW，目标表已存在需确认后删除再导入 |
 | [v1.12.169](changelog-v1.12.169.md) | 账号域名对齐已登记库；结构迁移升级扩展并提前发现缺失的 HNSW；查询搜索库改为防抖和虚拟滚动 |
 | [v1.12.168](changelog-v1.12.168.md) | 查询快速切换补全实例标识并去掉当前项；登记库选择实例时显示实例名和环境 |

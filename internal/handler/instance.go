@@ -1816,6 +1816,10 @@ func (h *DatabaseHandler) Create(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"message": "instance_id 与 db_name 必填"})
 		return
 	}
+	if it.QueryTimeoutSec < 0 {
+		c.JSON(http.StatusBadRequest, gin.H{"message": "读查询超时不能为负数"})
+		return
+	}
 	inst, err := resolveInstanceInTenant(h.Store, c, it.InstanceID)
 	if err != nil || inst == nil {
 		c.JSON(http.StatusBadRequest, gin.H{"message": "实例未登记，请先在配置中创建实例"})
@@ -1845,14 +1849,15 @@ func (h *DatabaseHandler) Create(c *gin.Context) {
 
 func (h *DatabaseHandler) CreateBatch(c *gin.Context) {
 	var req struct {
-		InstanceID  string   `json:"instance_id"`
-		DBNames     []string `json:"db_names"`
-		Approvers   []string `json:"approvers"`
-		Visibility  string   `json:"visibility"`
-		AccessUsers []string `json:"access_users"`
-		RoleIDs     []string `json:"role_ids"`
-		Tags        []string `json:"tags"`
-		Domains     []string `json:"domains"`
+		InstanceID      string   `json:"instance_id"`
+		DBNames         []string `json:"db_names"`
+		Approvers       []string `json:"approvers"`
+		Visibility      string   `json:"visibility"`
+		AccessUsers     []string `json:"access_users"`
+		RoleIDs         []string `json:"role_ids"`
+		Tags            []string `json:"tags"`
+		Domains         []string `json:"domains"`
+		QueryTimeoutSec int      `json:"query_timeout_sec"`
 	}
 	if err := c.ShouldBindJSON(&req); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"message": err.Error()})
@@ -1860,6 +1865,10 @@ func (h *DatabaseHandler) CreateBatch(c *gin.Context) {
 	}
 	if strings.TrimSpace(req.InstanceID) == "" || len(req.DBNames) == 0 {
 		c.JSON(http.StatusBadRequest, gin.H{"message": "instance_id 与 db_names 必填"})
+		return
+	}
+	if req.QueryTimeoutSec < 0 {
+		c.JSON(http.StatusBadRequest, gin.H{"message": "读查询超时不能为负数"})
 		return
 	}
 	inst, err := resolveInstanceInTenant(h.Store, c, req.InstanceID)
@@ -1881,14 +1890,15 @@ func (h *DatabaseHandler) CreateBatch(c *gin.Context) {
 		return
 	}
 	created, skipped, err := h.Store.CreateDatabases(&store.Database{
-		TenantID:    tid,
-		InstanceID:  req.InstanceID,
-		Approvers:   req.Approvers,
-		Visibility:  req.Visibility,
-		AccessUsers: req.AccessUsers,
-		RoleIDs:     req.RoleIDs,
-		Tags:        req.Tags,
-		Domains:     bound,
+		TenantID:        tid,
+		InstanceID:      req.InstanceID,
+		Approvers:       req.Approvers,
+		Visibility:      req.Visibility,
+		AccessUsers:     req.AccessUsers,
+		RoleIDs:         req.RoleIDs,
+		Tags:            req.Tags,
+		Domains:         bound,
+		QueryTimeoutSec: req.QueryTimeoutSec,
 	}, req.DBNames)
 	if err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"message": "创建失败: " + err.Error()})
@@ -1922,6 +1932,10 @@ func (h *DatabaseHandler) Update(c *gin.Context) {
 	it.InstanceID = exist.InstanceID
 	if it.DBName == "" {
 		it.DBName = exist.DBName
+	}
+	if it.QueryTimeoutSec < 0 {
+		c.JSON(http.StatusBadRequest, gin.H{"message": "读查询超时不能为负数"})
+		return
 	}
 	inst, err := resolveParentInstance(h.Store, c, exist)
 	if err != nil || inst == nil {

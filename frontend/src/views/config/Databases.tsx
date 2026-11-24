@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useState } from 'react'
-import { Alert, Button, Checkbox, Dropdown, Input, Modal, Pagination, Popover, Radio, Select, Space, Tabs, Tag, message } from 'antd'
+import { Alert, Button, Checkbox, Dropdown, Input, InputNumber, Modal, Pagination, Popover, Radio, Select, Space, Tabs, Tag, message } from 'antd'
 import { SettingOutlined } from '@ant-design/icons'
 import type { ColumnsType } from 'antd/es/table'
 import ResponsiveTable from '../../components/ResponsiveTable'
@@ -54,6 +54,7 @@ interface DatabaseRow {
   access_users?: string[]
   role_ids?: string[]
   approvers?: string[]
+  query_timeout_sec?: number
 }
 
 const OTHER = '__other__'
@@ -77,7 +78,13 @@ function parseInstanceTypes(raw: string): TypeOption[] {
 }
 
 function emptyMeta(): Partial<DatabaseRow> {
-  return { visibility: 'global', access_users: [], role_ids: [], tags: [], domains: [] }
+  return { visibility: 'global', access_users: [], role_ids: [], tags: [], domains: [], query_timeout_sec: 0 }
+}
+
+function normalizeQueryTimeout(v: unknown): number {
+  const n = typeof v === 'number' ? v : Number(v)
+  if (!Number.isFinite(n) || n <= 0) return 0
+  return Math.min(120, Math.floor(n))
 }
 
 function defaultApprovers(inst?: InstanceRow): string[] {
@@ -129,11 +136,14 @@ function resolveRowDomains(row: DatabaseRow, inst?: InstanceRow): string[] {
 }
 
 const COLUMN_STORAGE_KEY = 'auto-dba-databases-visible-columns'
+const COLUMN_REV_KEY = 'auto-dba-databases-column-rev'
+const COLUMN_REV = '2'
 const FIXED_COLUMNS = new Set(['db_name', 'actions'])
 const COLUMN_OPTIONS: { key: string; label: string; auditOnly?: boolean }[] = [
   { key: 'env', label: '环境' },
   { key: 'domains', label: '绑定域名' },
   { key: 'db_name', label: '库名' },
+  { key: 'query_timeout', label: '读查询超时' },
   { key: 'tenant', label: '所属租户', auditOnly: true },
   { key: 'tags', label: '标签' },
   { key: 'visibility', label: '范围' },
@@ -148,11 +158,24 @@ const DEFAULT_COLUMNS = COLUMN_OPTIONS.map((c) => c.key)
 function loadVisibleColumns(): string[] {
   try {
     const arr = JSON.parse(localStorage.getItem(COLUMN_STORAGE_KEY) || 'null')
+    const rev = localStorage.getItem(COLUMN_REV_KEY)
     if (Array.isArray(arr)) {
       const known = new Set(DEFAULT_COLUMNS)
       const keys = arr.map(String).filter((k) => known.has(k))
-      return [...new Set([...keys, ...FIXED_COLUMNS])]
+      const next = [...new Set([...keys, ...FIXED_COLUMNS])]
+      if (rev !== COLUMN_REV && !next.includes('query_timeout')) {
+        const at = next.indexOf('db_name')
+        next.splice(at >= 0 ? at + 1 : next.length, 0, 'query_timeout')
+        localStorage.setItem(COLUMN_STORAGE_KEY, JSON.stringify(next))
+      }
+      if (rev !== COLUMN_REV) localStorage.setItem(COLUMN_REV_KEY, COLUMN_REV)
+      return next
     }
+  } catch {
+    /* ignore */
+  }
+  try {
+    localStorage.setItem(COLUMN_REV_KEY, COLUMN_REV)
   } catch {
     /* ignore */
   }
@@ -564,7 +587,7 @@ export default function Databases() {
       ? (form.access_users || []).map((s) => String(s).trim()).filter(Boolean)
       : []
     const role_ids = visibility === 'private' ? [...(form.role_ids || [])] : []
-    return { approvers, visibility, access_users, role_ids, tags, domains }
+    return { approvers, visibility, access_users, role_ids, tags, domains, query_timeout_sec: normalizeQueryTimeout(form.query_timeout_sec) }
   }
 
   async function save() {
@@ -1382,6 +1405,15 @@ export default function Databases() {
               },
             },
             { key: 'db_name', title: '库名', dataIndex: 'db_name', width: 140, ellipsis: true },
+            {
+              key: 'query_timeout',
+              title: '读查询超时',
+              width: 120,
+              render: (_, row) => {
+                const sec = normalizeQueryTimeout(row.query_timeout_sec)
+                return sec > 0 ? `${sec} 秒` : '默认 5 秒'
+              },
+            },
             ...(impersonating
               ? [
                   {
@@ -1695,6 +1727,20 @@ export default function Databases() {
               </div>
             </div>
           )}
+          <div className="fi">
+            <label>读查询超时(秒)</label>
+            <div className="fi-body">
+              <InputNumber
+                style={{ width: '100%' }}
+                min={0}
+                max={120}
+                precision={0}
+                value={form.query_timeout_sec ?? 0}
+                onChange={(v) => setForm((f) => ({ ...f, query_timeout_sec: v == null ? 0 : Number(v) }))}
+              />
+              <div className="type-hint">0 表示默认 5 秒，最大 120 秒。只作用于平台查询窗口的读查询。</div>
+            </div>
+          </div>
           <div className="fi">
             <label>标签</label>
             <div className="fi-body">

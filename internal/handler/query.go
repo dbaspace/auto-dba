@@ -24,6 +24,16 @@ var (
 
 const maxQueryStatements = 3
 
+// browserQueryDeadline 按登记库的读查询超时停语句。不支持库端超时的引擎仍用原来的 25 秒接口等待。
+// PAT 不走这里，仍用该用户授权上的语句超时。
+func browserQueryDeadline(rec *store.Database, dbType string) (stmt, wait time.Duration, ok bool) {
+	if !dbprobe.SupportsStatementTimeout(dbType) {
+		return 0, 25 * time.Second, false
+	}
+	stmt = rec.EffectiveQueryTimeout()
+	return stmt, stmt + 5*time.Second, true
+}
+
 func (h *DatabaseHandler) resolveVisibleDB(c *gin.Context, id string) (*store.Database, *store.Instance, string, error) {
 	var rec *store.Database
 	var err error
@@ -241,8 +251,14 @@ func (h *DatabaseHandler) Query(c *gin.Context) {
 		stmtTimeout := grant.EffectiveQueryTimeout()
 		qctx = dbprobe.WithStatementTimeout(qctx, stmtTimeout)
 		wait = stmtTimeout + 5*time.Second
-	} else if h.Store != nil && h.Store.HardenReadOnlySession() {
-		qctx = dbprobe.WithReadOnlySession(qctx)
+	} else {
+		if h.Store != nil && h.Store.HardenReadOnlySession() {
+			qctx = dbprobe.WithReadOnlySession(qctx)
+		}
+		if stmt, next, ok := browserQueryDeadline(rec, inst.DBType); ok {
+			qctx = dbprobe.WithStatementTimeout(qctx, stmt)
+			wait = next
+		}
 	}
 	ctx, cancel := context.WithTimeout(qctx, wait)
 	defer cancel()
