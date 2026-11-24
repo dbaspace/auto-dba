@@ -3,6 +3,7 @@ package dbmig
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"log"
 	"strings"
@@ -54,6 +55,9 @@ func (e *Engine) start(taskID string, resume bool) error {
 	}
 	if active >= limit {
 		return fmt.Errorf("当前租户同时执行的迁移任务已达上限 %d", limit)
+	}
+	if resume && !hasContinuableMigrationObjects(t.Objects) {
+		return fmt.Errorf("没有待迁移的表")
 	}
 	t.Status = store.StatusPreChecking
 	if err := e.Store.UpdateMigration(t); err != nil {
@@ -305,7 +309,7 @@ func (e *Engine) execute(ctx context.Context, t *store.MigrationTask, resume boo
 
 	for i := range objs {
 		o := &objs[i]
-		if resume && o.Status == store.StatusCompleted {
+		if resume && skipOnContinue(o.Status) {
 			continue
 		}
 		if err := workCtx.Err(); err != nil {
@@ -316,16 +320,36 @@ func (e *Engine) execute(ctx context.Context, t *store.MigrationTask, resume boo
 		go func(o *store.MigrationObject) {
 			defer wg.Done()
 			defer func() { <-sem }()
+			stopTable := func(err error, wrap string) {
+				if migrationInterrupted(err, ctx) {
+					o.Status = store.StatusPending
+					o.ErrorMessage = e.objectStopMessage(t.ID)
+					_ = e.Store.UpdateMigrationObject(o)
+					return
+				}
+				o.Status = store.StatusFailed
+				o.ErrorMessage = err.Error()
+				if errors.Is(err, context.DeadlineExceeded) && !strings.Contains(o.ErrorMessage, "单表超时") {
+					o.ErrorMessage = "单表超时: " + o.ErrorMessage
+				}
+				_ = e.Store.UpdateMigrationObject(o)
+				if wrap == "" {
+					setErr(err)
+					return
+				}
+				setErr(fmt.Errorf("%s: %w", wrap, err))
+			}
 			if workCtx.Err() != nil {
+				if o.Status == store.StatusRunning {
+					o.Status = store.StatusPending
+					o.ErrorMessage = e.objectStopMessage(t.ID)
+					_ = e.Store.UpdateMigrationObject(o)
+				}
 				return
 			}
 			pair, err := getPair(o.SourceDB, firstNonEmpty(o.TargetDB, o.SourceDB))
 			if err != nil {
-				o.Status = store.StatusFailed
-				o.ErrorMessage = err.Error()
-				_ = e.Store.UpdateMigrationObject(o)
-				setErr(err)
-				cancelWork()
+				stopTable(err, "")
 				return
 			}
 
@@ -341,20 +365,17 @@ func (e *Engine) execute(ctx context.Context, t *store.MigrationTask, resume boo
 				var err error
 				deferred, err = applySchema(tableCtx, engine, pair.src, pair.tgt, o, t.ConflictStrategy, pairsNames)
 				if err != nil {
-					o.Status = store.StatusFailed
-					o.ErrorMessage = err.Error()
-					_ = e.Store.UpdateMigrationObject(o)
-					setErr(fmt.Errorf("结构迁移 %s: %w", o.SourceTable, err))
-					cancelWork()
+					stopTable(err, "结构迁移 "+o.SourceTable)
 					return
+				}
+				if deferred != nil {
+					for _, w := range deferred.Warnings {
+						e.logf(t.ID, "WARN", "%s", w)
+					}
 				}
 			} else if t.MigrationMode == "full_data" && t.ConflictStrategy == "truncate" && o.CompletedRows == 0 {
 				if err := truncateTable(tableCtx, pair.tgt, engine, o); err != nil {
-					o.Status = store.StatusFailed
-					o.ErrorMessage = err.Error()
-					_ = e.Store.UpdateMigrationObject(o)
-					setErr(err)
-					cancelWork()
+					stopTable(err, "")
 					return
 				}
 			}
@@ -378,11 +399,7 @@ func (e *Engine) execute(ctx context.Context, t *store.MigrationTask, resume boo
 					return tableCtx.Err()
 				})
 				if err != nil {
-					o.Status = store.StatusFailed
-					o.ErrorMessage = err.Error()
-					_ = e.Store.UpdateMigrationObject(o)
-					setErr(fmt.Errorf("数据迁移 %s: %w", o.SourceTable, err))
-					cancelWork()
+					stopTable(err, "数据迁移 "+o.SourceTable)
 					return
 				}
 				progressMu.Lock()
@@ -394,37 +411,21 @@ func (e *Engine) execute(ctx context.Context, t *store.MigrationTask, resume boo
 					ts := firstNonEmpty(o.TargetSchema, ss)
 					seqCols, serr := listSequenceColumns(tableCtx, pair.src, ss, o.SourceTable)
 					if serr != nil {
-						o.Status = store.StatusFailed
-						o.ErrorMessage = serr.Error()
-						_ = e.Store.UpdateMigrationObject(o)
-						setErr(fmt.Errorf("序列收集 %s: %w", o.SourceTable, serr))
-						cancelWork()
+						stopTable(serr, "序列收集 "+o.SourceTable)
 						return
 					}
 					if err := syncPGSequencesAfterData(tableCtx, pair.tgt, ts, o.TargetTable, seqCols); err != nil {
-						o.Status = store.StatusFailed
-						o.ErrorMessage = err.Error()
-						_ = e.Store.UpdateMigrationObject(o)
-						setErr(fmt.Errorf("序列同步 %s: %w", o.SourceTable, err))
-						cancelWork()
+						stopTable(err, "序列同步 "+o.SourceTable)
 						return
 					}
 				} else if err := syncMySQLAutoIncrement(tableCtx, pair.tgt, o.TargetTable); err != nil {
-					o.Status = store.StatusFailed
-					o.ErrorMessage = err.Error()
-					_ = e.Store.UpdateMigrationObject(o)
-					setErr(fmt.Errorf("更新 AUTO_INCREMENT %s: %w", o.SourceTable, err))
-					cancelWork()
+					stopTable(err, "更新 AUTO_INCREMENT "+o.SourceTable)
 					return
 				}
 			} else if engine == "postgres" && deferred != nil && deferred.Created {
 				ts := firstNonEmpty(o.TargetSchema, firstNonEmpty(o.SourceSchema, "public"))
 				if err := syncPGSequencesFromSource(tableCtx, pair.tgt, retargetSeqSync(deferred.SeqSyncs, ts, o.TargetTable)); err != nil {
-					o.Status = store.StatusFailed
-					o.ErrorMessage = err.Error()
-					_ = e.Store.UpdateMigrationObject(o)
-					setErr(fmt.Errorf("序列同步 %s: %w", o.SourceTable, err))
-					cancelWork()
+					stopTable(err, "序列同步 "+o.SourceTable)
 					return
 				}
 			}
@@ -450,8 +451,14 @@ func (e *Engine) execute(ctx context.Context, t *store.MigrationTask, resume boo
 		}(o)
 	}
 	wg.Wait()
-	if firstErr != nil {
-		return firstErr
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	if failedN, doneN := migrationObjectCounts(objs); failedN > 0 {
+		if firstErr != nil {
+			return fmt.Errorf("%d 张表失败，%d 张已完成。%w", failedN, doneN, firstErr)
+		}
+		return fmt.Errorf("%d 张表失败，%d 张已完成", failedN, doneN)
 	}
 	if err := workCtx.Err(); err != nil {
 		return err
@@ -622,4 +629,49 @@ func BuildObjectsFromSels(engine string, items []ObjectSel) []store.MigrationObj
 		})
 	}
 	return out
+}
+
+func skipOnContinue(status string) bool {
+	return status == store.StatusCompleted || status == store.StatusFailed
+}
+
+func hasContinuableMigrationObjects(objs []store.MigrationObject) bool {
+	for _, o := range objs {
+		if !skipOnContinue(o.Status) {
+			return true
+		}
+	}
+	return false
+}
+
+func migrationObjectCounts(objs []store.MigrationObject) (failedN, doneN int) {
+	for _, o := range objs {
+		switch o.Status {
+		case store.StatusFailed:
+			failedN++
+		case store.StatusCompleted:
+			doneN++
+		}
+	}
+	return failedN, doneN
+}
+
+func migrationInterrupted(err error, taskCtx context.Context) bool {
+	if err == nil || errors.Is(err, context.DeadlineExceeded) {
+		return false
+	}
+	if errors.Is(err, context.Canceled) {
+		return true
+	}
+	return taskCtx != nil && taskCtx.Err() != nil && errors.Is(err, taskCtx.Err())
+}
+
+func (e *Engine) objectStopMessage(taskID string) string {
+	e.mu.Lock()
+	paused := e.paused[taskID]
+	e.mu.Unlock()
+	if paused {
+		return "已暂停"
+	}
+	return "任务已取消"
 }

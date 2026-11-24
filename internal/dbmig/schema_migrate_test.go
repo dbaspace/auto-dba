@@ -186,6 +186,20 @@ func TestIndexAccessMethodAndHNSWError(t *testing.T) {
 	if !strings.Contains(msg, "hnsw") || !strings.Contains(msg, "0.7.0") || !strings.Contains(msg, "0.4.2") || !strings.Contains(msg, "pgvector 0.5") || !strings.Contains(msg, "ivfflat") {
 		t.Fatal(msg)
 	}
+	skip, skipErr := missingAccessMethodAction("hnsw", "0.8.1", "0.4.2", false, stmt)
+	if skipErr != nil || !strings.Contains(skip, "跳过索引") || !strings.Contains(skip, "0.8.1") || !strings.Contains(skip, "0.4.2") {
+		t.Fatalf("older vector should skip hnsw, skip=%q err=%v", skip, skipErr)
+	}
+	if _, err := missingAccessMethodAction("hnsw", "0.8.1", "0.8.1", false, stmt); err == nil {
+		t.Fatal("same version without hnsw should still fail")
+	}
+	skip, skipErr = missingAccessMethodAction("hnsw", "0.8.1", "0.4.2", true, stmt)
+	if skip != "" || skipErr != nil {
+		t.Fatalf("existing access method should keep the index, skip=%q err=%v", skip, skipErr)
+	}
+	if extVersionLess("0.8.1", "0.4.2") || !extVersionLess("0.4.2", "0.8.1") || extVersionLess("0.8.1", "0.8.1") {
+		t.Fatal("version compare")
+	}
 	if !builtinAccessMethod("btree") || builtinAccessMethod("hnsw") {
 		t.Fatal("builtin classification")
 	}

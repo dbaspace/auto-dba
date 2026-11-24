@@ -863,7 +863,7 @@ func (h *MigrationHandler) Retry(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"message": "迁移任务须审批通过后才能执行"})
 		return
 	}
-	if err := h.engine().Start(t.ID); err != nil {
+	if err := h.engine().Resume(t.ID); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"message": err.Error()})
 		return
 	}

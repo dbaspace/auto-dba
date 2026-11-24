@@ -18,6 +18,7 @@ type schemaDeferred struct {
 	FKs      []string
 	Triggers []string
 	SeqSyncs []pgSeqSync
+	Warnings []string
 }
 
 type pgSeqSync struct {
@@ -272,24 +273,88 @@ func hnswAccessMethodError(srcVer, tgtVer string) error {
 	return fmt.Errorf("目标库没有 hnsw 访问方法。源库 vector 版本 %s，目标库 vector 版本 %s。请在目标机安装 pgvector 0.5 及以上，执行 ALTER EXTENSION \"vector\" UPDATE 后重试。不要把该索引改成 ivfflat", extVersionLabel(srcVer), extVersionLabel(tgtVer))
 }
 
-func checkIndexAccessMethod(ctx context.Context, src, tgt *sql.DB, stmt string) error {
+func checkIndexAccessMethod(ctx context.Context, src, tgt *sql.DB, stmt string) (string, error) {
 	am := indexAccessMethod(stmt)
 	if am == "" || builtinAccessMethod(am) {
-		return nil
+		return "", nil
 	}
 	ok, err := pgAccessMethodExists(ctx, tgt, am)
 	if err != nil {
-		return fmt.Errorf("检查访问方法 %s 失败: %w", am, err)
+		return "", fmt.Errorf("检查访问方法 %s 失败: %w", am, err)
 	}
-	if ok {
-		return nil
+	srcVer, tgtVer := "", ""
+	if strings.EqualFold(am, "hnsw") {
+		srcVer, _ = pgExtensionVersion(ctx, src, "vector")
+		tgtVer, _ = pgExtensionVersion(ctx, tgt, "vector")
+	}
+	return missingAccessMethodAction(am, srcVer, tgtVer, ok, stmt)
+}
+
+func missingAccessMethodAction(am, srcVer, tgtVer string, exists bool, stmt string) (string, error) {
+	if exists || am == "" || builtinAccessMethod(am) {
+		return "", nil
+	}
+	if strings.EqualFold(am, "hnsw") && extVersionLess(tgtVer, srcVer) {
+		return fmt.Sprintf("跳过索引：目标库没有 hnsw。源库 vector 版本 %s，目标库 vector 版本 %s。安装 pgvector 0.5 及以上并执行 ALTER EXTENSION \"vector\" UPDATE 后可补建", extVersionLabel(srcVer), extVersionLabel(tgtVer)), nil
 	}
 	if strings.EqualFold(am, "hnsw") {
-		srcVer, _ := pgExtensionVersion(ctx, src, "vector")
-		tgtVer, _ := pgExtensionVersion(ctx, tgt, "vector")
-		return hnswAccessMethodError(srcVer, tgtVer)
+		return "", hnswAccessMethodError(srcVer, tgtVer)
 	}
-	return fmt.Errorf("目标库没有访问方法 %s，无法执行索引\nSQL: %s", am, strings.TrimSpace(stmt))
+	return "", fmt.Errorf("目标库没有访问方法 %s，无法执行索引\nSQL: %s", am, strings.TrimSpace(stmt))
+}
+
+func extVersionLess(a, b string) bool {
+	ap := extVersionParts(a)
+	bp := extVersionParts(b)
+	if ap == nil || bp == nil {
+		return false
+	}
+	n := len(ap)
+	if len(bp) > n {
+		n = len(bp)
+	}
+	for i := 0; i < n; i++ {
+		av, bv := 0, 0
+		if i < len(ap) {
+			av = ap[i]
+		}
+		if i < len(bp) {
+			bv = bp[i]
+		}
+		if av < bv {
+			return true
+		}
+		if av > bv {
+			return false
+		}
+	}
+	return false
+}
+
+func extVersionParts(v string) []int {
+	v = strings.TrimSpace(v)
+	if v == "" {
+		return nil
+	}
+	parts := strings.FieldsFunc(v, func(r rune) bool { return r == '.' || r == '-' })
+	out := make([]int, 0, len(parts))
+	for _, p := range parts {
+		n := 0
+		if p == "" {
+			return nil
+		}
+		for _, r := range p {
+			if r < '0' || r > '9' {
+				return nil
+			}
+			n = n*10 + int(r-'0')
+		}
+		out = append(out, n)
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
 }
 
 func pgSourceRelationError(found bool, relkind, schema, table string) error {
@@ -573,7 +638,7 @@ func buildPGMigrationPlan(ss, st, ts, tt string, info *pgMigTable, pairs []pgTab
 		if c.Type == "f" || strings.TrimSpace(c.Def) == "" {
 			continue
 		}
-		def := rewritePGObjectRefs(c.Def, pairs)
+		def := stripPGNotValidSuffix(rewritePGObjectRefs(c.Def, pairs))
 		colParts = append(colParts, fmt.Sprintf("CONSTRAINT %s %s", quoteIdent("postgres", c.Name), def))
 	}
 	if len(colParts) == 0 {

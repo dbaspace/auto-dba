@@ -5,7 +5,6 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
-	"strconv"
 	"strings"
 
 	"auto-dba/internal/store"
@@ -106,48 +105,27 @@ func Precheck(ctx context.Context, st *store.DB, secretKey string, t *store.Migr
 		}
 	}
 	if srcDB != nil && tgtDB != nil {
-		checked := 0
-		for _, o := range t.Objects {
-			if o.TargetTable == "" {
-				continue
-			}
-			tdb := firstNonEmpty(o.TargetDB, t.TargetDB)
-			checkDB := tgtDB
-			var closer func()
-			if tdb != "" && tdb != firstNonEmpty(t.TargetDB, defaultDB(engine)) {
-				opened, err := OpenInstance(ctx, tgt, secretKey, tdb)
-				if err != nil {
-					add("object_conflict", "warning", "warning", tdb+": "+err.Error())
-					continue
-				}
-				checkDB = opened
-				closer = func() { opened.Close() }
-			}
-			exist, err := tableExists(ctx, checkDB, engine, firstNonEmpty(o.TargetSchema, o.SourceSchema), o.TargetTable)
-			if closer != nil {
-				closer()
-			}
-			checked++
-			if err != nil {
-				add("object_conflict", "warning", "warning", err.Error())
-			} else if exist && t.ConflictStrategy == "abort" && t.SchemaStrategy == "init" {
-				add("object_conflict", "required", "warning", "目标端已有同名表 "+tdb+"."+o.TargetTable)
-			}
-			if checked >= 3 {
-				break
+		if engine == "postgres" {
+			gaps, gerr := pgExtensionVersionGaps(ctx, srcDB, tgtDB)
+			if gerr != nil {
+				add("extension_version", "warning", "warning", gerr.Error())
+			} else if len(gaps) > 0 {
+				add("extension_version", "warning", "warning", "源端扩展版本更高："+strings.Join(gaps, "；"))
 			}
 		}
-		if checked == 0 && t.SourceDB != "" {
-			exist, err := tableExists(ctx, tgtDB, engine, firstSchema(engine, t), firstTableHint(t))
-			if err != nil {
-				add("object_conflict", "warning", "warning", err.Error())
-			} else if exist && t.ConflictStrategy == "abort" && t.SchemaStrategy == "init" {
-				add("object_conflict", "required", "warning", "目标端已有同名表，创建时若冲突策略为 abort 将失败")
-			} else {
-				add("object_conflict", "required", "passed", "冲突策略 "+t.ConflictStrategy)
-			}
-		} else if checked > 0 {
-			add("object_conflict", "required", "passed", "冲突策略 "+t.ConflictStrategy+"（已抽样 "+strconv.Itoa(checked)+" 表）")
+		existing, existErr := existingTargetTables(ctx, tgt, secretKey, engine, t, tgtDB)
+		switch {
+		case existErr != "":
+			add("object_conflict", "warning", "warning", existErr)
+		case len(existing) == 0:
+			add("object_conflict", "required", "passed", "冲突策略 "+t.ConflictStrategy)
+		case t.SchemaStrategy == "no_init" || t.ConflictStrategy == "skip" || t.ConflictStrategy == "truncate":
+			add("object_conflict", "warning", "warning", "目标端已有同名表 "+formatExistingTables(existing)+"，仍按当前冲突策略处理")
+			add("object_conflict", "required", "passed", "冲突策略 "+t.ConflictStrategy)
+		case t.ConflictStrategy == "drop_create":
+			add("object_conflict", "required", "passed", "将删除目标表后从源端导入："+formatExistingTables(existing))
+		default:
+			add("object_conflict", "required", "failed", "目标端已有同名表 "+formatExistingTables(existing)+"。确认后将删除这些目标表，再从源端导入")
 		}
 	}
 
@@ -311,7 +289,8 @@ func checkSchemaCompatibility(ctx context.Context, engine string, src, tgt *stor
 			if err != nil {
 				return fmt.Errorf("目标表 %s: %w", tgtTable, err)
 			}
-			if err := comparePGTableSchemaInfo(srcSch, tgtSch, o.SourceTable); err != nil {
+			skipAM := olderTargetSkipAMs(ctx, srcDB, tgtDB)
+			if err := comparePGTableSchemaInfoSkip(srcSch, tgtSch, o.SourceTable, skipAM); err != nil {
 				return err
 			}
 			continue
@@ -493,4 +472,100 @@ func firstTableHint(t *store.MigrationTask) string {
 		return t.Objects[0].TargetTable
 	}
 	return ""
+}
+
+func existingTargetTables(ctx context.Context, tgt *store.Instance, secretKey, engine string, t *store.MigrationTask, tgtDB *sql.DB) ([]string, string) {
+	var existing []string
+	seenDB := map[string]*sql.DB{}
+	defer func() {
+		base := firstNonEmpty(t.TargetDB, defaultDB(engine))
+		for name, db := range seenDB {
+			if name != base && db != nil {
+				db.Close()
+			}
+		}
+	}()
+	objs := t.Objects
+	if len(objs) == 0 && strings.TrimSpace(t.SourceDB) != "" {
+		objs = []store.MigrationObject{{
+			TargetDB:     t.TargetDB,
+			TargetSchema: firstSchema(engine, t),
+			TargetTable:  firstTableHint(t),
+		}}
+	}
+	for _, o := range objs {
+		table := firstNonEmpty(o.TargetTable, o.SourceTable)
+		if table == "" {
+			continue
+		}
+		tdb := firstNonEmpty(o.TargetDB, t.TargetDB)
+		checkDB := tgtDB
+		if tdb != "" && tdb != firstNonEmpty(t.TargetDB, defaultDB(engine)) {
+			opened := seenDB[tdb]
+			if opened == nil {
+				var err error
+				opened, err = OpenInstance(ctx, tgt, secretKey, tdb)
+				if err != nil {
+					return existing, tdb + ": " + err.Error()
+				}
+				seenDB[tdb] = opened
+			}
+			checkDB = opened
+		}
+		schema := firstNonEmpty(o.TargetSchema, o.SourceSchema)
+		exist, err := tableExists(ctx, checkDB, engine, schema, table)
+		if err != nil {
+			return existing, err.Error()
+		}
+		if exist {
+			label := table
+			if schema != "" {
+				label = schema + "." + table
+			}
+			if tdb != "" {
+				label = tdb + "." + label
+			}
+			existing = append(existing, label)
+		}
+	}
+	return existing, ""
+}
+
+func formatExistingTables(names []string) string {
+	const maxShow = 30
+	if len(names) <= maxShow {
+		return strings.Join(names, "、")
+	}
+	return strings.Join(names[:maxShow], "、") + fmt.Sprintf(" 等 %d 张", len(names))
+}
+
+func pgExtensionVersionGaps(ctx context.Context, src, tgt *sql.DB) ([]string, error) {
+	rows, err := src.QueryContext(ctx, `SELECT extname FROM pg_extension ORDER BY 1`)
+	if err != nil {
+		return nil, fmt.Errorf("读取源库扩展失败: %w", err)
+	}
+	defer rows.Close()
+	var gaps []string
+	for rows.Next() {
+		var name string
+		if err := rows.Scan(&name); err != nil {
+			return nil, err
+		}
+		if strings.EqualFold(name, "plpgsql") {
+			continue
+		}
+		srcVer, err := pgExtensionVersion(ctx, src, name)
+		if err != nil {
+			return nil, err
+		}
+		tgtVer, err := pgExtensionVersion(ctx, tgt, name)
+		if err != nil {
+			return nil, err
+		}
+		if tgtVer == "" || !extVersionLess(tgtVer, srcVer) {
+			continue
+		}
+		gaps = append(gaps, fmt.Sprintf("%s 源 %s 目标 %s", name, extVersionLabel(srcVer), extVersionLabel(tgtVer)))
+	}
+	return gaps, rows.Err()
 }

@@ -256,4 +256,75 @@ describe('sqlContext', () => {
     const next = applySuggestion(sql, ctx, 'debezium_signal')
     expect(next.sql).toBe('select * from debezium_signal')
   })
+
+  it('does not suggest columns from the next select when there is no semicolon', () => {
+    const sql = [
+      'select * from db_ods.ods_tbl_order_master where corpo',
+      'select source_db_name, count(1) from ods_tbl_order_save_fail',
+      'group by source_db_name;',
+    ].join('\n')
+    const cursor = sql.indexOf('corpo') + 'corpo'.length
+    const ctx = sqlContext(sql, cursor)
+    expect(ctx.kind).toBe('column')
+    expect(ctx.tables.map((t) => t.name)).toEqual(['db_ods.ods_tbl_order_master'])
+    const items = buildSuggestions({
+      ctx,
+      tableNames: [],
+      columns: {
+        'db_ods.ods_tbl_order_master': [
+          { name: 'corporation_id', comment: '集团id' },
+          { name: 'local_order_id', comment: '订单' },
+        ],
+        ods_tbl_order_save_fail: [
+          { name: 'corporation_id', comment: '集团id' },
+          { name: 'corporation_name', comment: '集团名称' },
+        ],
+      },
+      dialect: 'mysql',
+    })
+    expect(items.some((item) => item.insert === 'corporation_id' && !item.label.includes('ods_tbl_order_save_fail'))).toBe(true)
+    expect(items.some((item) => item.insert === 'corporation_name')).toBe(false)
+    expect(items.some((item) => item.label.includes('ods_tbl_order_save_fail'))).toBe(false)
+  })
+
+  it('does not suggest the previous statement after a semicolon', () => {
+    const sql = 'select id from t where name; select * from u where ti'
+    const ctx = sqlContext(sql, sql.length)
+    expect(ctx.tables.map((t) => t.name)).toEqual(['u'])
+    const got = labels(sql)
+    expect(got).toContain('title')
+    expect(got).not.toContain('name')
+  })
+
+  it('starts at the select containing the cursor when earlier selects have no semicolon', () => {
+    const sql = 'select id from t where name\nselect * from u where ti'
+    const ctx = sqlContext(sql, sql.length)
+    expect(ctx.tables.map((t) => t.name)).toEqual(['u'])
+    const got = labels(sql)
+    expect(got).toContain('title')
+    expect(got).not.toContain('name')
+  })
+
+  it('keeps join, union, and a subquery in the current statement', () => {
+    const joined = 'select * from t join u on '
+    expect(sqlContext(joined, joined.length).tables.map((t) => t.name)).toEqual(['t', 'u'])
+    expect(labels(joined)).toContain('t.id = u.id')
+    const unioned = 'select id from t union all select title from u where '
+    expect(sqlContext(unioned, unioned.length).tables.map((t) => t.name)).toEqual(['t', 'u'])
+    expect(labels(unioned)).toContain('name')
+    expect(labels(unioned)).toContain('title')
+    const nested = 'select * from t where id in (select ti from u)'
+    const cursor = nested.indexOf('ti') + 2
+    expect(sqlContext(nested, cursor).tables.map((t) => t.name)).toEqual(['u'])
+    expect(labels(nested, cursor)).toContain('title')
+    expect(labels(nested, cursor)).not.toContain('name')
+  })
+
+  it('still suggests columns of a table written after the cursor', () => {
+    const sql = 'select na from t where id = 1'
+    const cursor = sql.indexOf('na') + 2
+    const ctx = sqlContext(sql, cursor)
+    expect(ctx.tables.map((t) => t.name)).toEqual(['t'])
+    expect(labels(sql, cursor)).toContain('name')
+  })
 })

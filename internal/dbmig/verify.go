@@ -148,7 +148,8 @@ func compareTableSchema(ctx context.Context, src, tgt *sql.DB, engine string, o 
 		if err != nil {
 			return false, "读目标表结构失败: " + err.Error()
 		}
-		if err := comparePGTableSchemaInfo(srcSch, tgtSch, o.SourceTable); err != nil {
+		skipAM := olderTargetSkipAMs(ctx, src, tgt)
+		if err := comparePGTableSchemaInfoSkip(srcSch, tgtSch, o.SourceTable, skipAM); err != nil {
 			return false, err.Error()
 		}
 		return true, "列、约束、索引一致"

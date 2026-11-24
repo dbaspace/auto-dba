@@ -148,13 +148,17 @@ function inLiteral(sql: string, cursor: number): boolean {
   return quote !== '' || line || block
 }
 
+const STMT_START = new Set(['select', 'with', 'insert', 'update', 'delete', 'show', 'explain'])
+
+// 分号，以及下一条顶层语句，都是边界。光标后面的 SELECT 不能算进当前语句。
 function statementRange(sql: string, cursor: number): { start: number; end: number } {
   let start = 0
   let depth = 0
   let quote = ''
   let i = 0
+  let seenStmt = false
+  let prevWord = ''
   while (i < sql.length) {
-    if (i === cursor && !quote) break
     const c = sql[i]
     const n = sql[i + 1]
     if (quote) {
@@ -174,11 +178,32 @@ function statementRange(sql: string, cursor: number): { start: number; end: numb
       continue
     }
     if (c === "'" || c === '"' || c === '`') { quote = c; i++; continue }
-    if (c === '(') depth++
-    else if (c === ')') depth = Math.max(0, depth - 1)
-    else if (c === ';' && depth === 0) {
-      if (i < cursor) start = i + 1
-      else return { start, end: i }
+    if (c === '(') { depth++; i++; continue }
+    if (c === ')') { depth = Math.max(0, depth - 1); i++; continue }
+    if (c === ';' && depth === 0) {
+      if (i < cursor) {
+        start = i + 1
+        seenStmt = false
+        prevWord = ''
+      } else {
+        return { start, end: i }
+      }
+      i++
+      continue
+    }
+    if (depth === 0 && /[A-Za-z_\u00A0-\uFFFF]/.test(c)) {
+      const wordStart = i
+      i++
+      while (i < sql.length && /[A-Za-z0-9_\u00A0-\uFFFF]/.test(sql[i])) i++
+      const word = sql.slice(wordStart, i).toLowerCase()
+      const unionSelect = word === 'select' && (prevWord === 'union' || prevWord === 'intersect' || prevWord === 'except' || prevWord === 'all')
+      if (STMT_START.has(word) && seenStmt && !unionSelect) {
+        if (wordStart < cursor) start = wordStart
+        else return { start, end: wordStart }
+      }
+      if (STMT_START.has(word) && !unionSelect) seenStmt = true
+      prevWord = word
+      continue
     }
     i++
   }

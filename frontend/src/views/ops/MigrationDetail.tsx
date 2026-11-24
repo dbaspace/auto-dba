@@ -522,7 +522,7 @@ export default function MigrationDetail() {
               )}
               {canRetry && (
                 <Button type="primary" onClick={() => act('retry')}>
-                  重试
+                  继续
                 </Button>
               )}
               {task?.issue_id && (

@@ -345,6 +345,10 @@ ORDER BY indexname`, schema, table)
 }
 
 func comparePGTableSchemaInfo(src, tgt *pgTableSchemaInfo, tableLabel string) error {
+	return comparePGTableSchemaInfoSkip(src, tgt, tableLabel, nil)
+}
+
+func comparePGTableSchemaInfoSkip(src, tgt *pgTableSchemaInfo, tableLabel string, skipAM map[string]struct{}) error {
 	if src == nil || tgt == nil {
 		return fmt.Errorf("表 %s 结构信息缺失", tableLabel)
 	}
@@ -381,13 +385,46 @@ func comparePGTableSchemaInfo(src, tgt *pgTableSchemaInfo, tableLabel string) er
 	if err := comparePGConstraintList(src.ForeignKeys, tgt.ForeignKeys, tableLabel, "外键"); err != nil {
 		return err
 	}
-	if len(src.Indexes) != len(tgt.Indexes) {
-		return fmt.Errorf("表 %s 索引数量不一致: 源 %d 目标 %d", tableLabel, len(src.Indexes), len(tgt.Indexes))
+	srcIdx := indexesWithoutAccessMethods(src.Indexes, skipAM)
+	tgtIdx := indexesWithoutAccessMethods(tgt.Indexes, skipAM)
+	if len(srcIdx) != len(tgtIdx) {
+		return fmt.Errorf("表 %s 索引数量不一致: 源 %d 目标 %d", tableLabel, len(srcIdx), len(tgtIdx))
 	}
-	if pgIndexSummary(src.Indexes) != pgIndexSummary(tgt.Indexes) {
+	if pgIndexSummary(srcIdx) != pgIndexSummary(tgtIdx) {
 		return fmt.Errorf("表 %s 索引定义不一致", tableLabel)
 	}
 	return nil
+}
+
+func indexesWithoutAccessMethods(idxs []pgIndexInfo, skip map[string]struct{}) []pgIndexInfo {
+	if len(skip) == 0 {
+		return idxs
+	}
+	out := make([]pgIndexInfo, 0, len(idxs))
+	for _, idx := range idxs {
+		am := strings.ToLower(indexAccessMethod(idx.Def))
+		if _, ok := skip[am]; ok {
+			continue
+		}
+		out = append(out, idx)
+	}
+	return out
+}
+
+func olderTargetSkipAMs(ctx context.Context, src, tgt *sql.DB) map[string]struct{} {
+	if src == nil || tgt == nil {
+		return nil
+	}
+	srcVer, err1 := pgExtensionVersion(ctx, src, "vector")
+	tgtVer, err2 := pgExtensionVersion(ctx, tgt, "vector")
+	if err1 != nil || err2 != nil || !extVersionLess(tgtVer, srcVer) {
+		return nil
+	}
+	ok, err := pgAccessMethodExists(ctx, tgt, "hnsw")
+	if err != nil || ok {
+		return nil
+	}
+	return map[string]struct{}{"hnsw": {}}
 }
 
 func comparePGConstraintList(src, tgt []pgConstraintInfo, tableLabel, kindLabel string) error {
@@ -450,7 +487,23 @@ func normalizePGConstraintDef(def string) string {
 		inner := strings.ReplaceAll(sub[1], "::varchar", "::text")
 		return "ARRAY[" + inner + "]"
 	})
-	return strings.ToLower(s)
+	s = strings.ToLower(s)
+	return strings.TrimSpace(strings.TrimSuffix(s, " not valid"))
+}
+
+// stripPGNotValidSuffix 去掉 pg_get_constraintdef 末尾的 NOT VALID。
+// CREATE TABLE 不允许这个后缀；比对时已生效和未校验的同一条表达式视为相同。
+func stripPGNotValidSuffix(def string) string {
+	s := strings.TrimSpace(def)
+	if s == "" {
+		return ""
+	}
+	lower := strings.ToLower(s)
+	const suffix = " not valid"
+	if strings.HasSuffix(lower, suffix) {
+		return strings.TrimSpace(s[:len(s)-len(suffix)])
+	}
+	return s
 }
 
 func normalizePGTypeName(t string) string {

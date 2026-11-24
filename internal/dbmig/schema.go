@@ -78,15 +78,21 @@ func applyPGSchema(ctx context.Context, src, tgt *sql.DB, o *store.MigrationObje
 	if err != nil {
 		return nil, err
 	}
+	out := &schemaDeferred{Created: true, FKs: plan.FKs, Triggers: plan.Triggers, SeqSyncs: plan.SeqSyncs}
 	for _, stmt := range plan.Body {
-		if err := checkIndexAccessMethod(ctx, src, tgt, stmt); err != nil {
+		skip, err := checkIndexAccessMethod(ctx, src, tgt, stmt)
+		if err != nil {
 			return nil, err
+		}
+		if skip != "" {
+			out.Warnings = append(out.Warnings, skip)
+			continue
 		}
 		if err := execSQL(ctx, tgt, "结构迁移", stmt); err != nil {
 			return nil, err
 		}
 	}
-	return &schemaDeferred{Created: true, FKs: plan.FKs, Triggers: plan.Triggers, SeqSyncs: plan.SeqSyncs}, nil
+	return out, nil
 }
 
 func pgPrimaryKey(ctx context.Context, src *sql.DB, schema, table string) (string, error) {

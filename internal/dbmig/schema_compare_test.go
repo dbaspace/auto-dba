@@ -91,6 +91,64 @@ func TestSameEngineFamily(t *testing.T) {
 	}
 }
 
+func TestNormalizePGConstraintDef_notValidSuffix(t *testing.T) {
+	a := `CHECK (jsonb_typeof(current_bundle_revisions) = 'object'::text) NOT VALID`
+	b := `CHECK (jsonb_typeof(current_bundle_revisions) = 'object'::text)`
+	if normalizePGConstraintDef(a) != normalizePGConstraintDef(b) {
+		t.Fatalf("NOT VALID should not change the expression:\n  a=%q\n  b=%q", normalizePGConstraintDef(a), normalizePGConstraintDef(b))
+	}
+	if strings.HasSuffix(strings.ToLower(stripPGNotValidSuffix(a)), "not valid") {
+		t.Fatalf("CREATE TABLE def still has NOT VALID: %q", stripPGNotValidSuffix(a))
+	}
+	if stripPGNotValidSuffix(b) != b {
+		t.Fatalf("validated def changed: %q", stripPGNotValidSuffix(b))
+	}
+}
+
+func TestComparePGTableSchemaInfo_notValidEqual(t *testing.T) {
+	cols := []pgColInfo{{Name: "current_bundle_revisions", DataType: "jsonb", NotNull: true}}
+	src := &pgTableSchemaInfo{
+		Columns: cols,
+		Constraints: []pgConstraintInfo{{
+			Name: "ck_acp_seed_current_bundle_refs", Type: "c",
+			Def: `CHECK (jsonb_typeof(current_bundle_revisions) = 'object'::text) NOT VALID`,
+		}},
+	}
+	tgt := &pgTableSchemaInfo{
+		Columns: cols,
+		Constraints: []pgConstraintInfo{{
+			Name: "ck_acp_seed_current_bundle_refs", Type: "c",
+			Def: `CHECK (jsonb_typeof(current_bundle_revisions) = 'object'::text)`,
+		}},
+	}
+	if err := comparePGTableSchemaInfo(src, tgt, "tbl_acp_draft_seed"); err != nil {
+		t.Fatalf("NOT VALID vs validated CHECK should pass: %v", err)
+	}
+	src.Constraints[0].Def = "CHECK (id > 0) NOT VALID"
+	tgt.Constraints[0].Def = "CHECK (id > 1)"
+	if err := comparePGTableSchemaInfo(src, tgt, "t"); err == nil {
+		t.Fatal("different expressions should still fail when one side is NOT VALID")
+	}
+}
+
+func TestComparePGTableSchemaInfo_skipOlderHNSW(t *testing.T) {
+	cols := []pgColInfo{{Name: "embedding", DataType: "vector", NotNull: false}}
+	src := &pgTableSchemaInfo{
+		Columns: cols,
+		Indexes: []pgIndexInfo{{
+			Name: "idx_embedding",
+			Def:  `CREATE INDEX idx_embedding ON public.t USING hnsw (embedding vector_cosine_ops)`,
+		}},
+	}
+	tgt := &pgTableSchemaInfo{Columns: cols}
+	if err := comparePGTableSchemaInfo(src, tgt, "t"); err == nil {
+		t.Fatal("hnsw-only index difference should fail without a skip set")
+	}
+	if err := comparePGTableSchemaInfoSkip(src, tgt, "t", map[string]struct{}{"hnsw": {}}); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestComparePGTableSchemaInfo_constraintDiffMessage(t *testing.T) {
 	src := &pgTableSchemaInfo{
 		Columns: []pgColInfo{{Name: "id", DataType: "integer", NotNull: true}},

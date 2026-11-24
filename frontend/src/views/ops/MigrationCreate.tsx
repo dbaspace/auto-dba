@@ -12,6 +12,7 @@ import {
   Form,
   Input,
   InputNumber,
+  Modal,
   Radio,
   Select,
   Steps,
@@ -376,16 +377,33 @@ export default function MigrationCreate() {
     }
   }
 
-  async function doPrecheck() {
+  async function doPrecheck(strategy?: string) {
     setPrechecking(true)
     try {
-      const { data } = await api.post('/migration/tasks/precheck', payload(), { timeout: 60000 })
+      const body = payload()
+      if (strategy) body.conflict_strategy = strategy
+      const { data } = await api.post('/migration/tasks/precheck', body, { timeout: 60000 })
       setPrecheckItems(data.items || [])
       if (data.ok) message.success('预检通过')
       else message.warning('预检未通过')
     } finally {
       setPrechecking(false)
     }
+  }
+
+  function confirmReplaceExisting() {
+    const hit = precheckItems.find((it) => it.check_item === 'object_conflict' && it.check_status === 'failed')
+    Modal.confirm({
+      title: '删除目标表并从源端导入',
+      content: hit?.message || '确认后将删除已存在的目标表，再从源端导入结构和数据。',
+      okText: '确认删除并导入',
+      okButtonProps: { danger: true },
+      cancelText: '取消',
+      onOk: async () => {
+        patchForm({ conflict_strategy: 'drop_create' })
+        await doPrecheck('drop_create')
+      },
+    })
   }
 
   async function submit() {
@@ -848,10 +866,24 @@ export default function MigrationCreate() {
                 </Descriptions.Item>
               </Descriptions>
               <div className="pre-actions">
-                <Button loading={prechecking} onClick={doPrecheck}>
+                <Button loading={prechecking} onClick={() => doPrecheck()}>
                   预检
                 </Button>
               </div>
+              {precheckItems.some((it) => it.check_item === 'object_conflict' && it.check_status === 'failed') && (
+                <Alert
+                  type="warning"
+                  showIcon
+                  className="mb"
+                  message="目标表已存在"
+                  description="确认后删除列出的目标表，再从源端导入结构和数据。未确认不会删除，也不能启动。"
+                  action={
+                    <Button danger onClick={confirmReplaceExisting}>
+                      确认删除目标并从源端导入
+                    </Button>
+                  }
+                />
+              )}
               {precheckItems.length > 0 && (
                 <ResponsiveTable
                   className="mb"
@@ -871,7 +903,7 @@ export default function MigrationCreate() {
                       title: '结果',
                       width: 100,
                       render: (_: any, row: PrecheckItem) => (
-                        <Tag color={row.check_status === 'passed' ? 'success' : 'error'}>
+                        <Tag color={row.check_status === 'passed' ? 'success' : row.check_status === 'warning' ? 'warning' : 'error'}>
                           {row.check_status}
                         </Tag>
                       ),
