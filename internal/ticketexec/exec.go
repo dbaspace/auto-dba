@@ -374,7 +374,7 @@ func (r *Result) appendSuccess(t Target, sqlText string, started, ended time.Tim
 	if t.KeepAll {
 		r.appendRecord(Record{
 			Host: t.Host, DB: t.DBName, Port: t.Port,
-			SQL: strings.TrimSpace(sqlText), StartedAt: started.UTC().Format(time.RFC3339), EndedAt: ended.UTC().Format(time.RFC3339),
+			SQL: strings.TrimSpace(sqlText), StartedAt: formatExecTime(started), EndedAt: formatExecTime(ended),
 			Status: "success", AffectedRow: affected,
 		})
 		return
@@ -392,7 +392,7 @@ func (r *Result) appendSuccess(t Target, sqlText string, started, ended time.Tim
 	})
 	r.appendRecord(Record{
 		Host: t.Host, DB: t.DBName, Port: t.Port, Username: t.Username,
-		SQL: full, StartedAt: started.UTC().Format(time.RFC3339), EndedAt: ended.UTC().Format(time.RFC3339),
+		SQL: full, StartedAt: formatExecTime(started), EndedAt: formatExecTime(ended),
 		Status: "success", AffectedRow: affected,
 	})
 }
@@ -407,7 +407,7 @@ func (r *Result) appendFailure(t Target, sqlText string, started time.Time, err 
 	r.appendRecord(Record{
 		Host: t.Host, DB: t.DBName, Port: t.Port, Username: t.Username,
 		// 失败语句保留全文，避免弹窗「查看」只能看到截断片段
-		SQL: sqlText, StartedAt: started.UTC().Format(time.RFC3339), EndedAt: nowRFC3339(),
+		SQL: sqlText, StartedAt: formatExecTime(started), EndedAt: nowRFC3339(),
 		Status: "failed", ErrorMessage: formatExecErr(err),
 	})
 }
@@ -688,7 +688,23 @@ func execOne(ctx context.Context, db *sql.DB, t Target, stmt string, collect *Re
 		collect.appendFailure(t, stmt, started, err)
 		return err
 	}
-	collect.appendSuccess(t, stmt, started, time.Now(), rowsAffected(ret))
+	ended := time.Now()
+	if EngineOf(t.DBType) == "starrocks" {
+		if schema, table, ok := parseSRAlterTable(stmt); ok {
+			dbName := schema
+			if dbName == "" {
+				dbName = t.DBName
+			}
+			if waitErr := waitSRSchemaChange(stmtCtx, func(c context.Context) ([]string, bool, error) {
+				return listSRAlterColumnStates(c, db, dbName, table)
+			}, srAlterPollInterval); waitErr != nil {
+				collect.appendFailure(t, stmt, started, waitErr)
+				return waitErr
+			}
+			ended = time.Now()
+		}
+	}
+	collect.appendSuccess(t, stmt, started, ended, rowsAffected(ret))
 	return nil
 }
 
@@ -757,6 +773,28 @@ func displaySQL(s string) string {
 	return s
 }
 
+const execTimeLayout = "2006-01-02T15:04:05.000Z07:00"
+
+func formatExecTime(t time.Time) string {
+	if t.IsZero() {
+		t = time.Now()
+	}
+	return t.UTC().Format(execTimeLayout)
+}
+
+func parseExecTime(s string) (time.Time, bool) {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return time.Time{}, false
+	}
+	for _, layout := range []string{execTimeLayout, time.RFC3339Nano, time.RFC3339} {
+		if t, err := time.Parse(layout, s); err == nil {
+			return t, true
+		}
+	}
+	return time.Time{}, false
+}
+
 func nowRFC3339() string {
-	return time.Now().UTC().Format(time.RFC3339)
+	return formatExecTime(time.Now())
 }

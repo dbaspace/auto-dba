@@ -195,8 +195,8 @@ func (r *Result) refreshCompactSummary(successN, failN int) {
 func compactSummary(successN, failN int, startedAt, endedAt string, stats []TargetStat) string {
 	dur := ""
 	if startedAt != "" && endedAt != "" {
-		if a, e1 := time.Parse(time.RFC3339, startedAt); e1 == nil {
-			if b, e2 := time.Parse(time.RFC3339, endedAt); e2 == nil && b.After(a) {
+		if a, ok1 := parseExecTime(startedAt); ok1 {
+			if b, ok2 := parseExecTime(endedAt); ok2 && b.After(a) {
 				dur = b.Sub(a).Round(time.Second).String()
 			}
 		}

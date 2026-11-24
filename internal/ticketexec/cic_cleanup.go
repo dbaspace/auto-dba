@@ -38,7 +38,7 @@ func cleanupInvalidCICIndex(ctx context.Context, db *sql.DB, t Target, stmt stri
 	collect.appendRecord(Record{
 		Host: t.Host, DB: t.DBName, Port: t.Port, Username: t.Username,
 		SQL: CleanupRecordPrefix + drop, Status: "success",
-		StartedAt: started.UTC().Format(time.RFC3339), EndedAt: nowRFC3339(),
+		StartedAt: formatExecTime(started), EndedAt: nowRFC3339(),
 	})
 	return nil
 }
