@@ -6,9 +6,11 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/gin-gonic/gin"
 
@@ -17,10 +19,17 @@ import (
 )
 
 const (
-	queryTimeoutMessage = "查询超过 18 秒已中断"
 	queryNetworkMessage = "网络较慢，结果在 90 秒内没有传完"
 	queryBoolHint       = "该列是布尔类型，请写成 true 或 false，不要写 0 或 1"
 )
+
+func queryTimeoutText(limit time.Duration) string {
+	sec := int(limit / time.Second)
+	if sec < 1 {
+		sec = 1
+	}
+	return fmt.Sprintf("查询超过 %d 秒已中断", sec)
+}
 
 type pendingQuery struct {
 	UserID       string
@@ -81,7 +90,7 @@ func instanceAuditName(inst *store.Instance) string {
 	return name
 }
 
-func explainQueryErr(err error) string {
+func explainQueryErr(err error, limit time.Duration) string {
 	if err == nil {
 		return ""
 	}
@@ -90,7 +99,7 @@ func explainQueryErr(err error) string {
 	if errors.Is(err, context.DeadlineExceeded) ||
 		strings.Contains(low, "canceling statement due to statement timeout") ||
 		strings.Contains(low, "context deadline exceeded") {
-		return queryTimeoutMessage
+		return queryTimeoutText(limit)
 	}
 	if strings.Contains(low, "operator does not exist: boolean = integer") {
 		return msg + "。" + queryBoolHint

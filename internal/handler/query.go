@@ -226,6 +226,7 @@ func (h *DatabaseHandler) Query(c *gin.Context) {
 	}
 	qctx := c.Request.Context()
 	wait := 25 * time.Second
+	shown := wait
 	if middleware.IsPATAuth(c) {
 		var grant *store.ClientAccessGrant
 		var gerr error
@@ -250,6 +251,7 @@ func (h *DatabaseHandler) Query(c *gin.Context) {
 		}
 		stmtTimeout := grant.EffectiveQueryTimeout()
 		qctx = dbprobe.WithStatementTimeout(qctx, stmtTimeout)
+		shown = stmtTimeout
 		wait = stmtTimeout + 5*time.Second
 	} else {
 		if h.Store != nil && h.Store.HardenReadOnlySession() {
@@ -257,6 +259,7 @@ func (h *DatabaseHandler) Query(c *gin.Context) {
 		}
 		if stmt, next, ok := browserQueryDeadline(rec, inst.DBType); ok {
 			qctx = dbprobe.WithStatementTimeout(qctx, stmt)
+			shown = stmt
 			wait = next
 		}
 	}
@@ -284,7 +287,7 @@ func (h *DatabaseHandler) Query(c *gin.Context) {
 		ens := dbprobe.EnsureQueryLimit(stmt, defLimit, maxLimit)
 		res, qerr := dbprobe.ExecQuery(ctx, inst, password, rec.DBName, ens.SQL, ens.AppliedLimit)
 		if qerr != nil {
-			msg := explainQueryErr(qerr)
+			msg := explainQueryErr(qerr, shown)
 			if respondInteractiveQueryErr(c, qerr) {
 				h.auditSubmittedQuery(c, req.SQL, rec.DBName, "查询已终止", inst, false, 0, 0, reqID)
 				return

@@ -5,19 +5,32 @@ import (
 	"errors"
 	"strings"
 	"testing"
+	"time"
+
+	"auto-dba/internal/store"
 )
 
 func TestExplainQueryErrTimeout(t *testing.T) {
-	if got := explainQueryErr(context.DeadlineExceeded); got != queryTimeoutMessage {
-		t.Fatalf("deadline: %s", got)
+	pgErr := errors.New("ERROR: canceling statement due to statement timeout (SQLSTATE 57014)")
+	if got := explainQueryErr(pgErr, 5*time.Second); got != "查询超过 5 秒已中断" {
+		t.Fatalf("default db: %s", got)
 	}
-	if got := explainQueryErr(errors.New("ERROR: canceling statement due to statement timeout (SQLSTATE 57014)")); got != queryTimeoutMessage {
-		t.Fatalf("pg: %s", got)
+	if got := explainQueryErr(pgErr, 30*time.Second); got != "查询超过 30 秒已中断" {
+		t.Fatalf("30s db: %s", got)
+	}
+	if got := explainQueryErr(context.DeadlineExceeded, 120*time.Second); got != "查询超过 120 秒已中断" {
+		t.Fatalf("cap: %s", got)
+	}
+	if got := explainQueryErr(pgErr, (&store.Database{}).EffectiveQueryTimeout()); got != "查询超过 5 秒已中断" {
+		t.Fatalf("unset db: %s", got)
+	}
+	if got := explainQueryErr(pgErr, (&store.Database{QueryTimeoutSec: 30}).EffectiveQueryTimeout()); got != "查询超过 30 秒已中断" {
+		t.Fatalf("set db: %s", got)
 	}
 }
 
 func TestExplainQueryErrBoolean(t *testing.T) {
-	got := explainQueryErr(errors.New("ERROR: operator does not exist: boolean = integer (SQLSTATE 42883)"))
+	got := explainQueryErr(errors.New("ERROR: operator does not exist: boolean = integer (SQLSTATE 42883)"), 5*time.Second)
 	if !strings.Contains(got, "boolean = integer") || !strings.Contains(got, "true 或 false") {
 		t.Fatalf("got: %s", got)
 	}
@@ -25,7 +38,7 @@ func TestExplainQueryErrBoolean(t *testing.T) {
 
 func TestExplainQueryErrOther(t *testing.T) {
 	raw := "relation does not exist"
-	if got := explainQueryErr(errors.New(raw)); got != raw {
+	if got := explainQueryErr(errors.New(raw), 5*time.Second); got != raw {
 		t.Fatalf("got: %s", got)
 	}
 }
