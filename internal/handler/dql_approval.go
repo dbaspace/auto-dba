@@ -244,7 +244,7 @@ func markDQLRejected(it *store.Issue, actor string) error {
 const dqlPlainApprovalRows = 500
 
 // decideDQLSensitiveExport 决定加密开关是否生效，以及是否把本次记为原文导出敏感列。
-// 超过 500 行或「命中且未开加密」时必须已有两侧审批人。
+// 超过 500 行必须已有两侧审批人。命中且打开加密时仍按 *** 导出。
 func decideDQLSensitiveExport(limit int, hit, encryptRequested bool, dba, sec string) (encrypt, needSensitive bool, err error) {
 	dba = strings.TrimSpace(dba)
 	sec = strings.TrimSpace(sec)
@@ -259,9 +259,6 @@ func decideDQLSensitiveExport(limit int, hit, encryptRequested bool, dba, sec st
 			}
 			return false, false, errors.New("关闭加密导出需设置DBA审批人和安全审批人")
 		}
-	}
-	if over {
-		return false, hit, nil
 	}
 	if hit && encryptRequested {
 		return true, false, nil

@@ -730,9 +730,8 @@ export default function TicketDetail() {
     }
     if (it.issue_type === 'dql' && dqlExtra) {
       const hasEncryptFlag = Object.prototype.hasOwnProperty.call(dqlExtra, 'encrypt_export')
-      const dqlRows = Number(dqlExtra.row_count || 0)
       if (hasEncryptFlag) {
-        if (dqlRows <= 500 && (dqlExtra.encrypt_export || dqlExtra.need_sensitive_data)) {
+        if (dqlExtra.encrypt_export || dqlExtra.need_sensitive_data) {
           fields.push({
             key: 'sensitive',
             label: '加密导出敏感字段',

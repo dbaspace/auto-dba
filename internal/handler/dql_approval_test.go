@@ -101,8 +101,12 @@ func TestDecideDQLSensitiveExport(t *testing.T) {
 		t.Fatalf("plain sensitive: encrypt=%v need=%v err=%v", encrypt, need, err)
 	}
 	encrypt, need, err = decideDQLSensitiveExport(501, true, true, "dba", "sec")
-	if err != nil || encrypt || !need {
-		t.Fatalf("over 500 ignores encrypt: encrypt=%v need=%v err=%v", encrypt, need, err)
+	if err != nil || !encrypt || need {
+		t.Fatalf("over 500 still encrypts: encrypt=%v need=%v err=%v", encrypt, need, err)
+	}
+	_, _, err = decideDQLSensitiveExport(501, true, true, "", "")
+	if err == nil || !strings.Contains(err.Error(), "超过500") {
+		t.Fatalf("over 500 encrypt still needs approvers: %v", err)
 	}
 	_, _, err = decideDQLSensitiveExport(501, false, false, "", "")
 	if err == nil || !strings.Contains(err.Error(), "超过500") {

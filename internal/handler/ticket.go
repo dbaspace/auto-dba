@@ -903,7 +903,7 @@ func (h *TicketHandler) prepareDQLSubmit(c *gin.Context, req *ticketSubmitReq) e
 	req.RowCount = limit
 	req.EncryptExport = encrypt
 	req.NeedSensitive = needSensitive
-	if encrypt || (!needSensitive && limit <= dqlPlainApprovalRows) {
+	if limit <= dqlPlainApprovalRows && (encrypt || !needSensitive) {
 		req.DBAAssigned = ""
 		req.SecAssigned = ""
 	}

@@ -155,7 +155,7 @@ export default function DqlExport() {
     () => matchDqlMask(form.sql_content, activeMaskColumns, knownCols),
     [form.sql_content, activeMaskColumns, knownCols],
   )
-  const encryptVisible = showEncryptSwitch(maskMatch.hit && !maskMatch.pending, rowCount)
+  const encryptVisible = showEncryptSwitch(maskMatch.hit && !maskMatch.pending)
   const needStrictApproval = needPlainApprovers(maskMatch.hit && !maskMatch.pending, encryptVisible && form.encrypt_export, rowCount)
   const sensitiveHint = maskMatch.hit && !maskMatch.pending
     ? (maskMatch.names.length
@@ -499,7 +499,7 @@ export default function DqlExport() {
       return
     }
     const hit = matched.hit && !matched.pending
-    const encrypt = showEncryptSwitch(hit, limitN) && !!f.encrypt_export
+    const encrypt = showEncryptSwitch(hit) && !!f.encrypt_export
     const strict = needPlainApprovers(hit, encrypt, limitN)
     const hasDBA = !!f.dba_assigned_to
     const hasSec = !!f.security_assigned_to
@@ -679,24 +679,15 @@ export default function DqlExport() {
             />
           </Form.Item>
 
-          {sensitiveHint && !encryptVisible ? (
-            <div className="form-extra" style={{ marginBottom: 12 }}>
-              {sensitiveHint}。本次按原文导出。
-            </div>
-          ) : null}
           {encryptVisible ? (
-            <Form.Item
-              name="encrypt_export"
-              label="加密导出敏感字段"
-              valuePropName="checked"
-              extra={
-                <div className="form-extra">
-                  {sensitiveHint}。开启后这些列导出为 ***；关闭则导出原文，需填写 DBA 审批人和安全审批人。
-                </div>
-              }
-            >
-              <Switch checkedChildren="开启" unCheckedChildren="关闭" />
-            </Form.Item>
+            <>
+              <div className="sensitive-hint">
+                {sensitiveHint}。开启后这些列导出为 ***；关闭则导出原文，需填写 DBA 审批人和安全审批人。
+              </div>
+              <Form.Item name="encrypt_export" label="加密导出敏感字段" valuePropName="checked">
+                <Switch checkedChildren="开启" unCheckedChildren="关闭" />
+              </Form.Item>
+            </>
           ) : null}
           {needStrictApproval ? (
             <>

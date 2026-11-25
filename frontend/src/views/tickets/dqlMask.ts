@@ -105,8 +105,8 @@ export function matchDqlMask(
   return { hit: names.length > 0, names, pending: false }
 }
 
-export function showEncryptSwitch(hit: boolean, rowCount: number) {
-  return hit && rowCount <= 500
+export function showEncryptSwitch(hit: boolean) {
+  return hit
 }
 
 export function needPlainApprovers(hit: boolean, encrypt: boolean, rowCount: number) {
