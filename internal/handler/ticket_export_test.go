@@ -86,6 +86,22 @@ func TestDQLApprovalExtraExportRoundTrip(t *testing.T) {
 	}
 }
 
+func TestApplyDQLExportMaskSelectStar(t *testing.T) {
+	res := &dbprobe.QueryResult{
+		Columns: []string{"id", "username"},
+		Rows:    [][]any{{1, "ada"}},
+	}
+	applyDQLExportMask(res, "select * from admin_user LIMIT 500", []string{"username"})
+	if res.Rows[0][1] != "***" || res.Rows[0][0] != 1 {
+		t.Fatalf("%#v", res.Rows)
+	}
+	plain := &dbprobe.QueryResult{Columns: []string{"username"}, Rows: [][]any{{"ada"}}}
+	applyDQLExportMask(plain, "select * from admin_user LIMIT 500", nil)
+	if plain.Rows[0][0] != "ada" {
+		t.Fatalf("empty columns changed row: %v", plain.Rows[0][0])
+	}
+}
+
 func TestExport_BadFormat(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	h := &TicketHandler{}

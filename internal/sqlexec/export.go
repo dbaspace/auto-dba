@@ -11,6 +11,7 @@ import (
 
 	"github.com/google/uuid"
 
+	"auto-dba/internal/colmask"
 	"auto-dba/internal/dbprobe"
 	"auto-dba/internal/dqlexport"
 	"auto-dba/internal/store"
@@ -29,11 +30,12 @@ const (
 
 // ExportRequest 执行器侧 DQL 导出任务。
 type ExportRequest struct {
-	Format   string `json:"format"`
-	SQL      string `json:"sql"`
-	Limit    int    `json:"limit"`
-	TicketNo string `json:"ticket_no"`
-	Target   Target `json:"target"`
+	Format      string   `json:"format"`
+	SQL         string   `json:"sql"`
+	Limit       int      `json:"limit"`
+	TicketNo    string   `json:"ticket_no"`
+	MaskColumns []string `json:"mask_columns,omitempty"`
+	Target      Target   `json:"target"`
 }
 
 // ExportView 轮询视图。
@@ -221,9 +223,15 @@ func (r *ExportRunner) run(ctx context.Context, j *exportJob, req ExportRequest)
 	if res != nil {
 		res.AppliedLimit = limit
 		res.Limit = dbprobe.MaxExportLimit
+		if len(req.MaskColumns) > 0 {
+			if strings.TrimSpace(res.ValidSQL) == "" {
+				res.ValidSQL = req.SQL
+			}
+			colmask.Apply(res, req.MaskColumns)
+		}
 	}
 
-	// 落盘为 *.gz；平台 FetchExportFile 原样回传。部署侧需同步升级 sql-agent，否则旧 agent 仍回传明文。
+	// 落盘为 *.gz；平台 FetchExportFile 原样回传。部署侧需同步升级 sql-agent，否则旧 agent 仍回传明文，且不会按 mask_columns 脱敏。
 	j.setPhase("running", ExportEncoding, "正在编码并压缩")
 	table := dqlexport.TableNameFromSQL(req.SQL)
 	body, ext, _ := dqlexport.Encode(res, req.Format, table, strings.ToLower(t.DBType))

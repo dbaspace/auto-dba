@@ -13,6 +13,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 
+	"auto-dba/internal/colmask"
 	"auto-dba/internal/dbprobe"
 	"auto-dba/internal/dqlexport"
 	"auto-dba/internal/middleware"
@@ -260,6 +261,7 @@ func (h *TicketHandler) runDQLExportLocal(ctx context.Context, it *store.Issue, 
 	if res != nil {
 		res.AppliedLimit = limit
 		res.Limit = dbprobe.MaxExportLimit
+		applyDQLExportMask(res, it.SQLContent, h.dqlEncryptColumns(it))
 	}
 	body, ext, _ := dqlexport.Encode(res, format, dqlexport.TableNameFromSQL(it.SQLContent), strings.ToLower(inst.DBType))
 	name := fmt.Sprintf("dql_%s_%s.%s", dqlexport.SanitizeFilePart(it.TicketNo), time.Now().Format("20060102_150405"), dqlexport.GzipExt(ext))
@@ -280,6 +282,7 @@ func (h *TicketHandler) runDQLExportRemote(ctx context.Context, it *store.Issue,
 	}
 	jobID, err := sqlexec.SubmitExport(ctx, exec.BaseURL, exec.Username, exec.Password, sqlexec.ExportRequest{
 		Format: format, SQL: it.SQLContent, Limit: limit, TicketNo: it.TicketNo,
+		MaskColumns: h.dqlEncryptColumns(it),
 		Target: sqlexec.Target{
 			InstanceID: inst.ID, InstanceName: inst.Name, Host: host, Port: inst.Port,
 			Username: inst.Username, Password: password, DBName: rec.DBName, DBType: inst.DBType, Env: inst.IDC,
@@ -457,6 +460,35 @@ func (h *TicketHandler) patchDQLExportMeta(issueID string, fn func(*dqlApprovalE
 		return err
 	}
 	return h.Store.UpdateIssueNeedRollback(issueID, raw)
+}
+
+func (h *TicketHandler) dqlEncryptColumns(it *store.Issue) []string {
+	if h == nil || h.Store == nil || it == nil {
+		return nil
+	}
+	ex, err := parseDQLApprovalExtra(it.NeedRollback)
+	if err != nil || !dqlExportWantsMask(ex) {
+		return nil
+	}
+	raw, err := h.Store.GetGlobalArg(ArgQueryDataMaskColumns)
+	if err != nil {
+		return nil
+	}
+	cfg := loadQueryMask(raw)
+	if !cfg.Enabled || len(cfg.Columns) == 0 {
+		return nil
+	}
+	return cfg.Columns
+}
+
+func applyDQLExportMask(res *dbprobe.QueryResult, sql string, cols []string) {
+	if res == nil || len(cols) == 0 {
+		return
+	}
+	if strings.TrimSpace(res.ValidSQL) == "" {
+		res.ValidSQL = sql
+	}
+	colmask.Apply(res, cols)
 }
 
 func (h *TicketHandler) resolveDQLExportTarget(c *gin.Context, it *store.Issue) (*store.Database, *store.Instance, error) {

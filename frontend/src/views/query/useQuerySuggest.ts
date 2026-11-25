@@ -5,8 +5,10 @@ import {
   buildSuggestions,
   dialectOf,
   extendsPrefix,
+  foreignSchema,
   sqlContext,
   suggestAnchor,
+  suggestTableNames,
   type HintCol,
   type SqlContext,
   type SuggestItem,
@@ -15,6 +17,7 @@ import {
 export type SuggestEnv = {
   sql: string
   dbId: string
+  dbName: string
   dbType: string
   tableNames: string[]
   ensureTables: () => void
@@ -31,7 +34,9 @@ export function useQuerySuggest(envRef: { current: SuggestEnv }, getBox: () => H
   const [pos, setPos] = useState<Pos>({ top: 0, left: 0 })
   const ctxRef = useRef<SqlContext | null>(null)
   const cacheRef = useRef(new Map<string, HintCol[]>())
+  const schemaCacheRef = useRef(new Map<string, string[]>())
   const pendingRef = useRef(new Set<string>())
+  const schemaPendingRef = useRef(new Set<string>())
   const forcedRef = useRef(false)
   const openRef = useRef(false)
   const itemsLenRef = useRef(0)
@@ -95,7 +100,26 @@ export function useQuerySuggest(envRef: { current: SuggestEnv }, getBox: () => H
       })
       .finally(() => {
         pendingRef.current.delete(key)
-        setLoading(pendingRef.current.size > 0)
+        setLoading(pendingRef.current.size > 0 || schemaPendingRef.current.size > 0)
+        refresh('cache')
+      })
+  }
+
+  function loadSchemaTables(dbId: string, schema: string) {
+    const key = dbId + '\n' + schema.toLowerCase()
+    if (!dbId || !schema || schemaCacheRef.current.has(key) || schemaPendingRef.current.has(key)) return
+    schemaPendingRef.current.add(key)
+    setLoading(true)
+    api.get('/databases/' + dbId + '/tables', { params: { schema }, silent: true, timeout: 16000 })
+      .then((res) => {
+        schemaCacheRef.current.set(key, res.data?.data || [])
+      })
+      .catch(() => {
+        schemaCacheRef.current.set(key, [])
+      })
+      .finally(() => {
+        schemaPendingRef.current.delete(key)
+        setLoading(pendingRef.current.size > 0 || schemaPendingRef.current.size > 0)
         refresh('cache')
       })
   }
@@ -115,7 +139,12 @@ export function useQuerySuggest(envRef: { current: SuggestEnv }, getBox: () => H
       close()
       return
     }
-    if (ctx.kind === 'table') env.ensureTables()
+    const schema = ctx.kind === 'table' ? foreignSchema(ctx.qualifier, env.dbName) : ''
+    const schemaKey = schema ? env.dbId + '\n' + schema.toLowerCase() : ''
+    if (ctx.kind === 'table') {
+      if (schema) loadSchemaTables(env.dbId, schema)
+      else env.ensureTables()
+    }
     if (ctx.kind === 'column' || ctx.kind === 'qual') {
       const names = ctx.kind === 'qual'
         ? ctx.tables.filter((t) => {
@@ -126,18 +155,26 @@ export function useQuerySuggest(envRef: { current: SuggestEnv }, getBox: () => H
       for (const ref of names) loadColumns(env.dbId, ref.name)
     }
     const useCtx = anchor === 'semi' || anchor === 'clause' ? { ...ctx, prefix: '', from: cursor, to: cursor } : ctx
+    const tableNames = suggestTableNames(
+      ctx.kind,
+      ctx.qualifier,
+      env.dbName,
+      env.tableNames,
+      schemaKey ? schemaCacheRef.current.get(schemaKey) : undefined,
+    )
+    const waitingSchema = schemaKey !== '' && !schemaCacheRef.current.has(schemaKey)
     const next = buildSuggestions({
       ctx: useCtx,
-      tableNames: env.tableNames,
+      tableNames,
       columns: columnsRecord(),
       dialect: dialectOf(env.dbType),
       loading: pendingRef.current.size > 0,
     })
-    if (!next.length && pendingRef.current.size === 0 && reason !== 'force') {
+    if (!next.length && !waitingSchema && pendingRef.current.size === 0 && reason !== 'force') {
       close()
       return
     }
-    if (reason === 'type' && anchor === 'type' && !extendsPrefix(next, ctx.prefix)) {
+    if (!waitingSchema && reason === 'type' && anchor === 'type' && !extendsPrefix(next, ctx.prefix)) {
       close()
       return
     }

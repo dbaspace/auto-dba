@@ -1,6 +1,7 @@
 package handler
 
 import (
+	"strings"
 	"testing"
 
 	"auto-dba/internal/store"
@@ -72,9 +73,9 @@ func TestAdvanceDQLApproval_SimpleNoExtraApprovers(t *testing.T) {
 
 func TestAdvanceDQLApproval_LegacyInferPhase(t *testing.T) {
 	it := &store.Issue{
-		IssueType:  store.IssueTypeDQL,
-		Status:     store.StatusPending,
-		AssignedTo: "owner1",
+		IssueType:    store.IssueTypeDQL,
+		Status:       store.StatusPending,
+		AssignedTo:   "owner1",
 		NeedRollback: `{"dba_assigned_to":"dba1","security_assigned_to":"sec1","row_count":600}`,
 	}
 	advanced, err := advanceDQLApproval(it, "owner1")
@@ -83,6 +84,54 @@ func TestAdvanceDQLApproval_LegacyInferPhase(t *testing.T) {
 	}
 	if it.AssignedTo != "dba1" {
 		t.Fatalf("want dba1 got %s", it.AssignedTo)
+	}
+}
+
+func TestDecideDQLSensitiveExport(t *testing.T) {
+	encrypt, need, err := decideDQLSensitiveExport(500, true, true, "", "")
+	if err != nil || !encrypt || need {
+		t.Fatalf("encrypt on: encrypt=%v need=%v err=%v", encrypt, need, err)
+	}
+	_, _, err = decideDQLSensitiveExport(500, true, false, "", "")
+	if err == nil || !strings.Contains(err.Error(), "关闭加密导出") {
+		t.Fatalf("plain sensitive should require approvers: %v", err)
+	}
+	encrypt, need, err = decideDQLSensitiveExport(500, true, false, "dba", "sec")
+	if err != nil || encrypt || !need {
+		t.Fatalf("plain sensitive: encrypt=%v need=%v err=%v", encrypt, need, err)
+	}
+	encrypt, need, err = decideDQLSensitiveExport(501, true, true, "dba", "sec")
+	if err != nil || encrypt || !need {
+		t.Fatalf("over 500 ignores encrypt: encrypt=%v need=%v err=%v", encrypt, need, err)
+	}
+	_, _, err = decideDQLSensitiveExport(501, false, false, "", "")
+	if err == nil || !strings.Contains(err.Error(), "超过500") {
+		t.Fatalf("over 500 without hit: %v", err)
+	}
+	encrypt, need, err = decideDQLSensitiveExport(100, false, true, "", "")
+	if err != nil || encrypt || need {
+		t.Fatalf("no hit ignores switch: encrypt=%v need=%v err=%v", encrypt, need, err)
+	}
+}
+
+func TestDQLExportWantsMaskOnlyWhenSet(t *testing.T) {
+	old, err := parseDQLApprovalExtra(`{"need_sensitive_data":false,"row_count":10}`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if dqlExportWantsMask(old) {
+		t.Fatal("old ticket must not mask")
+	}
+	raw, err := buildDQLSubmitExtra(&ticketSubmitReq{EncryptExport: true, RowCount: 10}, "owner")
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := parseDQLApprovalExtra(raw)
+	if err != nil || !dqlExportWantsMask(got) {
+		t.Fatalf("new encrypt ticket: %+v err=%v", got, err)
+	}
+	if !strings.Contains(raw, `"encrypt_export":true`) {
+		t.Fatalf("missing flag: %s", raw)
 	}
 }
 

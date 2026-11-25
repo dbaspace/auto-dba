@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { applySuggestion, buildSuggestions, extendsPrefix, quoteIdent, sqlContext, suggestAnchor } from './sqlComplete'
+import { applySuggestion, buildSuggestions, extendsPrefix, foreignSchema, quoteIdent, sqlContext, suggestAnchor, suggestTableNames } from './sqlComplete'
 
 const cols = {
   debezium_signal: [
@@ -128,6 +128,32 @@ describe('sqlContext', () => {
       dialect: 'mysql',
     })
     expect(byComment.some((item) => item.insert === 'id')).toBe(false)
+  })
+
+  it('uses the other database tables after its name and a dot', () => {
+    const sql = 'select * from db_ods_expiry.ods_tbl_'
+    const ctx = sqlContext(sql, sql.length)
+    expect(ctx.kind).toBe('table')
+    expect(ctx.qualifier).toBe('db_ods_expiry')
+    expect(foreignSchema(ctx.qualifier, 'db_ods')).toBe('db_ods_expiry')
+    const current = ['ods_tbl_order_master', 'ods_tbl_order_item']
+    const other = ['ods_tbl_expiry_only']
+    expect(suggestTableNames(ctx.kind, ctx.qualifier, 'db_ods', current, undefined)).toEqual([])
+    expect(suggestTableNames(ctx.kind, ctx.qualifier, 'db_ods', current, other)).toEqual(other)
+    const items = buildSuggestions({ ctx, tableNames: other, columns: {}, dialect: 'mysql' })
+    expect(items.map((item) => item.insert)).toEqual(['ods_tbl_expiry_only'])
+  })
+
+  it('keeps the current database tables when no other schema is written', () => {
+    expect(foreignSchema('', 'db_ods')).toBe('')
+    expect(foreignSchema('db_ods', 'DB_ODS')).toBe('')
+    const sql = 'select * from ods_tbl_'
+    const ctx = sqlContext(sql, sql.length)
+    const current = ['ods_tbl_order_master', 'other']
+    expect(suggestTableNames(ctx.kind, ctx.qualifier, 'db_ods', current, ['ods_tbl_expiry_only'])).toEqual(current)
+    const items = buildSuggestions({ ctx, tableNames: current, columns: {}, dialect: 'mysql' })
+    expect(items[0]?.insert).toBe('ods_tbl_order_master')
+    expect(items.some((item) => item.insert === 'ods_tbl_expiry_only')).toBe(false)
   })
 
   it('suggests tables after a database dot in FROM', () => {

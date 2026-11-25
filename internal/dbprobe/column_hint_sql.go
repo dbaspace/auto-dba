@@ -9,8 +9,16 @@ import (
 
 var errHintTable = errors.New("表名不能为空")
 
-func listMySQLHintColumns(ctx context.Context, host string, port int, user, password, dbName, table string) ([]HintColumn, error) {
-	db, err := openMySQL(host, port, user, password, dbName)
+func mysqlHintSchema(connectDB, schema string) string {
+	schema = strings.TrimSpace(schema)
+	if schema != "" {
+		return schema
+	}
+	return connectDB
+}
+
+func listMySQLHintColumns(ctx context.Context, host string, port int, user, password, connectDB, schema, table string) ([]HintColumn, error) {
+	db, err := openMySQL(host, port, user, password, connectDB)
 	if err != nil {
 		return nil, err
 	}
@@ -19,7 +27,7 @@ func listMySQLHintColumns(ctx context.Context, host string, port int, user, pass
 		SELECT COLUMN_NAME, COLUMN_TYPE, IS_NULLABLE, IFNULL(COLUMN_COMMENT, '')
 		FROM information_schema.COLUMNS
 		WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ?
-		ORDER BY ORDINAL_POSITION`, dbName, table)
+		ORDER BY ORDINAL_POSITION`, schema, table)
 	if err != nil {
 		return nil, err
 	}

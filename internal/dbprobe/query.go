@@ -297,6 +297,42 @@ func ListTablesMeta(ctx context.Context, inst *store.Instance, password, dbName 
 	return meta, nil
 }
 
+// ValidSchemaIdent 库名或 schema 只允许字母、数字、下划线和 $。
+func ValidSchemaIdent(name string) bool {
+	name = strings.TrimSpace(name)
+	if name == "" || len(name) > 128 {
+		return false
+	}
+	for _, r := range name {
+		if r == '_' || r == '$' || unicode.IsLetter(r) || unicode.IsDigit(r) {
+			continue
+		}
+		return false
+	}
+	return true
+}
+
+// ListTablesInSchema 连在登记库上，列出另一个库或 schema 的表。查不到时由调用方返回空列表。
+func ListTablesInSchema(ctx context.Context, inst *store.Instance, password, connectDB, schema string) ([]string, error) {
+	connectDB = strings.TrimSpace(connectDB)
+	schema = strings.TrimSpace(schema)
+	if connectDB == "" || !ValidSchemaIdent(schema) {
+		return nil, fmt.Errorf("库名无效")
+	}
+	host, user, dbType, err := instConn(inst)
+	if err != nil {
+		return nil, err
+	}
+	switch family(dbType) {
+	case "mysql":
+		return listMySQLTablesOf(ctx, host, inst.Port, user, password, connectDB, schema)
+	case "postgres":
+		return listPostgresTablesInSchema(ctx, host, inst.Port, user, password, connectDB, schema)
+	default:
+		return nil, fmt.Errorf("该引擎不能按其它库名列出表")
+	}
+}
+
 func ListTables(ctx context.Context, inst *store.Instance, password, dbName string) ([]string, error) {
 	dbName = strings.TrimSpace(dbName)
 	if dbName == "" {
@@ -442,7 +478,11 @@ func openPostgres(host string, port int, user, password, dbName string) (*sql.DB
 }
 
 func listMySQLTables(ctx context.Context, host string, port int, user, password, dbName string) ([]string, error) {
-	db, err := openMySQL(host, port, user, password, dbName)
+	return listMySQLTablesOf(ctx, host, port, user, password, dbName, dbName)
+}
+
+func listMySQLTablesOf(ctx context.Context, host string, port int, user, password, connectDB, schema string) ([]string, error) {
+	db, err := openMySQL(host, port, user, password, connectDB)
 	if err != nil {
 		return nil, err
 	}
@@ -450,7 +490,7 @@ func listMySQLTables(ctx context.Context, host string, port int, user, password,
 	if err := db.PingContext(ctx); err != nil {
 		return nil, err
 	}
-	rows, err := db.QueryContext(ctx, `SELECT table_name FROM information_schema.tables WHERE table_schema = ? ORDER BY table_name`, dbName)
+	rows, err := db.QueryContext(ctx, `SELECT table_name FROM information_schema.tables WHERE table_schema = ? ORDER BY table_name`, schema)
 	if err != nil {
 		return nil, err
 	}
@@ -515,6 +555,24 @@ func listPostgresTablesMeta(ctx context.Context, host string, port int, user, pa
 		out = append(out, t)
 	}
 	return out, rows.Err()
+}
+
+func listPostgresTablesInSchema(ctx context.Context, host string, port int, user, password, dbName, schema string) ([]string, error) {
+	db, err := openPostgres(host, port, user, password, dbName)
+	if err != nil {
+		return nil, err
+	}
+	defer db.Close()
+	if err := db.PingContext(ctx); err != nil {
+		return nil, err
+	}
+	rows, err := db.QueryContext(ctx, `
+		SELECT tablename FROM pg_tables WHERE schemaname = $1 ORDER BY 1`, schema)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	return scanNames(rows)
 }
 
 func listPostgresTables(ctx context.Context, host string, port int, user, password, dbName string) ([]string, error) {

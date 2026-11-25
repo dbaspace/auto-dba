@@ -49,8 +49,9 @@ func ListHintColumns(ctx context.Context, inst *store.Instance, password, dbName
 	}
 	switch family(dbType) {
 	case "mysql":
-		cols, err := listMySQLHintColumns(ctx, host, inst.Port, user, password, dbName, table)
-		return dbName, cols, err
+		schemaName := mysqlHintSchema(dbName, schema)
+		cols, err := listMySQLHintColumns(ctx, host, inst.Port, user, password, dbName, schemaName, table)
+		return schemaName, cols, err
 	case "postgres":
 		if strings.TrimSpace(schema) == "" {
 			schema = "public"

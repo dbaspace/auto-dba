@@ -729,11 +729,23 @@ export default function TicketDetail() {
       }
     }
     if (it.issue_type === 'dql' && dqlExtra) {
-      fields.push({
-        key: 'sensitive',
-        label: '原文导出敏感字段',
-        value: dqlExtra.need_sensitive_data ? '开启' : '关闭',
-      })
+      const hasEncryptFlag = Object.prototype.hasOwnProperty.call(dqlExtra, 'encrypt_export')
+      const dqlRows = Number(dqlExtra.row_count || 0)
+      if (hasEncryptFlag) {
+        if (dqlRows <= 500 && (dqlExtra.encrypt_export || dqlExtra.need_sensitive_data)) {
+          fields.push({
+            key: 'sensitive',
+            label: '加密导出敏感字段',
+            value: dqlExtra.encrypt_export ? '开启' : '关闭',
+          })
+        }
+      } else {
+        fields.push({
+          key: 'sensitive',
+          label: '原文导出敏感字段',
+          value: dqlExtra.need_sensitive_data ? '开启' : '关闭',
+        })
+      }
       fields.push({
         key: 'rows',
         label: '预估行数（审批参考）',

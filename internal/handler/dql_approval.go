@@ -2,6 +2,7 @@ package handler
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 
@@ -16,7 +17,9 @@ const (
 )
 
 type dqlApprovalExtra struct {
-	NeedSensitive      bool   `json:"need_sensitive_data"`
+	NeedSensitive bool `json:"need_sensitive_data"`
+	// EncryptExport 新工单始终写入。true 表示命中列导出为 ***。旧工单没有该字段。
+	EncryptExport      *bool  `json:"encrypt_export,omitempty"`
 	DBAAssigned        string `json:"dba_assigned_to"`
 	SecAssigned        string `json:"security_assigned_to"`
 	ExportAssigned     string `json:"export_assigned_to"`
@@ -107,8 +110,10 @@ func (ex *dqlApprovalExtra) normalizePhase(assignedTo, status string) {
 func buildDQLSubmitExtra(req *ticketSubmitReq, exportAssignee string) (string, error) {
 	dba := strings.TrimSpace(req.DBAAssigned)
 	sec := strings.TrimSpace(req.SecAssigned)
+	enc := req.EncryptExport
 	ex := &dqlApprovalExtra{
 		NeedSensitive:  req.NeedSensitive,
+		EncryptExport:  &enc,
 		DBAAssigned:    dba,
 		SecAssigned:    sec,
 		ExportAssigned: strings.TrimSpace(exportAssignee),
@@ -234,4 +239,39 @@ func markDQLRejected(it *store.Issue, actor string) error {
 	}
 	it.NeedRollback = raw
 	return nil
+}
+
+const dqlPlainApprovalRows = 500
+
+// decideDQLSensitiveExport 决定加密开关是否生效，以及是否把本次记为原文导出敏感列。
+// 超过 500 行或「命中且未开加密」时必须已有两侧审批人。
+func decideDQLSensitiveExport(limit int, hit, encryptRequested bool, dba, sec string) (encrypt, needSensitive bool, err error) {
+	dba = strings.TrimSpace(dba)
+	sec = strings.TrimSpace(sec)
+	if (dba == "") != (sec == "") {
+		return false, false, errors.New("请同步设置 DBA审批人 和 安全审批人")
+	}
+	over := limit > dqlPlainApprovalRows
+	if over || (hit && !encryptRequested) {
+		if dba == "" || sec == "" {
+			if over {
+				return false, false, errors.New("导出数据超过500条需设置DBA审批人和安全审批人")
+			}
+			return false, false, errors.New("关闭加密导出需设置DBA审批人和安全审批人")
+		}
+	}
+	if over {
+		return false, hit, nil
+	}
+	if hit && encryptRequested {
+		return true, false, nil
+	}
+	if hit {
+		return false, true, nil
+	}
+	return false, false, nil
+}
+
+func dqlExportWantsMask(ex *dqlApprovalExtra) bool {
+	return ex != nil && ex.EncryptExport != nil && *ex.EncryptExport
 }

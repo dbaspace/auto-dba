@@ -44,7 +44,7 @@ const IGNORE_MEANINGFUL_KEYS = new Set([
   'task_type', 'debezium_mode', 'message_schema_mode', 'key_model',
   'auto_create_table', 'shard_db', 'shard_table', 'start_mode', 'migration_mode',
   'schema_strategy', 'conflict_strategy', 'transfer_mode', 'batch_size', 'speed_limit',
-  'run_mode', 'need_sensitive_data', 'row_count', 'columns',
+  'run_mode', 'need_sensitive_data', 'encrypt_export', 'row_count', 'columns',
 ])
 
 export const DRAFTS_CHANGED_EVENT = 'work-order-drafts-changed'

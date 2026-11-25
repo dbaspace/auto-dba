@@ -17,6 +17,27 @@ func TestSplitHintTable(t *testing.T) {
 	}
 }
 
+func TestMySQLHintSchema(t *testing.T) {
+	if got := mysqlHintSchema("db_ods", "db_ods_expiry"); got != "db_ods_expiry" {
+		t.Fatalf("schema got %q", got)
+	}
+	if got := mysqlHintSchema("db_ods", ""); got != "db_ods" {
+		t.Fatalf("empty schema got %q", got)
+	}
+	if got := mysqlHintSchema("db_ods", "  "); got != "db_ods" {
+		t.Fatalf("blank schema got %q", got)
+	}
+}
+
+func TestValidSchemaIdent(t *testing.T) {
+	if !ValidSchemaIdent("db_ods_expiry") || !ValidSchemaIdent("db_ods") {
+		t.Fatal("plain names should pass")
+	}
+	if ValidSchemaIdent("db.ods") || ValidSchemaIdent("a b") || ValidSchemaIdent("`db`") || ValidSchemaIdent("") {
+		t.Fatal("dotted or quoted names should fail")
+	}
+}
+
 func TestHintColumnsSupported(t *testing.T) {
 	if !HintColumnsSupported("mysql") || !HintColumnsSupported("starrocks") || !HintColumnsSupported("postgres") {
 		t.Fatal("mysql family and postgres should support column hints")

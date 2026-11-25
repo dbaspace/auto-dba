@@ -432,6 +432,21 @@ function readTable(tokens: Tok[], i: number): { name: string; next: number } | n
   return { name, next }
 }
 
+// foreignSchema 点号前的库名。空或就是当前库时返回空，补全继续用当前库的表。
+export function foreignSchema(qualifier: string, currentDb: string): string {
+  const q = qualifier.trim()
+  if (!q || q.toLowerCase() === currentDb.trim().toLowerCase()) return ''
+  if (!/^[\p{L}\p{N}_$]+$/u.test(q)) return ''
+  return q
+}
+
+// suggestTableNames 跨库时只用那一库的表。清单还没到时返回空，不用当前库的表顶上。
+export function suggestTableNames(kind: string, qualifier: string, currentDb: string, currentTables: string[], foreignTables: string[] | undefined): string[] {
+  if (kind !== 'table') return currentTables
+  if (!foreignSchema(qualifier, currentDb)) return currentTables
+  return foreignTables || []
+}
+
 export function buildSuggestions(opts: {
   ctx: SqlContext
   tableNames: string[]

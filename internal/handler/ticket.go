@@ -18,6 +18,7 @@ import (
 	"auto-dba/internal/backup"
 	"auto-dba/internal/cdc"
 	"auto-dba/internal/cloudsvc"
+	"auto-dba/internal/colmask"
 	"auto-dba/internal/dbmig"
 	"auto-dba/internal/dbprobe"
 	"auto-dba/internal/flashback"
@@ -74,6 +75,7 @@ type ticketSubmitReq struct {
 	NeedRollback  string   `json:"need_rollback"`
 	ScheduledAt   string   `json:"scheduled_at"`
 	NeedSensitive bool     `json:"need_sensitive_data"`
+	EncryptExport bool     `json:"encrypt_export"`
 	DBAAssigned   string   `json:"dba_assigned_to"`
 	SecAssigned   string   `json:"security_assigned_to"`
 	RowCount      int      `json:"row_count"`
@@ -864,19 +866,9 @@ func (h *TicketHandler) prepareDQLSubmit(c *gin.Context, req *ticketSubmitReq) e
 	if strings.TrimSpace(req.SQLContent) == "" {
 		return errors.New("SQL语句不能为空")
 	}
-	if _, err := dbprobe.RequireExportSQLLimit(req.SQLContent); err != nil {
+	limit, err := dbprobe.RequireExportSQLLimit(req.SQLContent)
+	if err != nil {
 		return err
-	}
-	dba := strings.TrimSpace(req.DBAAssigned)
-	sec := strings.TrimSpace(req.SecAssigned)
-	if (dba == "") != (sec == "") {
-		return errors.New("请同步设置 DBA审批人 和 安全审批人")
-	}
-	if req.NeedSensitive && (dba == "" || sec == "") {
-		return errors.New("开启原文导出敏感字段需设置DBA审批人和安全审批人")
-	}
-	if req.RowCount > 500 && (dba == "" || sec == "") {
-		return errors.New("导出数据超过500条需设置DBA审批人和安全审批人")
 	}
 	var rec *store.Database
 	if strings.TrimSpace(req.DatabaseID) != "" {
@@ -903,7 +895,80 @@ func (h *TicketHandler) prepareDQLSubmit(c *gin.Context, req *ticketSubmitReq) e
 	req.DatabaseID = rec.ID
 	req.InstanceID = rec.InstanceID
 	req.DBName = rec.DBName
+	hit := h.dqlExportHitsSensitive(c, rec, req.SQLContent)
+	encrypt, needSensitive, err := decideDQLSensitiveExport(limit, hit, req.EncryptExport, req.DBAAssigned, req.SecAssigned)
+	if err != nil {
+		return err
+	}
+	req.RowCount = limit
+	req.EncryptExport = encrypt
+	req.NeedSensitive = needSensitive
+	if encrypt || (!needSensitive && limit <= dqlPlainApprovalRows) {
+		req.DBAAssigned = ""
+		req.SecAssigned = ""
+	}
 	return nil
+}
+
+// dqlExportHitsSensitive 用脱敏配置判断本次导出是否会带出敏感列。
+// select * 会先查表字段；查不到时按命中处理。
+func (h *TicketHandler) dqlExportHitsSensitive(c *gin.Context, rec *store.Database, sql string) bool {
+	if h == nil || h.Store == nil {
+		return false
+	}
+	raw, err := h.Store.GetGlobalArg(ArgQueryDataMaskColumns)
+	if err != nil || strings.TrimSpace(raw) == "" {
+		return false
+	}
+	cfg := loadQueryMask(raw)
+	if !cfg.Enabled || len(cfg.Columns) == 0 {
+		return false
+	}
+	names, uncertain := colmask.MatchExport(sql, nil, cfg.Columns)
+	if uncertain {
+		if cols, ok := h.dqlExportColumnNames(c, rec, sql); ok {
+			names, uncertain = colmask.MatchExport(sql, cols, cfg.Columns)
+		}
+	}
+	return uncertain || len(names) > 0
+}
+
+func (h *TicketHandler) dqlExportColumnNames(c *gin.Context, rec *store.Database, sql string) (cols []string, ok bool) {
+	if h == nil || h.Store == nil || rec == nil || c == nil {
+		return nil, false
+	}
+	tables := colmask.ExportTables(sql)
+	if len(tables) == 0 {
+		return nil, false
+	}
+	inst, err := resolveInstanceInTenant(h.Store, c, rec.InstanceID)
+	if err != nil || inst == nil {
+		return nil, false
+	}
+	if !dbprobe.HintColumnsSupported(inst.DBType) {
+		return nil, false
+	}
+	password, err := secret.Decrypt(h.Secret, inst.Password)
+	if err != nil {
+		return nil, false
+	}
+	ctx, cancel := context.WithTimeout(c.Request.Context(), 5*time.Second)
+	defer cancel()
+	var all []string
+	for _, ref := range tables {
+		schema, table := dbprobe.SplitHintTable(ref)
+		if table == "" {
+			return nil, false
+		}
+		_, got, err := dbprobe.ListHintColumns(ctx, inst, password, rec.DBName, schema, table)
+		if err != nil {
+			return nil, false
+		}
+		for _, col := range got {
+			all = append(all, col.Name)
+		}
+	}
+	return all, true
 }
 
 // applyIssueListPrefix 用正文前缀补列表上仍空的环境和数据库类型，不把正文放进响应。

@@ -518,6 +518,7 @@ export default function CommonQuery() {
   const suggestEnv = useRef<SuggestEnv>({
     sql: '',
     dbId: '',
+    dbName: '',
     dbType: '',
     tableNames: [],
     ensureTables: () => {},
@@ -2264,6 +2265,7 @@ export default function CommonQuery() {
   suggestEnv.current = {
     sql: (sqlLiveRef.current?.key === activeKey ? sqlLiveRef.current.sql : current?.sql) || '',
     dbId: current?.dbId || '',
+    dbName: current?.dbName || '',
     dbType: current?.dbType || '',
     tableNames: current?.dbId ? tablesMap[current.dbId] || [] : [],
     ensureTables: () => {

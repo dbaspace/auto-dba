@@ -25,10 +25,8 @@ import {
 import DbTypeIcon from '../../components/DbTypeIcon'
 import { useTicketSubmitFreeze } from '../../hooks/useTicketSubmitFreeze'
 import { useWorkOrderDraft } from '../../hooks/useWorkOrderDraft'
+import { matchDqlMask, needPlainApprovers, showEncryptSwitch } from './dqlMask'
 import './DqlExport.css'
-
-const SENSITIVE =
-  /phone|mobile|email|mail|id_card|idcard|身份证|手机|邮箱|password|passwd|secret|token|card_no|bank|身份证号/i
 
 /** 导出 SQL 无 LIMIT 时自动追加的默认行数（前端常量，非全局参数） */
 const DQL_AUTO_LIMIT = 500000
@@ -63,6 +61,7 @@ function emptyForm() {
     sql_content: '',
     assigned_to: '',
     need_sensitive_data: false,
+    encrypt_export: false,
     dba_assigned_to: '',
     security_assigned_to: '',
     description: '',
@@ -137,6 +136,10 @@ export default function DqlExport() {
   const [resultCols, setResultCols] = useState<string[]>([])
   const resultColsRef = useRef(resultCols)
   resultColsRef.current = resultCols
+  const [maskEnabled, setMaskEnabled] = useState(false)
+  const [maskColumns, setMaskColumns] = useState<string[]>([])
+  /** undefined：字段还在查；null：没查到；数组：已查到的列名 */
+  const [knownCols, setKnownCols] = useState<string[] | null | undefined>(undefined)
 
   const rowCount = useMemo(() => {
     const lim = parseLimitFromSQL(form.sql_content)
@@ -147,7 +150,18 @@ export default function DqlExport() {
   const rowCountRef = useRef(rowCount)
   rowCountRef.current = rowCount
 
-  const needStrictApproval = !!(form.need_sensitive_data || rowCount > 500)
+  const activeMaskColumns = maskEnabled ? maskColumns : []
+  const maskMatch = useMemo(
+    () => matchDqlMask(form.sql_content, activeMaskColumns, knownCols),
+    [form.sql_content, activeMaskColumns, knownCols],
+  )
+  const encryptVisible = showEncryptSwitch(maskMatch.hit && !maskMatch.pending, rowCount)
+  const needStrictApproval = needPlainApprovers(maskMatch.hit && !maskMatch.pending, encryptVisible && form.encrypt_export, rowCount)
+  const sensitiveHint = maskMatch.hit && !maskMatch.pending
+    ? (maskMatch.names.length
+      ? `检测到敏感字段：${maskMatch.names.join('、')}`
+      : '无法确认导出列，按可能包含敏感字段处理')
+    : ''
 
   // 动态监听：停顿后若无 LIMIT 则自动补全（失焦/提交仍会再兜底）
   useEffect(() => {
@@ -194,6 +208,7 @@ export default function DqlExport() {
         sql_content: d.sql_content || d.sql || '',
         assigned_to: d.assigned_to || '',
         need_sensitive_data: !!d.need_sensitive_data,
+        encrypt_export: !!d.encrypt_export,
         dba_assigned_to: d.dba_assigned_to || '',
         security_assigned_to: d.security_assigned_to || '',
         description: d.description || '',
@@ -258,16 +273,59 @@ export default function DqlExport() {
 
   const parsedTables = useMemo(() => parseTables(form.sql_content), [form.sql_content])
 
-  const matchMask = useMemo(() => {
-    const cols = resultCols.filter((c) => SENSITIVE.test(c))
-    const sqlHits = [...String(form.sql_content || '').matchAll(/[`"'.\w]+/g)]
-      .map((m) => m[0].replace(/[`"']/g, ''))
-      .filter((n) => SENSITIVE.test(n))
-    const names = [...new Set([...cols, ...sqlHits])]
-    if (!names.length) return []
-    const table = parsedTables[0] || ''
-    return [{ key: names.join(','), table, columns: names }]
-  }, [resultCols, form.sql_content, parsedTables])
+  useEffect(() => {
+    let cancel = false
+    ;(async () => {
+      try {
+        const { data } = await api.get('/config/query-mask')
+        if (cancel) return
+        const cfg = data.data || {}
+        setMaskEnabled(!!cfg.enabled)
+        setMaskColumns(Array.isArray(cfg.columns) ? cfg.columns.map((c: unknown) => String(c)) : [])
+      } catch {
+        if (!cancel) {
+          setMaskEnabled(false)
+          setMaskColumns([])
+        }
+      }
+    })()
+    return () => {
+      cancel = true
+    }
+  }, [])
+
+  useEffect(() => {
+    if (!maskEnabled || !form.database_id || !parsedTables.length) {
+      setKnownCols([])
+      return
+    }
+    let cancel = false
+    setKnownCols(undefined)
+    ;(async () => {
+      const lists = await Promise.all(
+        parsedTables.map(async (table) => {
+          try {
+            const res = await api.get('/databases/' + form.database_id + '/columns', {
+              params: { table },
+              silent: true,
+              timeout: 6000,
+            })
+            const cols = res.data?.data?.columns
+            if (!Array.isArray(cols) || cols.length === 0) return null
+            return cols.map((c: { name?: string } | string) => (typeof c === 'string' ? c : String(c?.name || '')))
+          } catch {
+            return null
+          }
+        }),
+      )
+      if (cancel) return
+      if (lists.some((item) => item == null)) setKnownCols(null)
+      else setKnownCols(lists.flat().filter(Boolean) as string[])
+    })()
+    return () => {
+      cancel = true
+    }
+  }, [maskEnabled, form.database_id, parsedTables])
 
   function onFilterChange(patch: Partial<ReturnType<typeof emptyForm>>) {
     if ('db_type' in patch || 'env' in patch) {
@@ -430,13 +488,21 @@ export default function DqlExport() {
       message.error('SQL语句不能为空')
       return
     }
-    if (parseLimitFromSQL(withLimit) == null) {
+    const limitN = parseLimitFromSQL(withLimit)
+    if (limitN == null) {
       message.error('导出 SQL 必须包含 LIMIT，禁止提交')
       return
     }
+    const matched = matchDqlMask(withLimit, maskEnabled ? maskColumns : [], knownCols)
+    if (matched.pending && limitN <= 500) {
+      message.warning('正在确认导出字段是否包含敏感列')
+      return
+    }
+    const hit = matched.hit && !matched.pending
+    const encrypt = showEncryptSwitch(hit, limitN) && !!f.encrypt_export
+    const strict = needPlainApprovers(hit, encrypt, limitN)
     const hasDBA = !!f.dba_assigned_to
     const hasSec = !!f.security_assigned_to
-    const strict = !!(f.need_sensitive_data || (parseLimitFromSQL(withLimit) ?? rowCount) > 500)
     if (strict) {
       if (hasDBA !== hasSec || !hasDBA) {
         message.error('请同步设置 DBA审批人 和 安全审批人')
@@ -454,10 +520,11 @@ export default function DqlExport() {
         sql_content: withLimit,
         description: f.description,
         assigned_to: f.assigned_to,
-        need_sensitive_data: f.need_sensitive_data,
+        need_sensitive_data: hit && !encrypt,
+        encrypt_export: encrypt,
         dba_assigned_to: strict ? f.dba_assigned_to : '',
         security_assigned_to: strict ? f.security_assigned_to : '',
-        row_count: parseLimitFromSQL(withLimit) ?? rowCount,
+        row_count: limitN,
       })
       message.success('工单创建成功 ' + (data.data?.ticket_no || ''))
       clearOnSubmitSuccess()
@@ -612,20 +679,25 @@ export default function DqlExport() {
             />
           </Form.Item>
 
-          <Form.Item
-            name="need_sensitive_data"
-            label="原文导出敏感字段"
-            valuePropName="checked"
-            extra={
-              matchMask.length ? (
+          {sensitiveHint && !encryptVisible ? (
+            <div className="form-extra" style={{ marginBottom: 12 }}>
+              {sensitiveHint}。本次按原文导出。
+            </div>
+          ) : null}
+          {encryptVisible ? (
+            <Form.Item
+              name="encrypt_export"
+              label="加密导出敏感字段"
+              valuePropName="checked"
+              extra={
                 <div className="form-extra">
-                  检测到敏感字段：{matchMask.map((m) => m.columns.join(', ')).join('；')}（默认加密导出）
+                  {sensitiveHint}。开启后这些列导出为 ***；关闭则导出原文，需填写 DBA 审批人和安全审批人。
                 </div>
-              ) : undefined
-            }
-          >
-            <Switch checkedChildren="开启" unCheckedChildren="关闭" />
-          </Form.Item>
+              }
+            >
+              <Switch checkedChildren="开启" unCheckedChildren="关闭" />
+            </Form.Item>
+          ) : null}
           {needStrictApproval ? (
             <>
               <Form.Item

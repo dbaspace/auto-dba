@@ -117,7 +117,17 @@ func (h *DatabaseHandler) ListTables(c *gin.Context) {
 	}
 	ctx, cancel := context.WithTimeout(c.Request.Context(), 15*time.Second)
 	defer cancel()
-	tables, err := dbprobe.ListTables(ctx, inst, password, rec.DBName)
+	schema := strings.TrimSpace(c.Query("schema"))
+	var tables []string
+	if schema != "" && !strings.EqualFold(schema, rec.DBName) {
+		if !dbprobe.ValidSchemaIdent(schema) {
+			c.JSON(http.StatusOK, gin.H{"data": []string{}})
+			return
+		}
+		tables, err = dbprobe.ListTablesInSchema(ctx, inst, password, rec.DBName, schema)
+	} else {
+		tables, err = dbprobe.ListTables(ctx, inst, password, rec.DBName)
+	}
 	if err != nil {
 		c.JSON(http.StatusOK, gin.H{"data": []string{}, "message": err.Error()})
 		return
