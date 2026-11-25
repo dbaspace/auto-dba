@@ -27,13 +27,13 @@ KeePlus（进程 `auto-dba`）支持多种打包方式。**构建在有 Node 18+
 
 一体包与后端包解压后工作目录须为**包根**（存在 `deploy/node-agent/bin/node-agent`、`deploy/sql-agent/bin/sql-agent` 等），集群部署和 SQL 执行器 SSH 下发无需再本机构建。
 
-可选环境变量：`GOOS` `GOARCH`（默认 `linux`/`amd64`）、`STAMP`（默认时间戳；发版用 `STAMP=v1.12.177`）、`IMAGE_TAG`、`SKIP_PNPM_INSTALL=1`（已有 `node_modules` 时）。
+可选环境变量：`GOOS` `GOARCH`（默认 `linux`/`amd64`）、`STAMP`（默认时间戳；发版用 `STAMP=v1.12.178`）、`IMAGE_TAG`、`SKIP_PNPM_INSTALL=1`（已有 `node_modules` 时）。
 
 ```bash
-STAMP=v1.12.177 ./scripts/pack_release.sh all
-STAMP=v1.12.177 ./scripts/pack_release.sh backend
-STAMP=v1.12.177 ./scripts/pack_release.sh frontend
-IMAGE_TAG=auto-dba:v1.12.177 ./scripts/pack_release.sh docker
+STAMP=v1.12.178 ./scripts/pack_release.sh all
+STAMP=v1.12.178 ./scripts/pack_release.sh backend
+STAMP=v1.12.178 ./scripts/pack_release.sh frontend
+IMAGE_TAG=auto-dba:v1.12.178 ./scripts/pack_release.sh docker
 ```
 
 ## 发布到 GitHub Release（固定流程）
@@ -46,13 +46,13 @@ IMAGE_TAG=auto-dba:v1.12.177 ./scripts/pack_release.sh docker
 # 已 push 的提交 + 写好 docs/changelog-vX.Y.Z.md 后：
 
 # 推荐：打包 + 打 tag + 创建 Release（一体包）
-PACK=1 ./scripts/publish_github_release.sh v1.12.177
+PACK=1 ./scripts/publish_github_release.sh v1.12.178
 
-# 已有 dist/*-v1.12.177.tgz 时只发版
-./scripts/publish_github_release.sh v1.12.177
+# 已有 dist/*-v1.12.178.tgz 时只发版
+./scripts/publish_github_release.sh v1.12.178
 
 # 发版前顺带删若干旧 Release（不删受仓库 Rules 保护的 tag）
-DELETE_RELEASES='v2.3.6 v2.3.7' PACK=1 ./scripts/publish_github_release.sh v1.12.177
+DELETE_RELEASES='v2.3.6 v2.3.7' PACK=1 ./scripts/publish_github_release.sh v1.12.178
 ```
 
 前提：本机能 `git push origin HEAD`；已安装 `gh`。若 Keychain 无凭据，先手动 push 一次或导出 `GH_TOKEN=...`。
@@ -61,7 +61,8 @@ DELETE_RELEASES='v2.3.6 v2.3.7' PACK=1 ./scripts/publish_github_release.sh v1.12
 
 | 版本 | 要点 |
 |------|------|
-| [v1.12.177](changelog-v1.12.177.md) | **当前推荐**。超过 500 行仍可加密导出敏感列，提示改为红底 |
+| [v1.12.178](changelog-v1.12.178.md) | **当前推荐**。打开加密导出后收起红色敏感提示 |
+| [v1.12.177](changelog-v1.12.177.md) | 超过 500 行仍可加密导出敏感列，提示改为红底 |
 | [v1.12.176](changelog-v1.12.176.md) | DQL 按脱敏列导出，查询补全其它库的表名；异地导出须重下发 sql-agent |
 | [v1.12.175](changelog-v1.12.175.md) | StarRocks 改表耗时改用该次任务的 CreateTime 到 FinishTime，须重下发 sql-agent |
 | [v1.12.174](changelog-v1.12.174.md) | StarRocks 改表等到 schema change 结束再记耗时，执行时间保留毫秒 |

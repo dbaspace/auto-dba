@@ -681,9 +681,11 @@ export default function DqlExport() {
 
           {encryptVisible ? (
             <>
-              <div className="sensitive-hint">
-                {sensitiveHint}。开启后这些列导出为 ***；关闭则导出原文，需填写 DBA 审批人和安全审批人。
-              </div>
+              {form.encrypt_export ? null : (
+                <div className="sensitive-hint">
+                  {sensitiveHint}。开启后这些列导出为 ***；关闭则导出原文，需填写 DBA 审批人和安全审批人。
+                </div>
+              )}
               <Form.Item name="encrypt_export" label="加密导出敏感字段" valuePropName="checked">
                 <Switch checkedChildren="开启" unCheckedChildren="关闭" />
               </Form.Item>
