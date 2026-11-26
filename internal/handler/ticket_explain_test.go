@@ -55,8 +55,34 @@ func TestDMLTableProbe(t *testing.T) {
 		t.Fatalf("ddl should not probe, calls=%d ddl=%+v", calls, ddl)
 	}
 	bad := h.checkTicketSQL("DELETE FROM t;", "dml", "postgres", "inst-1", "db_ai_dev", false, "pg.test")
-	if bad.OK || calls != before {
-		t.Fatalf("static failure should not probe: ok=%v calls=%d", bad.OK, calls)
+	if bad.OK || calls != before+1 || len(bad.Statements) != 1 {
+		t.Fatalf("static failure should still probe: ok=%v calls=%d %+v", bad.OK, calls, bad.Statements)
+	}
+	if !strings.Contains(bad.Statements[0].Message, "WHERE") || !strings.Contains(bad.Statements[0].Message, `relation "public.tbl_login_config"`) {
+		t.Fatalf("static and missing table should share one row: %+v", bad.Statements[0])
+	}
+
+	shot := "delete from dfdfdf ; delete from tbl_syncfdfdf where id=0; delete from sdfdsafdfdf where id=0;"
+	dmlTableProbeForCheck = func(string, string, string, string, string) ([]ticketexec.ExplainHit, error) {
+		calls++
+		return []ticketexec.ExplainHit{
+			{SQL: "delete from dfdfdf", ErrText: `ERROR: relation "dfdfdf" does not exist (SQLSTATE 42P01)`},
+			{SQL: "delete from tbl_syncfdfdf where id=0", ErrText: `ERROR: relation "tbl_syncfdfdf" does not exist (SQLSTATE 42P01)`},
+			{SQL: "delete from sdfdsafdfdf where id=0", ErrText: `ERROR: relation "sdfdsafdfdf" does not exist (SQLSTATE 42P01)`},
+		}, nil
+	}
+	both := h.checkTicketSQL(shot, "dml", "postgres", "inst-1", "db_ai_dev", false, "pg.test")
+	if both.OK || len(both.Statements) != 3 {
+		t.Fatalf("want 3 rows: ok=%v %+v", both.OK, both.Statements)
+	}
+	if !strings.Contains(both.Statements[0].Message, "WHERE") || !strings.Contains(both.Statements[0].Message, `relation "dfdfdf"`) {
+		t.Fatalf("first row should keep both errors: %+v", both.Statements[0])
+	}
+	if both.Statements[1].Stage != "explain" || !strings.Contains(both.Statements[1].Message, `relation "tbl_syncfdfdf"`) {
+		t.Fatalf("second: %+v", both.Statements[1])
+	}
+	if both.Statements[2].Stage != "explain" || !strings.Contains(both.Statements[2].Message, `relation "sdfdsafdfdf"`) {
+		t.Fatalf("third: %+v", both.Statements[2])
 	}
 
 	dmlTableProbeForCheck = func(string, string, string, string, string) ([]ticketexec.ExplainHit, error) {

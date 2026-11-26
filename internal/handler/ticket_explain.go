@@ -15,7 +15,7 @@ import (
 // dmlTableProbeForCheck 仅测试注入。生产为 nil，改为按执行路径 EXPLAIN。
 var dmlTableProbeForCheck func(sqlContent, instanceID, dbName, dialDomain, engine string) ([]ticketexec.ExplainHit, error)
 
-// confirmDMLTables 在静态审核通过后确认 PostgreSQL / StarRocks 的 DML 目标表存在。
+// confirmDMLTables 对每条 DML 做 EXPLAIN。静态规则是否通过不影响后续语句。
 func (h *TicketHandler) confirmDMLTables(res sqlcheck.Result, sqlContent, instanceID, dbName, dialDomain, engine string) sqlcheck.Result {
 	var (
 		hits []ticketexec.ExplainHit
@@ -41,10 +41,7 @@ func mergeMissingRelations(res sqlcheck.Result, hits []ticketexec.ExplainHit) sq
 			res.OK = false
 			if i := matchStatementRow(res.Statements, used, hit.SQL); i >= 0 {
 				used[i] = true
-				res.Statements[i].Stage = "explain"
-				res.Statements[i].ErrorLevel = "ERROR"
-				res.Statements[i].Message = hit.ErrText
-				res.Statements[i].RuleID = ""
+				appendMissingRelation(&res.Statements[i], hit.ErrText)
 			}
 		}
 		if strings.TrimSpace(hit.SQL) != "" {
@@ -52,6 +49,27 @@ func mergeMissingRelations(res sqlcheck.Result, hits []ticketexec.ExplainHit) sq
 		}
 	}
 	return res
+}
+
+// appendMissingRelation 把缺表写进这一行。已有静态错误时两条都留下。
+func appendMissingRelation(row *sqlcheck.StatementRow, explainErr string) {
+	if row == nil {
+		return
+	}
+	explainErr = strings.TrimSpace(explainErr)
+	if explainErr == "" {
+		return
+	}
+	if strings.EqualFold(row.ErrorLevel, "ERROR") && strings.TrimSpace(row.Message) != "" && row.Message != "通过" {
+		if !strings.Contains(row.Message, explainErr) {
+			row.Message = row.Message + "\n" + explainErr
+		}
+		return
+	}
+	row.Stage = "explain"
+	row.ErrorLevel = "ERROR"
+	row.Message = explainErr
+	row.RuleID = ""
 }
 
 func matchStatementRow(rows []sqlcheck.StatementRow, used []bool, sqlText string) int {
@@ -88,12 +106,12 @@ func explainBlockMessage(err error) string {
 
 func failTableProbe(res sqlcheck.Result, sqlText, msg string) sqlcheck.Result {
 	res.OK = false
-	res.Statements = []sqlcheck.StatementRow{{
+	res.Statements = append(res.Statements, sqlcheck.StatementRow{
 		Stage:      "explain",
 		ErrorLevel: "ERROR",
 		Message:    msg,
 		SQL:        sqlText,
-	}}
+	})
 	return res
 }
 

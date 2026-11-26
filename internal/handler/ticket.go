@@ -563,7 +563,8 @@ func (h *TicketHandler) checkTicketSQL(sqlContent, issueType, dbType, instanceID
 	}
 	res = sqlcheck.CheckTicketWithRules(sqlContent, issueType, engine, rules)
 	sqlcheck.AttachStatementCount(&res, sqlContent)
-	if !res.OK || skipSchemaCheck || issueType != store.IssueTypeDML {
+	// 某一条静态失败时，其余语句和这条语句仍要 EXPLAIN。
+	if skipSchemaCheck || issueType != store.IssueTypeDML {
 		return res
 	}
 	if engine != "postgres" && engine != "starrocks" {
