@@ -33,17 +33,12 @@ func TestDMLTableProbe(t *testing.T) {
 	sqlText := "INSERT INTO public.tbl_login_config (id) VALUES (1);"
 
 	res := h.checkTicketSQL(sqlText, "dml", "postgres", "inst-1", "db_ai_dev", false, "pg.test")
-	if res.OK || calls != 1 {
-		t.Fatalf("ok=%v calls=%d %+v", res.OK, calls, res)
+	if res.OK || calls != 1 || len(res.Statements) != 1 {
+		t.Fatalf("ok=%v calls=%d rows=%d %+v", res.OK, calls, len(res.Statements), res.Statements)
 	}
-	var found bool
-	for _, row := range res.Statements {
-		if row.ErrorLevel == "ERROR" && strings.Contains(row.Message, `relation "public.tbl_login_config"`) && strings.Contains(row.Message, "第 13 个字符") {
-			found = true
-		}
-	}
-	if !found {
-		t.Fatalf("missing table message: %+v", res.Statements)
+	row := res.Statements[0]
+	if row.Stage != "explain" || row.ErrorLevel != "ERROR" || !strings.Contains(row.Message, `relation "public.tbl_login_config"`) || !strings.Contains(row.Message, "第 13 个字符") {
+		t.Fatalf("missing table should replace the static row: %+v", row)
 	}
 
 	before := calls
@@ -72,8 +67,31 @@ func TestDMLTableProbe(t *testing.T) {
 		}}, nil
 	}
 	col := h.checkTicketSQL(sqlText, "dml", "starrocks", "inst-1", "db_ai_dev", false, "pg.test")
-	if !col.OK {
-		t.Fatalf("column error should not block: %+v", col)
+	if !col.OK || len(col.Statements) != 1 || col.Statements[0].ErrorLevel == "ERROR" {
+		t.Fatalf("column error should stay a pass row: %+v", col.Statements)
+	}
+
+	many := "DELETE FROM dfdfdf WHERE id=0; DELETE FROM tbl_syncfdfdf WHERE id=0; DELETE FROM sdfdsafdfdf WHERE id=0;"
+	dmlTableProbeForCheck = func(string, string, string, string, string) ([]ticketexec.ExplainHit, error) {
+		calls++
+		return []ticketexec.ExplainHit{
+			{SQL: "DELETE FROM dfdfdf WHERE id=0", ErrText: `ERROR: relation "dfdfdf" does not exist (SQLSTATE 42P01)` + "\n位置: 第 21 个字符"},
+			{SQL: "DELETE FROM tbl_syncfdfdf WHERE id=0", ErrText: `ERROR: column "id" does not exist (SQLSTATE 42703)`},
+			{SQL: "DELETE FROM sdfdsafdfdf WHERE id=0", ErrText: `ERROR: relation "sdfdsafdfdf" does not exist (SQLSTATE 42P01)`},
+		}, nil
+	}
+	mixed := h.checkTicketSQL(many, "dml", "postgres", "inst-1", "db_ai_dev", false, "pg.test")
+	if mixed.OK || len(mixed.Statements) != 3 {
+		t.Fatalf("want 3 rows: ok=%v %+v", mixed.OK, mixed.Statements)
+	}
+	if mixed.Statements[0].Stage != "explain" || !strings.Contains(mixed.Statements[0].Message, `relation "dfdfdf"`) {
+		t.Fatalf("first: %+v", mixed.Statements[0])
+	}
+	if mixed.Statements[1].ErrorLevel == "ERROR" || mixed.Statements[1].Stage == "explain" {
+		t.Fatalf("column miss should stay pass: %+v", mixed.Statements[1])
+	}
+	if mixed.Statements[2].Stage != "explain" || !strings.Contains(mixed.Statements[2].Message, `relation "sdfdsafdfdf"`) {
+		t.Fatalf("third: %+v", mixed.Statements[2])
 	}
 
 	dmlTableProbeForCheck = func(string, string, string, string, string) ([]ticketexec.ExplainHit, error) {

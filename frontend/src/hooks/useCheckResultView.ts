@@ -11,17 +11,33 @@ export function normalizeCheckLevel(lv: string): 'ok' | 'warn' | 'error' | 'othe
   return 'other'
 }
 
+/** 语句较多且已有错误时，先看错误行。不足阈值时仍看全部。 */
+export function initialCheckLevelFilter(rowCount: number, errorCount: number): CheckLevelFilter {
+  if (rowCount > 20 && errorCount > 0) return 'error'
+  return 'all'
+}
+
 /**
  * SQL 检测结果：按错误等级过滤 + 视口分页。
- * 新检测结果写入时重置为「全部」。
+ * 新检测结果写入时，超过 20 行且含错误则停在「错误」，否则为「全部」。
  */
 export function useCheckResultView<T extends { error_level?: string }>(rows: T[], reservePx = 400) {
   const [levelFilter, setLevelFilter] = useState<CheckLevelFilter>('all')
 
-  // Reset filter when a new check result set arrives (length / first row identity).
-  const rowsSig = `${rows.length}:${String(rows[0]?.error_level || '')}:${String((rows[0] as { message?: string })?.message || '').slice(0, 40)}`
+  const errorCount = useMemo(() => {
+    let n = 0
+    for (const row of rows) {
+      if (normalizeCheckLevel(String(row.error_level || '')) === 'error') n++
+    }
+    return n
+  }, [rows])
+
+  // 新的检测结果才重置筛选，避免用户点开「通过」后又被盖回去。
+  const rowsSig = `${rows.length}:${errorCount}:${String(rows[0]?.error_level || '')}:${String((rows[0] as { message?: string })?.message || '').slice(0, 40)}`
   useEffect(() => {
-    setLevelFilter('all')
+    setLevelFilter(initialCheckLevelFilter(rows.length, errorCount))
+    // rowsSig 变化才代表换了一批结果。
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [rowsSig])
 
   const counts = useMemo(() => {

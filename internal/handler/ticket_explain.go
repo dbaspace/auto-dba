@@ -29,23 +29,53 @@ func (h *TicketHandler) confirmDMLTables(res sqlcheck.Result, sqlContent, instan
 	if err != nil {
 		return failTableProbe(res, sqlContent, explainBlockMessage(err))
 	}
+	return mergeMissingRelations(res, hits)
+}
+
+// mergeMissingRelations 把缺表写回该语句原有的检测行。缺列等其它错误不改这一行。
+func mergeMissingRelations(res sqlcheck.Result, hits []ticketexec.ExplainHit) sqlcheck.Result {
+	used := make([]bool, len(res.Statements))
 	var prev []string
 	for _, hit := range hits {
 		if hit.ErrText != "" && ticketexec.IsMissingRelation(hit.ErrText) && !ticketexec.RelationCreatedEarlier(prev, hit.ErrText) {
 			res.OK = false
-			res.Statements = append(res.Statements, sqlcheck.StatementRow{
-				Stage:      "explain",
-				ErrorLevel: "ERROR",
-				Message:    hit.ErrText,
-				SQL:        hit.SQL,
-			})
-			return res
+			if i := matchStatementRow(res.Statements, used, hit.SQL); i >= 0 {
+				used[i] = true
+				res.Statements[i].Stage = "explain"
+				res.Statements[i].ErrorLevel = "ERROR"
+				res.Statements[i].Message = hit.ErrText
+				res.Statements[i].RuleID = ""
+			}
 		}
 		if strings.TrimSpace(hit.SQL) != "" {
 			prev = append(prev, hit.SQL)
 		}
 	}
 	return res
+}
+
+func matchStatementRow(rows []sqlcheck.StatementRow, used []bool, sqlText string) int {
+	for i := range rows {
+		if i < len(used) && used[i] {
+			continue
+		}
+		if sameCheckSQL(rows[i].SQL, sqlText) {
+			return i
+		}
+	}
+	return -1
+}
+
+func sameCheckSQL(a, b string) bool {
+	return normalizeCheckSQL(a) == normalizeCheckSQL(b)
+}
+
+func normalizeCheckSQL(s string) string {
+	s = strings.TrimSpace(s)
+	for strings.HasSuffix(s, ";") {
+		s = strings.TrimSpace(strings.TrimSuffix(s, ";"))
+	}
+	return strings.Join(strings.Fields(s), " ")
 }
 
 func explainBlockMessage(err error) string {
@@ -58,12 +88,12 @@ func explainBlockMessage(err error) string {
 
 func failTableProbe(res sqlcheck.Result, sqlText, msg string) sqlcheck.Result {
 	res.OK = false
-	res.Statements = append(res.Statements, sqlcheck.StatementRow{
+	res.Statements = []sqlcheck.StatementRow{{
 		Stage:      "explain",
 		ErrorLevel: "ERROR",
 		Message:    msg,
 		SQL:        sqlText,
-	})
+	}}
 	return res
 }
 
@@ -109,7 +139,6 @@ func probeExplainRemote(ctx context.Context, inst *store.Instance, t ticketexec.
 		Username: t.Username, Password: t.Password, DBName: t.DBName, DBType: t.DBType, Env: inst.IDC,
 	}
 	var hits []ticketexec.ExplainHit
-	var prev []string
 	rest := stmts
 	for len(rest) > 0 {
 		if err := ctx.Err(); err != nil {
@@ -153,7 +182,6 @@ func probeExplainRemote(ctx context.Context, inst *store.Instance, t ticketexec.
 		}
 		for i := 0; i < okN; i++ {
 			hits = append(hits, ticketexec.ExplainHit{SQL: rest[i]})
-			prev = append(prev, rest[i])
 		}
 		failedSQL := ""
 		if okN < len(rest) {
@@ -163,12 +191,6 @@ func probeExplainRemote(ctx context.Context, inst *store.Instance, t ticketexec.
 			failText = item.Error
 		}
 		hits = append(hits, ticketexec.ExplainHit{SQL: failedSQL, ErrText: failText})
-		if ticketexec.IsMissingRelation(failText) && !ticketexec.RelationCreatedEarlier(prev, failText) {
-			return hits, nil
-		}
-		if strings.TrimSpace(failedSQL) != "" {
-			prev = append(prev, failedSQL)
-		}
 		if okN >= len(rest) {
 			return hits, nil
 		}
