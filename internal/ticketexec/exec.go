@@ -680,6 +680,9 @@ func execOne(ctx context.Context, db *sql.DB, t Target, stmt string, collect *Re
 		}
 	}
 	started := time.Now()
+	if EngineOf(t.DBType) == "starrocks" && isExplainStmt(stmt) {
+		return execStarRocksExplain(stmtCtx, t, stmt, collect, started)
+	}
 	alterDB, alterTable, trackAlter, baseline := srAlterBaseline(stmtCtx, db, t, stmt)
 	ret, err := db.ExecContext(stmtCtx, stmt)
 	if err != nil {

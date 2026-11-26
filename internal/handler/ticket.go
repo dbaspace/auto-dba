@@ -563,7 +563,18 @@ func (h *TicketHandler) checkTicketSQL(sqlContent, issueType, dbType, instanceID
 	}
 	res = sqlcheck.CheckTicketWithRules(sqlContent, issueType, engine, rules)
 	sqlcheck.AttachStatementCount(&res, sqlContent)
-	return res
+	if !res.OK || skipSchemaCheck || issueType != store.IssueTypeDML {
+		return res
+	}
+	if engine != "postgres" && engine != "starrocks" {
+		return res
+	}
+	instanceID = strings.TrimSpace(instanceID)
+	dbName = strings.TrimSpace(dbName)
+	if instanceID == "" || dbName == "" {
+		return res
+	}
+	return h.confirmDMLTables(res, sqlContent, instanceID, dbName, dialDomain, engine)
 }
 
 func skippedDDLConstraintResult(sqlContent string) sqlcheck.Result {
