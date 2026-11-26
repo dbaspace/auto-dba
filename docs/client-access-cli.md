@@ -114,7 +114,40 @@ curl -sS "$BASE/api/v1/query" \
 
 查询被拒绝时 HTTP 400，正文 `message` 可直接给调用方。缺少末尾 `LIMIT` 时原文是：`PAT 查询的 SELECT 必须在语句末尾写 LIMIT，例如 LIMIT 100`。
 
-## 6. 停用
+## 6. 使用 keeplus 命令
+
+本仓库提供 `keeplus`，调用方式与上面的 curl 相同：请求带 `Authorization: Bearer adba_pat_...` 和 `X-Client-Type: cli`。发布包在 `bin/keeplus`（linux amd64）。在本仓库编译本机命令：
+
+```bash
+go build -o "$HOME/bin/keeplus" ./cmd/keeplus
+```
+
+先按第 1、2 节开通授权并在「我的访问令牌」签发 PAT，再在自己的项目目录执行：
+
+```bash
+keeplus auth login --url https://平台地址
+```
+
+命令提示粘贴令牌，也可用 `--token`。验证 `GET /api/v1/query/catalog` 成功后，令牌写入 `~/.keeplus/config.yaml`（权限 0600），并在当前工作区写入 `.cursor/rules/keeplus-query.mdc`。验证失败不保存令牌，也不写这份规则。从别的目录登录时用 `--workspace <工作区根目录>`。
+
+工作区可以另放 `.keeplus.yaml`，只写默认库，例如 `database: ods`。这个文件不读取其中的 `token`。
+
+```bash
+keeplus catalog
+keeplus tables --database ods
+keeplus query --database ods --sql "SELECT id FROM t LIMIT 100"
+keeplus instances --engine redis
+keeplus redis --instance 缓存 --db 0 --command "GET k"
+keeplus kafka topics --instance 日志
+keeplus kafka messages --instance 日志 --topic orders --limit 20
+keeplus shell
+```
+
+`SELECT` / `WITH` 仍须在语句末尾自带 `LIMIT`，命令不会改写 SQL。库名或实例名不唯一时，改用 id。`keeplus shell` 里用 `\mode sql|redis|kafka` 切换，`\q` 退出。
+
+登录成功后，在该工作区窗口里用自然语言提问时，AI 按写入的规则调用 `keeplus query` 执行只读 SQL，并把结果回答在对话里。
+
+## 7. 停用
 
 - 用户在「我的访问令牌」吊销某一条，只失效这一条。
 - 管理员在「客户端访问授权」吊销授权，该用户全部 PAT 失效。

@@ -77,6 +77,7 @@ build_backend() {
   echo "[pack] go build GOOS=${GOOS} GOARCH=${GOARCH}"
   mkdir -p bin
   CGO_ENABLED=0 GOOS="$GOOS" GOARCH="$GOARCH" go build -o "bin/auto-dba" ./cmd/auto-dba
+  CGO_ENABLED=0 GOOS="$GOOS" GOARCH="$GOARCH" go build -o "bin/keeplus" ./cmd/keeplus
 }
 
 # SSH 下发用 Agent（相对包根路径与 Resolve*Artifact 一致）
@@ -242,6 +243,7 @@ if [[ "$MODE" == "backend" ]]; then
   build_backend
   build_agents
   cp -a bin/auto-dba "$STAGE/bin/auto-dba"
+  cp -a bin/keeplus "$STAGE/bin/keeplus"
   copy_config_examples "$STAGE/config"
   copy_terminal_runtime "$STAGE"
   copy_starrocks_webroot "$STAGE"
@@ -280,6 +282,7 @@ build_backend
 build_agents
 cp -a frontend/dist "$STAGE/frontend/dist"
 cp -a bin/auto-dba "$STAGE/bin/auto-dba"
+cp -a bin/keeplus "$STAGE/bin/keeplus"
 copy_config_examples "$STAGE/config"
 copy_terminal_runtime "$STAGE"
 copy_starrocks_webroot "$STAGE"

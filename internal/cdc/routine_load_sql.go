@@ -30,11 +30,7 @@ func srMetaColumnLines(cols []pgCol) []string {
 }
 
 func routineLoadSchemaMode(s string) string {
-	s = strings.TrimSpace(s)
-	if s == "" || strings.EqualFold(s, "with_schema") {
-		return "with_schema"
-	}
-	return "without_schema"
+	return NormalizeMessageSchemaMode(s)
 }
 
 func isSRTableMetaName(name string) bool {

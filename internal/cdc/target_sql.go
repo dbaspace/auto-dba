@@ -289,6 +289,14 @@ func NormalizeMessageSchemaMode(s string) string {
 	return "without_schema"
 }
 
+// ResolveChildMessageSchemaMode 加表子任务的消息格式。父任务已写明时用父任务，否则用连接器。空值归一为不带 Schema。
+func ResolveChildMessageSchemaMode(parentMode, connectorMode string) string {
+	if strings.TrimSpace(parentMode) != "" {
+		return NormalizeMessageSchemaMode(parentMode)
+	}
+	return NormalizeMessageSchemaMode(connectorMode)
+}
+
 func IsWithoutSchema(s string) bool {
 	return NormalizeMessageSchemaMode(s) == "without_schema"
 }

@@ -468,6 +468,12 @@ func (h *CDCHandler) createChildFromPublication(c *gin.Context, taskType string)
 		}
 	}
 	parentExtra := cdc.ParseTaskExtra(parent.Description)
+	connectorMode := ""
+	if id := strings.TrimSpace(parentExtra["connector_id"]); id != "" && h.Store != nil {
+		if conn, _ := h.Store.VisibleConnector(id, middleware.TenantID(c), middleware.UserID(c), platformAdminAuditing(h.Store, c)); conn != nil {
+			connectorMode = conn.MessageSchemaMode
+		}
+	}
 	suffix := "加表"
 	if taskType == "remove_table" {
 		suffix = "移除表"
@@ -480,8 +486,9 @@ func (h *CDCHandler) createChildFromPublication(c *gin.Context, taskType string)
 		"publication_name": parentExtra["publication_name"], "slot_name": parentExtra["slot_name"],
 		"connector_name": parentExtra["connector_name"], "topic_prefix": parentExtra["topic_prefix"],
 		"debezium_mode": parentExtra["debezium_mode"], "connector_id": parentExtra["connector_id"],
-		"connect_base_url": parentExtra["connect_base_url"],
-		"env":              parentExtra["env"], "auto_create_table": parentExtra["auto_create_table"] != "false",
+		"message_schema_mode": cdc.ResolveChildMessageSchemaMode(parentExtra["message_schema_mode"], connectorMode),
+		"connect_base_url":    parentExtra["connect_base_url"],
+		"env":                 parentExtra["env"], "auto_create_table": parentExtra["auto_create_table"] != "false",
 	}
 	child := store.CDCTask{
 		Name: parent.Name + "_" + suffix, TaskType: taskType, ParentID: parent.ID,

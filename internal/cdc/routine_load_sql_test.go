@@ -15,6 +15,28 @@ func TestRoutineLoadCoversColumns(t *testing.T) {
 	}
 }
 
+func TestResolveChildMessageSchemaMode(t *testing.T) {
+	if got := ResolveChildMessageSchemaMode("with_schema", "without_schema"); got != "with_schema" {
+		t.Fatalf("parent wins: %s", got)
+	}
+	if got := ResolveChildMessageSchemaMode("", "with_schema"); got != "with_schema" {
+		t.Fatalf("connector fallback: %s", got)
+	}
+	if got := ResolveChildMessageSchemaMode("", ""); got != "without_schema" {
+		t.Fatalf("empty defaults without_schema: %s", got)
+	}
+}
+
+func TestRenderRoutineLoadEmptySchemaModeIsUnwrap(t *testing.T) {
+	sql := renderRoutineLoadSQL("db", "orders", "rl_orders", []pgCol{{Name: "id", UDT: "int8"}}, 3, "k:9092", []string{"t"}, "after_only", "", "")
+	if strings.Contains(sql, "jsonpaths") || strings.Contains(sql, "get_json_string(payload") {
+		t.Fatalf("empty schema mode should be without_schema: %s", sql)
+	}
+	if !strings.Contains(sql, "`is_physical_deleted`=`__deleted`") {
+		t.Fatalf("missing deleted mapping: %s", sql)
+	}
+}
+
 func TestRenderRoutineLoadWithoutSchemaMapsDeleted(t *testing.T) {
 	sql := renderRoutineLoadSQL("db", "orders", "rl_orders", []pgCol{{Name: "id", UDT: "int8"}}, 3, "k:9092", []string{"t"}, "after_only", "", "without_schema")
 	if strings.Contains(sql, "jsonpaths") {
