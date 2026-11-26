@@ -109,7 +109,8 @@ export default function Users() {
   const [usernameQuery, setUsernameQuery] = useState('')
   const [page, setPage] = useState(1)
   const [pageSize, setPageSize] = useState(10)
-  const { isAdmin } = usePermission()
+  const { isAdmin, hasUrn } = usePermission()
+  const canManageMembers = hasUrn(Perm.tenants.members)
   const [pending, setPending] = useState<any[]>([])
   const [reviewingId, setReviewingId] = useState('')
   const me = currentUserId()
@@ -121,6 +122,7 @@ export default function Users() {
     email: '',
     lark_email: '',
     role_ids: [] as string[],
+    tenant_role_ids: [] as string[],
   })
 
   async function syncLark() {
@@ -233,6 +235,10 @@ export default function Users() {
             email: row.email || '',
             lark_email: row.lark_email || '',
             role_ids: ids,
+            tenant_role_ids:
+              currentTenantId && Object.prototype.hasOwnProperty.call(tenantRoleMap, row.id)
+                ? [...(tenantRoleMap[row.id] || [])]
+                : [],
           }
         : {
             id: '',
@@ -242,6 +248,7 @@ export default function Users() {
             email: '',
             lark_email: '',
             role_ids: roles[0]?.id ? [roles[0].id] : [],
+            tenant_role_ids: [],
           },
     )
     setVisible(true)
@@ -256,6 +263,15 @@ export default function Users() {
       message.warning('请至少选择一个角色')
       return
     }
+    const editingTenantRole =
+      !!form.id &&
+      !!currentTenantId &&
+      Object.prototype.hasOwnProperty.call(tenantRoleMap, form.id) &&
+      canManageMembers
+    if (editingTenantRole && !form.tenant_role_ids?.length) {
+      message.warning('请至少选择一个租户角色')
+      return
+    }
     const payload = {
       username: form.username,
       password: form.password,
@@ -264,8 +280,26 @@ export default function Users() {
       role_ids: form.role_ids,
       role_id: form.role_ids[0],
     }
-    if (form.id) await api.put('/users/' + form.id, { ...payload, lark_email: (form.lark_email || '').trim() })
-    else await api.post('/users', payload)
+    try {
+      if (form.id) await api.put('/users/' + form.id, { ...payload, lark_email: (form.lark_email || '').trim() })
+      else await api.post('/users', payload)
+    } catch {
+      return
+    }
+    if (editingTenantRole) {
+      try {
+        await api.put(
+          `/tenants/${currentTenantId}/members`,
+          { user_id: form.id, role_ids: form.tenant_role_ids },
+          { silent: true },
+        )
+      } catch (e: any) {
+        message.error(
+          '平台资料已保存，租户角色未改：' + (e?.response?.data?.message || e?.message || '保存失败'),
+        )
+        return
+      }
+    }
     message.success('已保存')
     setVisible(false)
     await load()
@@ -635,7 +669,7 @@ export default function Users() {
           ) : null}
           <Form.Item
             label="平台角色"
-            extra="可多选，列表全部展示；权限为并集。首位为主角色（JWT/兼容）。业务侧栏看「租户角色」（租户成员里配置）。"
+            extra="可多选，列表全部展示；权限为并集。首位为主角色（JWT/兼容）。当前租户里的侧栏看下面的租户角色。"
           >
             <Select
               mode="multiple"
@@ -646,6 +680,32 @@ export default function Users() {
               placeholder="请选择角色"
             />
           </Form.Item>
+          {form.id && currentTenantId ? (
+            <Form.Item
+              label="租户角色"
+              extra={
+                !Object.prototype.hasOwnProperty.call(tenantRoleMap, form.id)
+                  ? '非本租户成员。到租户管理的成员里添加后，才能在这里修改。'
+                  : canManageMembers
+                    ? '只改当前租户。可多选，至少保留一个。保存后对方刷新页面，侧栏按新角色显示。'
+                    : '没有管理租户成员权限，不能在这里修改。'
+              }
+            >
+              {Object.prototype.hasOwnProperty.call(tenantRoleMap, form.id) ? (
+                <Select
+                  mode="multiple"
+                  style={{ width: '100%' }}
+                  disabled={!canManageMembers}
+                  value={form.tenant_role_ids}
+                  onChange={(v) => setForm((f) => ({ ...f, tenant_role_ids: v }))}
+                  options={roles.map((r) => ({ value: r.id, label: r.name }))}
+                  placeholder="请选择租户角色"
+                />
+              ) : (
+                <span style={{ color: '#999' }}>非本租户成员</span>
+              )}
+            </Form.Item>
+          ) : null}
         </Form>
       </Modal>
       <Modal

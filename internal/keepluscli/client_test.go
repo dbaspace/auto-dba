@@ -170,6 +170,13 @@ func TestLoginWritesConfigOnlyAfterCatalog(t *testing.T) {
 	if strings.Contains(string(rule), "adba_pat_ok") || !strings.Contains(string(rule), "keeplus query") {
 		t.Fatalf("rule %s", rule)
 	}
+	agents, err := os.ReadFile(filepath.Join(ws, "AGENTS.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(agents), "<!-- keeplus-query -->") || strings.Contains(string(agents), "adba_pat_ok") {
+		t.Fatalf("agents %s", agents)
+	}
 
 	bad := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusForbidden)
@@ -189,6 +196,20 @@ func TestLoginWritesConfigOnlyAfterCatalog(t *testing.T) {
 	}
 	if _, statErr := os.Stat(filepath.Join(ws2, ".cursor", "rules", "keeplus-query.mdc")); !os.IsNotExist(statErr) {
 		t.Fatal("failed login must not write rule")
+	}
+	if _, statErr := os.Stat(filepath.Join(ws2, "AGENTS.md")); !os.IsNotExist(statErr) {
+		t.Fatal("failed login must not write AGENTS.md")
+	}
+}
+
+func TestMergeAgentsSectionKeepsOtherText(t *testing.T) {
+	existing := "# 项目\n\n保留这段。\n\n<!-- keeplus-query -->\n旧说明\n<!-- /keeplus-query -->\n\n后面也保留。\n"
+	next := mergeAgentsSection(existing, "<!-- keeplus-query -->\n新说明\n<!-- /keeplus-query -->\n")
+	if !strings.Contains(next, "保留这段。") || !strings.Contains(next, "后面也保留。") || !strings.Contains(next, "新说明") {
+		t.Fatalf("merged %s", next)
+	}
+	if strings.Contains(next, "旧说明") {
+		t.Fatalf("old section remains %s", next)
 	}
 }
 

@@ -80,6 +80,19 @@ build_backend() {
   CGO_ENABLED=0 GOOS="$GOOS" GOARCH="$GOARCH" go build -o "bin/keeplus" ./cmd/keeplus
 }
 
+# 给开发下载的四套命令。bin/keeplus 仍是运行平台自己的那一份。
+build_keeplus_downloads() {
+  local dest="$1"
+  mkdir -p "$dest"
+  local goos goarch
+  for goos in darwin linux; do
+    for goarch in amd64 arm64; do
+      echo "[pack] keeplus ${goos}/${goarch}"
+      CGO_ENABLED=0 GOOS="$goos" GOARCH="$goarch" go build -o "$dest/keeplus-${goos}-${goarch}" ./cmd/keeplus
+    done
+  done
+}
+
 # SSH 下发用 Agent（相对包根路径与 Resolve*Artifact 一致）
 build_agents() {
   need_cmd go
@@ -244,6 +257,7 @@ if [[ "$MODE" == "backend" ]]; then
   build_agents
   cp -a bin/auto-dba "$STAGE/bin/auto-dba"
   cp -a bin/keeplus "$STAGE/bin/keeplus"
+  build_keeplus_downloads "$STAGE/assets/keeplus"
   copy_config_examples "$STAGE/config"
   copy_terminal_runtime "$STAGE"
   copy_starrocks_webroot "$STAGE"
@@ -252,7 +266,7 @@ if [[ "$MODE" == "backend" ]]; then
   cat >"$STAGE/README-RELEASE.txt" <<EOF
 KeePlus 后端 API 包
 ==================
-含二进制、主机终端运行文件（scripts/terminal、assets/terminal）、
+含二进制、开发下载用的 keeplus（assets/keeplus）、主机终端运行文件（scripts/terminal、assets/terminal）、
 SR 控制台样式（assets/starrocks-webroot）、
 Nacos 控制台静态资源（assets/nacos-console，若有），以及
 Node/DB/Platform Agent 与 SQL 执行器 sql-agent（deploy/*/bin），无前端。
@@ -283,6 +297,7 @@ build_agents
 cp -a frontend/dist "$STAGE/frontend/dist"
 cp -a bin/auto-dba "$STAGE/bin/auto-dba"
 cp -a bin/keeplus "$STAGE/bin/keeplus"
+build_keeplus_downloads "$STAGE/assets/keeplus"
 copy_config_examples "$STAGE/config"
 copy_terminal_runtime "$STAGE"
 copy_starrocks_webroot "$STAGE"
@@ -295,7 +310,7 @@ fi
 cat >"$STAGE/README-RELEASE.txt" <<EOF
 KeePlus 一体发布包（推荐 CentOS 手工部署）
 ========================================
-工作目录必须为本包根（含 frontend/dist、scripts/terminal、assets/terminal、
+工作目录必须为本包根（含 frontend/dist、assets/keeplus、scripts/terminal、assets/terminal、
 assets/starrocks-webroot、assets/nacos-console（若有）、deploy/*/bin Agent 制品）。
 
 1. 配置 Nacos 或 config/config.yaml

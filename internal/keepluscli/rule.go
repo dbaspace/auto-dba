@@ -3,14 +3,10 @@ package keepluscli
 import (
 	"os"
 	"path/filepath"
+	"strings"
 )
 
-const workspaceRule = `---
-description: 用 keeplus 把提问写成只读 SQL 并执行
-alwaysApply: true
----
-
-用户用自然语言询问数据库中的数据时，按下面做：
+const queryInstructions = `用户用自然语言询问数据库中的数据时，按下面做：
 
 1. 先看工作区 ` + "`.keeplus.yaml`" + ` 的 ` + "`database`" + `。没有则执行 ` + "`keeplus catalog`" + `。同名库多于一个时，先向用户确认。
 2. 把问题写成只读 SQL。` + "`SELECT`" + ` 和 ` + "`WITH`" + ` 必须在语句末尾自带正数 ` + "`LIMIT`" + `。
@@ -20,11 +16,68 @@ alwaysApply: true
 6. 不要执行 INSERT、UPDATE、DELETE 或 DDL。
 `
 
-// WriteWorkspaceRule 在工作区写入给 AI 使用的查询规则。已有同名文件时只覆盖这一份。
+const workspaceRule = `---
+description: 用 keeplus 把提问写成只读 SQL 并执行
+alwaysApply: true
+---
+
+` + queryInstructions
+
+const agentsBegin = "<!-- keeplus-query -->"
+const agentsEnd = "<!-- /keeplus-query -->"
+
+const agentsSection = agentsBegin + `
+用 keeplus 把提问写成只读 SQL 并执行。
+
+` + queryInstructions + agentsEnd + "\n"
+
+// WriteWorkspaceRule 写入 Cursor 规则，并在 AGENTS.md 中更新 Codex 使用的同一段说明。
 func WriteWorkspaceRule(workspace string) error {
 	dir := filepath.Join(workspace, ".cursor", "rules")
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return err
 	}
-	return os.WriteFile(filepath.Join(dir, "keeplus-query.mdc"), []byte(workspaceRule), 0o644)
+	if err := os.WriteFile(filepath.Join(dir, "keeplus-query.mdc"), []byte(workspaceRule), 0o644); err != nil {
+		return err
+	}
+	return writeAgentsSection(filepath.Join(workspace, "AGENTS.md"))
+}
+
+func writeAgentsSection(path string) error {
+	existing := ""
+	raw, err := os.ReadFile(path)
+	if err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	if err == nil {
+		existing = string(raw)
+	}
+	next := mergeAgentsSection(existing, agentsSection)
+	return os.WriteFile(path, []byte(next), 0o644)
+}
+
+func mergeAgentsSection(existing, section string) string {
+	begin := strings.Index(existing, agentsBegin)
+	if begin < 0 {
+		if existing == "" {
+			return section
+		}
+		if !strings.HasSuffix(existing, "\n") {
+			existing += "\n"
+		}
+		if !strings.HasSuffix(existing, "\n\n") {
+			existing += "\n"
+		}
+		return existing + section
+	}
+	rest := existing[begin+len(agentsBegin):]
+	endRel := strings.Index(rest, agentsEnd)
+	if endRel < 0 {
+		return existing[:begin] + section
+	}
+	tail := rest[endRel+len(agentsEnd):]
+	if len(tail) > 0 && tail[0] == '\n' {
+		tail = tail[1:]
+	}
+	return existing[:begin] + section + tail
 }

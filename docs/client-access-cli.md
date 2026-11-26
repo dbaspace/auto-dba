@@ -116,19 +116,23 @@ curl -sS "$BASE/api/v1/query" \
 
 ## 6. 使用 keeplus 命令
 
-本仓库提供 `keeplus`，调用方式与上面的 curl 相同：请求带 `Authorization: Bearer adba_pat_...` 和 `X-Client-Type: cli`。发布包在 `bin/keeplus`（linux amd64）。在本仓库编译本机命令：
+本仓库提供 `keeplus`，调用方式与上面的 curl 相同：请求带 `Authorization: Bearer adba_pat_...` 和 `X-Client-Type: cli`。
+
+在「我的访问令牌」下载与当前平台一致的命令。页面按本机系统标出 macOS Apple 芯片、macOS Intel、Linux amd64、Linux arm64 中的一份，其余三份也可以下载。下载后 `chmod +x`，放到 `PATH`（例如 `$HOME/bin`）。平台安装目录没有 `assets/keeplus/` 时，页面会说明在本仓库编译：
 
 ```bash
 go build -o "$HOME/bin/keeplus" ./cmd/keeplus
 ```
 
-先按第 1、2 节开通授权并在「我的访问令牌」签发 PAT，再在自己的项目目录执行：
+一体包里的 `bin/keeplus` 仍是运行平台自己的那一份。给开发下载的四份在 `assets/keeplus/`。
+
+先按第 1、2 节开通授权并在「我的访问令牌」签发 PAT，类型选 **cli**，再在自己的项目目录执行：
 
 ```bash
 keeplus auth login --url https://平台地址
 ```
 
-命令提示粘贴令牌，也可用 `--token`。验证 `GET /api/v1/query/catalog` 成功后，令牌写入 `~/.keeplus/config.yaml`（权限 0600），并在当前工作区写入 `.cursor/rules/keeplus-query.mdc`。验证失败不保存令牌，也不写这份规则。从别的目录登录时用 `--workspace <工作区根目录>`。
+命令提示粘贴令牌，也可用 `--token`。验证 `GET /api/v1/query/catalog` 成功后，令牌写入 `~/.keeplus/config.yaml`（权限 0600）。Cursor 使用 `.cursor/rules/keeplus-query.mdc`。Codex 使用项目根目录 `AGENTS.md` 里 `<!-- keeplus-query -->` 到 `<!-- /keeplus-query -->` 这一段，文件中已有的其它说明会保留。验证失败不保存令牌，也不写这两份说明。从别的目录登录时用 `--workspace <工作区根目录>`。
 
 工作区可以另放 `.keeplus.yaml`，只写默认库，例如 `database: ods`。这个文件不读取其中的 `token`。
 
@@ -145,7 +149,7 @@ keeplus shell
 
 `SELECT` / `WITH` 仍须在语句末尾自带 `LIMIT`，命令不会改写 SQL。库名或实例名不唯一时，改用 id。`keeplus shell` 里用 `\mode sql|redis|kafka` 切换，`\q` 退出。
 
-登录成功后，在该工作区窗口里用自然语言提问时，AI 按写入的规则调用 `keeplus query` 执行只读 SQL，并把结果回答在对话里。
+登录成功后，在该项目窗口里用自然语言提问时，Cursor 和 Codex 都按写入的说明调用 `keeplus query` 执行只读 SQL，并把结果回答在对话里。
 
 ## 7. 停用
 

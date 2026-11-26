@@ -1,6 +1,7 @@
 package handler
 
 import (
+	"fmt"
 	"net/http"
 	"strconv"
 	"strings"
@@ -9,6 +10,7 @@ import (
 	"github.com/gin-gonic/gin"
 
 	"auto-dba/internal/clientaccess"
+	"auto-dba/internal/keeplusdist"
 	"auto-dba/internal/middleware"
 	"auto-dba/internal/store"
 )
@@ -221,6 +223,21 @@ func (h *ClientAccessHandler) RevokeMyPAT(c *gin.Context) {
 		return
 	}
 	c.JSON(http.StatusOK, gin.H{"message": "ok"})
+}
+
+func (h *ClientAccessHandler) ListKeeplus(c *gin.Context) {
+	c.JSON(http.StatusOK, gin.H{"data": keeplusdist.List(keeplusdist.DefaultRoots())})
+}
+
+func (h *ClientAccessHandler) DownloadKeeplus(c *gin.Context) {
+	name := c.Param("name")
+	path, err := keeplusdist.Open(keeplusdist.DefaultRoots(), name)
+	if err != nil {
+		c.JSON(http.StatusNotFound, gin.H{"message": err.Error()})
+		return
+	}
+	c.Header("Content-Disposition", fmt.Sprintf(`attachment; filename="%s"`, name))
+	c.File(path)
 }
 
 func (h *ClientAccessHandler) ListAPIAudits(c *gin.Context) {

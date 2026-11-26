@@ -232,6 +232,8 @@ func Init(e *gin.Engine, d Deps) {
 		ca.POST("/pats", d.ClientAccess.CreateMyPAT)
 		ca.DELETE("/pats/:id", d.ClientAccess.RevokeMyPAT)
 		ca.GET("/api-audits", d.ClientAccess.ListAPIAudits)
+		ca.GET("/keeplus", d.ClientAccess.ListKeeplus)
+		ca.GET("/keeplus/:name", d.ClientAccess.DownloadKeeplus)
 	}
 
 	secured.GET("/settings/ldap", d.Ldap.Get)

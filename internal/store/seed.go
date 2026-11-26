@@ -1753,6 +1753,41 @@ func (d *DB) ensureClientAccessMenus(now string) error {
 			return err
 		}
 	}
+	return d.grantMyAccessTokensToQueryRoles()
+}
+
+// grantMyAccessTokensToQueryRoles 给已经能查库的角色补上「我的访问令牌」。已有该菜单则跳过。
+func (d *DB) grantMyAccessTokensToQueryRoles() error {
+	rows, err := d.Query(`SELECT DISTINCT role_id FROM tbl_role_menus WHERE menu_id IN ('m-query', 'm-data-query')`)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	var roleIDs []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return err
+		}
+		if strings.TrimSpace(id) != "" {
+			roleIDs = append(roleIDs, id)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	for _, roleID := range roleIDs {
+		var n int
+		if err := d.QueryRow(`SELECT COUNT(*) FROM tbl_role_menus WHERE role_id=? AND menu_id=?`, roleID, "m-cfg-my-access-tokens").Scan(&n); err != nil {
+			return err
+		}
+		if n > 0 {
+			continue
+		}
+		if _, err := d.Exec(`INSERT INTO tbl_role_menus(role_id, menu_id) VALUES(?,?)`, roleID, "m-cfg-my-access-tokens"); err != nil {
+			return err
+		}
+	}
 	return nil
 }
 

@@ -54,6 +54,6 @@ func Login(ctx context.Context, opt LoginOptions) error {
 	if err := WriteWorkspaceRule(workspace); err != nil {
 		return err
 	}
-	_, err = fmt.Fprintf(opt.Out, "已登录，可见库 %d 个。工作区规则已写入 %s\n", len(cat.Databases), workspace)
+	_, err = fmt.Fprintf(opt.Out, "已登录，可见库 %d 个。Cursor 规则与 Codex 说明已写入 %s\n", len(cat.Databases), workspace)
 	return err
 }

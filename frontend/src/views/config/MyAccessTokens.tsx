@@ -2,6 +2,7 @@ import React, { useEffect, useState } from 'react'
 import { Alert, Button, Input, InputNumber, Modal, Popconfirm, Select, Space, Tag, Typography, message } from 'antd'
 import ResponsiveTable from '../../components/ResponsiveTable'
 import api from '../../api/request'
+import { KEEPLUS_FILES, matchKeeplusName } from './keeplusDownload'
 import './LoginLogs.css'
 
 interface StatusData {
@@ -40,6 +41,8 @@ export default function MyAccessTokens() {
   const [clientType, setClientType] = useState('mcp')
   const [days, setDays] = useState<number | null>(90)
   const [createdToken, setCreatedToken] = useState('')
+  const [keeplus, setKeeplus] = useState<Record<string, { exists?: boolean }>>({})
+  const [matched, setMatched] = useState('')
 
   async function load() {
     setLoading(true)
@@ -59,7 +62,40 @@ export default function MyAccessTokens() {
 
   useEffect(() => {
     load()
+    api.get('/client-access/keeplus', { silent: true }).then(({ data }) => {
+      const map: Record<string, { exists?: boolean }> = {}
+      for (const it of data?.data || []) map[it.name] = it
+      setKeeplus(map)
+    }).catch(() => setKeeplus({}))
+    const nav = navigator as Navigator & {
+      userAgentData?: { platform?: string; getHighEntropyValues?: (hints: string[]) => Promise<{ architecture?: string; platform?: string }> }
+    }
+    const platform = nav.userAgentData?.platform || navigator.platform || ''
+    if (!nav.userAgentData?.getHighEntropyValues) {
+      setMatched(matchKeeplusName(platform, ''))
+      return
+    }
+    nav.userAgentData.getHighEntropyValues(['architecture', 'platform']).then((v) => {
+      setMatched(matchKeeplusName(v.platform || platform, v.architecture || ''))
+    }).catch(() => setMatched(''))
   }, [])
+
+  const loginCmd = `keeplus auth login --url ${window.location.origin}`
+  const anyKeeplus = Object.values(keeplus).some((it) => it.exists)
+
+  async function downloadKeeplus(name: string) {
+    try {
+      const res = await api.get('/client-access/keeplus/' + name, { responseType: 'blob' })
+      const url = URL.createObjectURL(res.data)
+      const a = document.createElement('a')
+      a.href = url
+      a.download = name
+      a.click()
+      URL.revokeObjectURL(url)
+    } catch {
+      /* 拦截器已提示 */
+    }
+  }
 
   async function createPAT() {
     try {
@@ -106,6 +142,36 @@ export default function MyAccessTokens() {
           style={{ marginBottom: 12 }}
         />
       )}
+      <div style={{ margin: '12px 0 16px', padding: 12, border: '1px solid var(--ant-color-border, #f0f0f0)', borderRadius: 8 }}>
+        <Typography.Title level={5} style={{ marginTop: 0 }}>使用 keeplus</Typography.Title>
+        <p className="hint">
+          签发时类型选 cli。下载的是当前这台平台附带的命令，和这台平台的接口一致。下载后执行 chmod +x，并放到 PATH，例如 $HOME/bin。
+        </p>
+        <Space wrap>
+          {KEEPLUS_FILES.map((f) => (
+            <Button
+              key={f.name}
+              type={matched === f.name ? 'primary' : 'default'}
+              disabled={Object.keys(keeplus).length > 0 && !keeplus[f.name]?.exists}
+              onClick={() => downloadKeeplus(f.name)}
+            >
+              下载 {f.label}{matched === f.name ? '（本机）' : ''}
+            </Button>
+          ))}
+        </Space>
+        {!anyKeeplus ? (
+          <p className="hint">本机平台未附带各系统的 keeplus。在本仓库执行 go build -o "$HOME/bin/keeplus" ./cmd/keeplus。</p>
+        ) : null}
+        {!matched ? <p className="hint">未能识别本机芯片时，请按自己的系统选择上面的文件。</p> : null}
+        <p className="hint">在自己的项目目录执行：</p>
+        <Typography.Paragraph copyable={{ text: loginCmd }} code>{loginCmd}</Typography.Paragraph>
+        <p className="hint">
+          命令会提示粘贴刚签发的令牌。验证成功后，令牌保存在本机 ~/.keeplus/config.yaml。Cursor 读取 .cursor/rules/keeplus-query.mdc，Codex 读取项目根目录 AGENTS.md 里的 keeplus 段落。之后在该项目窗口用自然语言提问，两个工具都会按这份说明执行只读查询。SELECT 和 WITH 末尾必须自带 LIMIT。
+        </p>
+        <p className="hint">
+          也可直接使用 keeplus catalog、tables、query、instances、redis、kafka、shell。停用时在本页吊销令牌；管理员在「客户端访问授权」吊销授权后，该用户的全部令牌失效。
+        </p>
+      </div>
       <div className="toolbar">
         <Button type="primary" disabled={!status.has_grant} onClick={() => setOpen(true)}>
           签发令牌
