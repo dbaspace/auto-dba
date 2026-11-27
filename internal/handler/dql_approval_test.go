@@ -139,6 +139,20 @@ func TestDQLExportWantsMaskOnlyWhenSet(t *testing.T) {
 	}
 }
 
+func TestDQLNamedApproverError(t *testing.T) {
+	err := dqlNamedApproverError("DBA审批人", nil, "dingyi")
+	if err == nil || !strings.Contains(err.Error(), "未配置DBA审批人") || !strings.Contains(err.Error(), "敏感数据脱敏") {
+		t.Fatalf("empty list: %v", err)
+	}
+	err = dqlNamedApproverError("安全审批人", []string{"sec1"}, "other")
+	if err == nil || !strings.Contains(err.Error(), "不在导出审批人名单中") {
+		t.Fatalf("outsider: %v", err)
+	}
+	if err := dqlNamedApproverError("DBA审批人", []string{"DingYi"}, "dingyi"); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestMarkDQLRejected_KeepsAssigneePhase(t *testing.T) {
 	extra, err := buildDQLSubmitExtra(&ticketSubmitReq{
 		DBAAssigned: "dba1",

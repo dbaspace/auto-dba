@@ -119,6 +119,9 @@ func (d *DB) migrateFast() error {
 			if err := d.ensureUserRegistrationTable(); err != nil {
 				return err
 			}
+			if err := d.ensureDQLApprovalSettingsTable(); err != nil {
+				return err
+			}
 			if err := d.ensureQueryFavoritesTable(); err != nil {
 				return err
 			}

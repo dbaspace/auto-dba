@@ -919,6 +919,11 @@ func (h *TicketHandler) prepareDQLSubmit(c *gin.Context, req *ticketSubmitReq) e
 		req.DBAAssigned = ""
 		req.SecAssigned = ""
 	}
+	if strings.TrimSpace(req.DBAAssigned) != "" || strings.TrimSpace(req.SecAssigned) != "" {
+		if err := h.requireDQLSubmitApprovers(req.DBAAssigned, req.SecAssigned); err != nil {
+			return err
+		}
+	}
 	return nil
 }
 
@@ -1066,6 +1071,20 @@ func (h *TicketHandler) List(c *gin.Context) {
 			mergeExtra(extra)
 		}
 	}
+	if user != "" && (typeQ == "" || typeQ == store.IssueTypeDQL) {
+		st := strings.TrimSpace(c.Query("status"))
+		if st == "" || st == store.StatusPending {
+			if extra, e2 := h.Store.ListIssueSummariesInTenant("", store.IssueTypeDQL, store.StatusPending, c.Query("q"), "", true); e2 == nil {
+				kept := make([]store.Issue, 0, len(extra))
+				for i := range extra {
+					if h.Store.UserCanReviewDQLPhase(&extra[i], user) {
+						kept = append(kept, extra[i])
+					}
+				}
+				mergeExtra(kept)
+			}
+		}
+	}
 	if (typeQ == "" || typeQ == store.IssueTypeDCL) && h.canReviewDCLAcrossTenants(c) {
 		if extra, e2 := h.Store.ListIssueSummariesInTenant("", store.IssueTypeDCL, c.Query("status"), c.Query("q"), "", true); e2 == nil {
 			for _, it := range extra {
@@ -1146,7 +1165,9 @@ func (h *TicketHandler) Approve(c *gin.Context) {
 	user := middleware.Username(c)
 	if !h.actorCanApproveIssue(c, it) {
 		msg := "仅指定审批人、超级审核白名单或管理员可批准"
-		if store.IsCloudIssueType(it.IssueType) {
+		if m := h.dqlPhaseDenyMessage(it); m != "" {
+			msg = m
+		} else if store.IsCloudIssueType(it.IssueType) {
 			msg = "云变更只能由平台管理员、dba 租户用户或全局审核白名单审批"
 		}
 		c.JSON(http.StatusForbidden, gin.H{"message": msg})
@@ -1268,7 +1289,9 @@ func (h *TicketHandler) Reject(c *gin.Context) {
 	user := middleware.Username(c)
 	if !h.actorCanApproveIssue(c, it) {
 		msg := "仅指定审批人、超级审核白名单或管理员可驳回"
-		if store.IsCloudIssueType(it.IssueType) {
+		if m := h.dqlPhaseDenyMessage(it); m != "" {
+			msg = m
+		} else if store.IsCloudIssueType(it.IssueType) {
 			msg = "云变更只能由平台管理员、dba 租户用户或全局审核白名单审批"
 		}
 		c.JSON(http.StatusForbidden, gin.H{"message": msg})
@@ -1364,6 +1387,18 @@ func (h *TicketHandler) validateTransferAssignee(it *store.Issue, newAssignee st
 	}
 	if strings.EqualFold(strings.TrimSpace(it.Submitter), newAssignee) {
 		return "不能将审核人转给提交人本人"
+	}
+	if it.IssueType == store.IssueTypeDQL {
+		if msg := h.validateDQLPhaseTransfer(it, newAssignee); msg != "" {
+			return msg
+		}
+		ex, err := parseDQLApprovalExtra(it.NeedRollback)
+		if err == nil && ex != nil {
+			ex.normalizePhase(it.AssignedTo, it.Status)
+			if ex.Phase == dqlPhaseDBA || ex.Phase == dqlPhaseSecurity {
+				return ""
+			}
+		}
 	}
 	if it.IssueType == store.IssueTypeCreateDB || it.IssueType == store.IssueTypeMigration {
 		ok, err := createDBApproverAllowed(h.Store, newAssignee)
@@ -2416,6 +2451,12 @@ func (h *TicketHandler) actorCanApproveIssue(c *gin.Context, it *store.Issue) bo
 	if it.IssueType == store.IssueTypeRedis {
 		return h.Store.CanApproveIssue(it, user, priv) || h.cloudChangeReviewer(c)
 	}
+	if it.IssueType == store.IssueTypeDQL {
+		phase := store.DQLReviewPhase(it.NeedRollback, it.AssignedTo, it.Status)
+		if phase == "dba" || phase == "security" {
+			return h.Store.UserCanReviewDQLPhase(it, user)
+		}
+	}
 	return h.Store.CanApproveIssue(it, user, priv)
 }
 
@@ -2465,6 +2506,9 @@ func (h *TicketHandler) loadIssueForActor(c *gin.Context, id string) (*store.Iss
 	}
 	user := middleware.Username(c)
 	if strings.EqualFold(raw.Submitter, user) || strings.EqualFold(raw.AssignedTo, user) {
+		return raw, nil
+	}
+	if raw.IssueType == store.IssueTypeDQL && h.Store.UserCanReviewDQLPhase(raw, user) {
 		return raw, nil
 	}
 	if raw.IssueType == store.IssueTypeResourceApply && h.isPlatformResourceApplyReviewer(c) {

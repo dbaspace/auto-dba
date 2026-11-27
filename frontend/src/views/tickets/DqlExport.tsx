@@ -130,7 +130,9 @@ export default function DqlExport() {
   const envGroupsRef = useRef<TicketEnvGroup[]>([])
   const [dbTypes, setDbTypes] = useState(DEFAULT_DB_TYPES)
   const [approvers, setApprovers] = useState<string[]>([])
-  const [extraApprovers, setExtraApprovers] = useState<string[]>([])
+  const [dbaApprovers, setDbaApprovers] = useState<string[]>([])
+  const [secApprovers, setSecApprovers] = useState<string[]>([])
+  const [extraApproversReady, setExtraApproversReady] = useState(false)
   /** 草稿带来的行数提示；仅当 SQL 无 LIMIT 时参与估算 */
   const [draftRowHint, setDraftRowHint] = useState(0)
   const [resultCols, setResultCols] = useState<string[]>([])
@@ -232,6 +234,21 @@ export default function DqlExport() {
     patchForm({ dba_assigned_to: '', security_assigned_to: '' })
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [needStrictApproval])
+
+  useEffect(() => {
+    if (!extraApproversReady || !needStrictApproval) return
+    const patch: Partial<ReturnType<typeof emptyForm>> = {}
+    if (form.dba_assigned_to && !dbaApprovers.some((n) => n.toLowerCase() === form.dba_assigned_to.toLowerCase())) {
+      patch.dba_assigned_to = ''
+    }
+    if (form.security_assigned_to && !secApprovers.some((n) => n.toLowerCase() === form.security_assigned_to.toLowerCase())) {
+      patch.security_assigned_to = ''
+    }
+    if (patch.dba_assigned_to !== undefined || patch.security_assigned_to !== undefined) {
+      patchForm(patch)
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [extraApproversReady, needStrictApproval, dbaApprovers, secApprovers, form.dba_assigned_to, form.security_assigned_to])
 
   const dataSourceOptions = useMemo((): DomainSource[] => {
     return sourcesFromAccessDomains(
@@ -352,23 +369,20 @@ export default function DqlExport() {
     setApprovers([])
   }
 
-  async function loadExtraApprovers(instanceId: string, dbName: string) {
+  async function loadExtraApprovers() {
     const seq = ++extraReqRef.current
     try {
-      const { data } = await api.get('/create-db/approvers', {
-        params: {
-          scope: 'tenant',
-          instance_id: instanceId || undefined,
-          db_name: dbName || undefined,
-        },
-      })
+      const { data } = await api.get('/config/dql-approvers')
       if (seq !== extraReqRef.current) return
-      setExtraApprovers([
-        ...new Set<string>((data.data || []).map((a: any) => a.name || a).filter(Boolean)),
-      ])
+      const cfg = data.data || {}
+      setDbaApprovers(Array.isArray(cfg.dba) ? cfg.dba.filter(Boolean) : [])
+      setSecApprovers(Array.isArray(cfg.security) ? cfg.security.filter(Boolean) : [])
     } catch {
       if (seq !== extraReqRef.current) return
-      setExtraApprovers([])
+      setDbaApprovers([])
+      setSecApprovers([])
+    } finally {
+      if (seq === extraReqRef.current) setExtraApproversReady(true)
     }
   }
 
@@ -600,7 +614,7 @@ export default function DqlExport() {
     approverKeyRef.current = key
     if (instanceId) void loadApprovers(instanceId, dbName)
     else setApprovers([])
-    void loadExtraApprovers(instanceId, dbName)
+    void loadExtraApprovers()
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [form.database_id, form.instance_id, form.db_name])
 
@@ -698,8 +712,8 @@ export default function DqlExport() {
                 label="DBA审批人"
                 rules={[{ required: true, message: '请选择DBA审批人' }]}
                 extra={
-                  extraApprovers.length ? undefined : (
-                    <div className="form-extra">未找到审批人，请联系运维配置</div>
+                  dbaApprovers.length ? undefined : (
+                    <div className="form-extra">未配置 DBA 审批人，请到配置中心 → 基础设置 → 敏感数据脱敏 → 导出审批人 配置</div>
                   )
                 }
               >
@@ -707,19 +721,24 @@ export default function DqlExport() {
                   allowClear
                   showSearch
                   placeholder="请选择审批人"
-                  options={extraApprovers.map((a) => ({ value: a, label: a }))}
+                  options={dbaApprovers.map((a) => ({ value: a, label: a }))}
                 />
               </Form.Item>
               <Form.Item
                 name="security_assigned_to"
                 label="安全审批人"
                 rules={[{ required: true, message: '请选择安全审批人' }]}
+                extra={
+                  secApprovers.length ? undefined : (
+                    <div className="form-extra">未配置安全审批人，请到配置中心 → 基础设置 → 敏感数据脱敏 → 导出审批人 配置</div>
+                  )
+                }
               >
                 <Select
                   allowClear
                   showSearch
                   placeholder="请选择审批人"
-                  options={extraApprovers.map((a) => ({ value: a, label: a }))}
+                  options={secApprovers.map((a) => ({ value: a, label: a }))}
                 />
               </Form.Item>
             </>

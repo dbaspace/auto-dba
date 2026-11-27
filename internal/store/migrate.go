@@ -1750,6 +1750,9 @@ func (d *DB) ensureFlashbackSchema() error {
 	if err := d.ensureUserRegistrationTable(); err != nil {
 		return err
 	}
+	if err := d.ensureDQLApprovalSettingsTable(); err != nil {
+		return err
+	}
 	return nil
 }
 

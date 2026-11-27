@@ -1156,7 +1156,9 @@ export default function TicketDetail() {
     setTransferLoading(true)
     setTransferOpen(true)
     try {
-      const res = item.issue_type === 'createdb'
+      const res = item.issue_type === 'dql' && (dqlPhase === 'dba' || dqlPhase === 'security')
+        ? await api.get('/config/dql-approvers')
+        : item.issue_type === 'createdb'
         ? await api.get('/create-db/approvers')
         : await api.get('/tickets/target-approvers', {
           params: {
@@ -1167,7 +1169,12 @@ export default function TicketDetail() {
           },
         })
       const payload = res.data
-      const list = Array.isArray(payload) ? payload : payload?.data
+      const dqlSide = item.issue_type === 'dql' && dqlPhase === 'security'
+        ? payload?.data?.security
+        : item.issue_type === 'dql' && dqlPhase === 'dba'
+          ? payload?.data?.dba
+          : null
+      const list = Array.isArray(dqlSide) ? dqlSide : Array.isArray(payload) ? payload : payload?.data
       if (!Array.isArray(list)) {
         setTransferLoadFailed(true)
         return

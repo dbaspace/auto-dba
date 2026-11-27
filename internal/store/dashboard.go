@@ -355,6 +355,21 @@ func (d *DB) DashboardTodos(f DashboardFilter, viewer string, page, pageSize int
 			appendIssueTodos(extra)
 		}
 	}
+	if viewer != "" && (f.IssueType == "" || f.IssueType == IssueTypeDQL) && (f.Status == "" || f.Status == StatusPending) {
+		if extra, e2 := d.ListIssueSummariesInTenant("", IssueTypeDQL, StatusPending, f.Q, "", true); e2 == nil {
+			for i := range extra {
+				if !d.UserCanReviewDQLPhase(&extra[i], viewer) {
+					continue
+				}
+				r := extra[i]
+				appendTodo(DashboardTodo{
+					ID: r.ID, Name: todoListName(r.TicketNo, r.DBName, r.Description), CreatedBy: r.Submitter, CreatorName: r.Submitter,
+					Status: r.Status, IssueType: r.IssueType, TenantID: r.TenantID,
+					CreatedAt: r.CreatedAt, UpdatedAt: r.UpdatedAt, Source: "issue",
+				})
+			}
+		}
+	}
 	migs, err := d.ListMigrations()
 	if err != nil {
 		return nil, 0, err

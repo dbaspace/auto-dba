@@ -576,6 +576,8 @@ func Init(e *gin.Engine, d Deps) {
 	secured.DELETE("/global-args/:key", requireURN(store.URNArgsDelete), d.Args.Delete)
 	secured.GET("/config/query-mask", d.Args.GetQueryMask)
 	secured.PUT("/config/query-mask", requireURN(store.URNArgsEdit), d.Args.PutQueryMask)
+	secured.GET("/config/dql-approvers", d.Args.GetDQLApprovers)
+	secured.PUT("/config/dql-approvers", requireURN(store.URNArgsEdit), d.Args.PutDQLApprovers)
 
 	if d.Jobs != nil {
 		jg := secured.Group("/jobs")
