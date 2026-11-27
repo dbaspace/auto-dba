@@ -64,6 +64,10 @@ func (h *TenantHandler) List(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, gin.H{"message": err.Error()})
 		return
 	}
+	if err := h.Store.AttachTenantAdminNames(list); err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"message": err.Error()})
+		return
+	}
 	c.JSON(http.StatusOK, gin.H{"data": list})
 }
 
@@ -80,27 +84,63 @@ func (h *TenantHandler) Mine(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{"data": list, "current_tenant_id": middleware.TenantID(c)})
 }
 
+type createTenantReq struct {
+	store.Tenant
+	AdminUserID string `json:"admin_user_id"`
+}
+
 func (h *TenantHandler) Create(c *gin.Context) {
-	var req store.Tenant
+	var req createTenantReq
 	if err := c.ShouldBindJSON(&req); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"message": "参数无效"})
 		return
 	}
-	if err := h.Store.CreateTenant(&req); err != nil {
+	adminID := strings.TrimSpace(req.AdminUserID)
+	if adminID != "" {
+		u, err := h.Store.GetUserByID(adminID)
+		if err != nil {
+			c.JSON(http.StatusInternalServerError, gin.H{"message": err.Error()})
+			return
+		}
+		if u == nil {
+			c.JSON(http.StatusBadRequest, gin.H{"message": "首位租户管理员不存在"})
+			return
+		}
+	}
+	if err := h.Store.CreateTenant(&req.Tenant); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"message": err.Error()})
 		return
 	}
-	_ = h.Store.AppendTenantAudit(req.ID, middleware.UserID(c), "tenant.create", req.Code)
-	// 创建者自动加入为租户 admin（若有 admin 角色）
-	if r, _ := h.Store.GetRoleByCode("admin"); r != nil {
-		_ = h.Store.UpsertTenantMember(&store.TenantMember{
-			TenantID: req.ID,
-			UserID:   middleware.UserID(c),
-			RoleIDs:  []string{r.ID},
-			Status:   store.MemberStatusActive,
-		})
+	creator := middleware.UserID(c)
+	_ = h.Store.AppendTenantAudit(req.ID, creator, "tenant.create", req.Code)
+	// 创建者自动加入为租户 admin。另指定的人与创建者不同时，两人都是管理员。
+	h.addTenantAdmin(req.ID, creator)
+	if adminID != "" && adminID != strings.TrimSpace(creator) {
+		h.addTenantAdmin(req.ID, adminID)
 	}
-	c.JSON(http.StatusOK, gin.H{"data": req})
+	c.JSON(http.StatusOK, gin.H{"data": req.Tenant})
+}
+
+func (h *TenantHandler) addTenantAdmin(tenantID, userID string) {
+	userID = strings.TrimSpace(userID)
+	if userID == "" || h == nil || h.Store == nil {
+		return
+	}
+	r, _ := h.Store.GetRoleByCode("admin")
+	if r == nil {
+		return
+	}
+	_ = h.Store.UpsertTenantMember(&store.TenantMember{
+		TenantID: tenantID,
+		UserID:   userID,
+		RoleIDs:  []string{r.ID},
+		Status:   store.MemberStatusActive,
+	})
+}
+
+type updateTenantReq struct {
+	store.Tenant
+	AdminUserIDs *[]string `json:"admin_user_ids"`
 }
 
 func (h *TenantHandler) Update(c *gin.Context) {
@@ -109,19 +149,42 @@ func (h *TenantHandler) Update(c *gin.Context) {
 		c.JSON(http.StatusNotFound, gin.H{"message": "租户不存在"})
 		return
 	}
-	var req store.Tenant
+	var req updateTenantReq
 	if err := c.ShouldBindJSON(&req); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"message": "参数无效"})
 		return
 	}
+	if req.AdminUserIDs != nil {
+		for _, id := range *req.AdminUserIDs {
+			id = strings.TrimSpace(id)
+			if id == "" {
+				continue
+			}
+			u, err := h.Store.GetUserByID(id)
+			if err != nil {
+				c.JSON(http.StatusInternalServerError, gin.H{"message": err.Error()})
+				return
+			}
+			if u == nil {
+				c.JSON(http.StatusBadRequest, gin.H{"message": "租户管理员不存在"})
+				return
+			}
+		}
+	}
 	req.ID = exist.ID
 	req.Code = exist.Code
-	if err := h.Store.UpdateTenant(&req); err != nil {
+	if err := h.Store.UpdateTenant(&req.Tenant); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"message": err.Error()})
 		return
 	}
+	if req.AdminUserIDs != nil {
+		if err := h.Store.SetTenantAdmins(exist.ID, *req.AdminUserIDs); err != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"message": err.Error()})
+			return
+		}
+	}
 	_ = h.Store.AppendTenantAudit(req.ID, middleware.UserID(c), "tenant.update", req.Status)
-	c.JSON(http.StatusOK, gin.H{"data": req})
+	c.JSON(http.StatusOK, gin.H{"data": req.Tenant})
 }
 
 // Delete DELETE /tenants/:id — 仅无成员且无绑定资源时可删。

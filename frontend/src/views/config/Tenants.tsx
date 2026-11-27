@@ -56,6 +56,8 @@ type Tenant = {
   status: string
   plan?: string
   description?: string
+  admin_names?: string[]
+  admin_user_ids?: string[]
 }
 
 function isSystemTenant(t: Tenant) {
@@ -258,7 +260,14 @@ export default function Tenants() {
 
   async function openEdit(t: Tenant) {
     setCurrent(t)
-    editForm.setFieldsValue({ name: t.name, status: t.status, plan: t.plan || 'standard', description: t.description })
+    void ensureUsersAndRoles()
+    editForm.setFieldsValue({
+      name: t.name,
+      status: t.status,
+      plan: t.plan || 'standard',
+      description: t.description,
+      admin_user_ids: t.admin_user_ids || [],
+    })
     setEditOpen(true)
   }
 
@@ -574,7 +583,7 @@ export default function Tenants() {
     <div style={{ padding: 16, width: '100%', maxWidth: '100%', overflow: 'hidden' }}>
       <Space style={{ marginBottom: 16 }} wrap>
         <Auth urn={Perm.tenants.create}>
-          <Button type="primary" onClick={() => setCreateOpen(true)}>
+          <Button type="primary" onClick={() => { void ensureUsersAndRoles(); setCreateOpen(true) }}>
             新建租户
           </Button>
         </Auth>
@@ -624,6 +633,21 @@ export default function Tenants() {
               ) : (
                 '-'
               ),
+          },
+          {
+            title: '租户管理员',
+            dataIndex: 'admin_names',
+            width: 180,
+            ellipsis: { showTitle: false },
+            render: (names: string[] | undefined) => {
+              const text = (names || []).filter(Boolean).join('、')
+              if (!text) return '-'
+              return (
+                <Tooltip title={text} placement="topLeft">
+                  <span>{text}</span>
+                </Tooltip>
+              )
+            },
           },
           {
             title: '操作',
@@ -692,6 +716,22 @@ export default function Tenants() {
           </Form.Item>
           <Form.Item name="description" label="说明">
             <Input.TextArea rows={2} />
+          </Form.Item>
+          <Form.Item
+            name="admin_user_id"
+            label="首位租户管理员"
+            extra="不选则由创建者担任。选了其他人时，创建者仍是该租户管理员。"
+          >
+            <Select
+              allowClear
+              showSearch
+              optionFilterProp="label"
+              placeholder="不选则由创建者担任"
+              options={users.map((u) => ({
+                value: u.id,
+                label: u.display_name ? `${u.username}（${u.display_name}）` : u.username,
+              }))}
+            />
           </Form.Item>
         </Form>
       </Modal>
@@ -780,6 +820,23 @@ export default function Tenants() {
           </Form.Item>
           <Form.Item name="description" label="说明">
             <Input.TextArea rows={2} />
+          </Form.Item>
+          <Form.Item
+            name="admin_user_ids"
+            label="租户管理员"
+            extra="可多选。这里保存的人会成为本租户管理员；清空后列表显示为 -。"
+          >
+            <Select
+              mode="multiple"
+              allowClear
+              showSearch
+              optionFilterProp="label"
+              placeholder="选择租户管理员"
+              options={users.map((u) => ({
+                value: u.id,
+                label: u.display_name ? `${u.username}（${u.display_name}）` : u.username,
+              }))}
+            />
           </Form.Item>
         </Form>
       </Modal>

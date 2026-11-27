@@ -56,14 +56,16 @@ func NormalizeTenantPlan(s string) (string, error) {
 
 // Tenant 租户实体。
 type Tenant struct {
-	ID          string `json:"id"`
-	Code        string `json:"code"`
-	Name        string `json:"name"`
-	Status      string `json:"status"`
-	Plan        string `json:"plan,omitempty"`
-	Description string `json:"description,omitempty"`
-	CreatedAt   string `json:"created_at"`
-	UpdatedAt   string `json:"updated_at"`
+	ID           string   `json:"id"`
+	Code         string   `json:"code"`
+	Name         string   `json:"name"`
+	Status       string   `json:"status"`
+	Plan         string   `json:"plan,omitempty"`
+	Description  string   `json:"description,omitempty"`
+	AdminNames   []string `json:"admin_names,omitempty"`    // 仅列表返回，不入库
+	AdminUserIDs []string `json:"admin_user_ids,omitempty"` // 仅列表返回，不入库
+	CreatedAt    string   `json:"created_at"`
+	UpdatedAt    string   `json:"updated_at"`
 }
 
 // TenantMember 用户在租户内的成员关系；RoleIDs 决定租户内 RBAC。
@@ -358,6 +360,182 @@ func (d *DB) ListTenants() ([]Tenant, error) {
 		out = []Tenant{}
 	}
 	return out, rows.Err()
+}
+
+// AttachTenantAdminNames 给租户列表填上当前管理员显示名。角色编码为管理员的有效成员才计入。
+func (d *DB) AttachTenantAdminNames(list []Tenant) error {
+	if len(list) == 0 {
+		return nil
+	}
+	roles, err := d.ListRoles()
+	if err != nil {
+		return err
+	}
+	adminRole := map[string]bool{}
+	for _, r := range roles {
+		if isAdminRoleCode(r.Code) {
+			adminRole[r.ID] = true
+		}
+	}
+	if len(adminRole) == 0 {
+		return nil
+	}
+	rows, err := d.Query(`SELECT m.tenant_id, m.user_id, COALESCE(u.username,''), COALESCE(u.display_name,''), m.role_ids
+		FROM tbl_tenant_members m
+		INNER JOIN tbl_users u ON u.id = m.user_id
+		WHERE m.status=?
+		ORDER BY u.username`, MemberStatusActive)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	names := map[string][]string{}
+	ids := map[string][]string{}
+	for rows.Next() {
+		var tenantID, userID, username, displayName, roleIDs string
+		if err := rows.Scan(&tenantID, &userID, &username, &displayName, &roleIDs); err != nil {
+			return err
+		}
+		isAdmin := false
+		for _, rid := range decodeRoleIDs(roleIDs) {
+			if adminRole[rid] {
+				isAdmin = true
+				break
+			}
+		}
+		if !isAdmin {
+			continue
+		}
+		userID = strings.TrimSpace(userID)
+		if userID == "" {
+			continue
+		}
+		label := strings.TrimSpace(username)
+		if label == "" {
+			label = userID
+		}
+		if dn := strings.TrimSpace(displayName); dn != "" && label != userID {
+			label = label + "（" + dn + "）"
+		}
+		names[tenantID] = append(names[tenantID], label)
+		ids[tenantID] = append(ids[tenantID], userID)
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	for i := range list {
+		if got := names[list[i].ID]; len(got) > 0 {
+			list[i].AdminNames = got
+			list[i].AdminUserIDs = ids[list[i].ID]
+		}
+	}
+	return nil
+}
+
+// SetTenantAdmins 把租户管理员设为给定用户。未出现在列表里、且当前角色是管理员的成员会去掉管理员角色。
+func (d *DB) SetTenantAdmins(tenantID string, userIDs []string) error {
+	tenantID = strings.TrimSpace(tenantID)
+	if tenantID == "" {
+		return errors.New("tenant id 必填")
+	}
+	roles, err := d.ListRoles()
+	if err != nil {
+		return err
+	}
+	adminSet := map[string]bool{}
+	var adminRoleID string
+	for _, r := range roles {
+		if isAdminRoleCode(r.Code) {
+			adminSet[r.ID] = true
+		}
+		if strings.EqualFold(strings.TrimSpace(r.Code), "admin") {
+			adminRoleID = r.ID
+		}
+	}
+	if adminRoleID == "" {
+		return errors.New("管理员角色不存在")
+	}
+	seen := map[string]bool{}
+	var want []string
+	for _, id := range userIDs {
+		id = strings.TrimSpace(id)
+		if id == "" || seen[id] {
+			continue
+		}
+		u, err := d.GetUserByID(id)
+		if err != nil {
+			return err
+		}
+		if u == nil {
+			return errors.New("租户管理员不存在")
+		}
+		seen[id] = true
+		want = append(want, id)
+	}
+	members, err := d.ListTenantMembers(tenantID)
+	if err != nil {
+		return err
+	}
+	byUser := map[string]TenantMember{}
+	for _, m := range members {
+		byUser[m.UserID] = m
+	}
+	for _, id := range want {
+		m, ok := byUser[id]
+		roleIDs := append([]string{}, m.RoleIDs...)
+		if !ok {
+			roleIDs = []string{adminRoleID}
+		} else if !roleIDsContainAdmin(roleIDs, adminSet) {
+			roleIDs = append(roleIDs, adminRoleID)
+		}
+		if err := d.UpsertTenantMember(&TenantMember{
+			TenantID: tenantID,
+			UserID:   id,
+			RoleIDs:  roleIDs,
+			Status:   MemberStatusActive,
+		}); err != nil {
+			return err
+		}
+	}
+	for _, m := range members {
+		if seen[m.UserID] || !roleIDsContainAdmin(m.RoleIDs, adminSet) {
+			continue
+		}
+		var keep []string
+		for _, rid := range m.RoleIDs {
+			if !adminSet[rid] {
+				keep = append(keep, rid)
+			}
+		}
+		if len(keep) == 0 {
+			if err := d.RemoveTenantMember(tenantID, m.UserID); err != nil {
+				return err
+			}
+			continue
+		}
+		status := m.Status
+		if status == "" {
+			status = MemberStatusActive
+		}
+		if err := d.UpsertTenantMember(&TenantMember{
+			TenantID: tenantID,
+			UserID:   m.UserID,
+			RoleIDs:  keep,
+			Status:   status,
+		}); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func roleIDsContainAdmin(roleIDs []string, adminSet map[string]bool) bool {
+	for _, rid := range roleIDs {
+		if adminSet[rid] {
+			return true
+		}
+	}
+	return false
 }
 
 func encodeRoleIDs(ids []string) string {
