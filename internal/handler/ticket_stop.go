@@ -86,6 +86,46 @@ func (h *TicketHandler) Stop(c *gin.Context) {
 		return
 	}
 	user := middleware.Username(c)
+	var req struct {
+		InstanceIDs []string `json:"instance_ids"`
+	}
+	if c.Request != nil && c.Request.Body != nil && c.Request.ContentLength != 0 {
+		_ = c.ShouldBindJSON(&req)
+	}
+	picked := uniqueTrimmedIDs(req.InstanceIDs)
+	if ddlStopByInstance(it) {
+		if len(picked) == 0 {
+			c.JSON(http.StatusBadRequest, gin.H{"message": "请选择要终止的实例"})
+			return
+		}
+		if run := ddlRunOf(it.ID); run != nil {
+			remaining := run.halt(picked)
+			killErr := h.killDDLSessions(c.Request.Context(), run, picked)
+			remoteErr := h.stopRemoteJobsFor(c.Request.Context(), it.ID, instanceIDSet(picked))
+			if killErr == nil {
+				killErr = remoteErr
+			}
+			if remaining {
+				msg := "已终止选中的实例"
+				if killErr != nil {
+					msg += "；终止会话失败: " + killErr.Error()
+				}
+				c.JSON(http.StatusOK, gin.H{"ok": true, "message": msg})
+				return
+			}
+			if latest, err := h.Store.GetIssue(it.ID); err == nil && latest != nil {
+				it = latest
+			}
+			if err := h.markStopped(it, user, killErr); err != nil {
+				c.JSON(http.StatusInternalServerError, gin.H{"message": err.Error()})
+				return
+			}
+			cancelExec(it.ID)
+			h.stopLinkedRunner(it)
+			c.JSON(http.StatusOK, gin.H{"ok": true, "message": "已终止执行"})
+			return
+		}
+	}
 	remoteErr := h.stopRemoteJobs(c.Request.Context(), it.ID)
 	killErr := h.killTicketSession(c.Request.Context(), it)
 	if killErr == nil {
@@ -107,6 +147,30 @@ func (h *TicketHandler) Stop(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{"ok": true, "message": "已终止执行"})
 }
 
+func instanceIDSet(ids []string) map[string]struct{} {
+	out := make(map[string]struct{}, len(ids))
+	for _, id := range ids {
+		id = strings.TrimSpace(id)
+		if id != "" {
+			out[id] = struct{}{}
+		}
+	}
+	return out
+}
+
+func (h *TicketHandler) killDDLSessions(ctx context.Context, run *ddlRun, ids []string) error {
+	if h == nil || run == nil {
+		return nil
+	}
+	var last error
+	for _, s := range run.sessionsOf(ids) {
+		if err := h.killDDLSession(ctx, s); err != nil {
+			last = err
+		}
+	}
+	return last
+}
+
 func (h *TicketHandler) killTicketSession(ctx context.Context, it *store.Issue) error {
 	if h == nil || it == nil || it.ExecProgress == nil || it.ExecProgress.SessionID <= 0 {
 		return nil
@@ -115,15 +179,24 @@ func (h *TicketHandler) killTicketSession(ctx context.Context, it *store.Issue) 
 		return nil
 	}
 	p := it.ExecProgress
-	inst, err := h.Store.GetInstance(p.InstanceID)
+	return h.killDDLSession(ctx, ddlSession{
+		InstanceID: p.InstanceID, Host: p.Host, DB: p.CurrentDB, Engine: p.Engine, SessionID: p.SessionID,
+	})
+}
+
+func (h *TicketHandler) killDDLSession(ctx context.Context, s ddlSession) error {
+	if h == nil || h.Store == nil || s.SessionID <= 0 {
+		return nil
+	}
+	inst, err := h.Store.GetInstance(s.InstanceID)
 	if err != nil {
 		return err
 	}
 	if inst == nil {
 		return fmt.Errorf("实例不存在")
 	}
-	if strings.TrimSpace(p.Host) != "" {
-		inst.Host = p.Host
+	if strings.TrimSpace(s.Host) != "" {
+		inst.Host = s.Host
 	}
 	plain := ""
 	if strings.TrimSpace(inst.Password) != "" {
@@ -132,19 +205,19 @@ func (h *TicketHandler) killTicketSession(ctx context.Context, it *store.Issue) 
 			return fmt.Errorf("解密实例密码失败: %w", err)
 		}
 	}
-	engine := strings.TrimSpace(p.Engine)
+	engine := strings.TrimSpace(s.Engine)
 	if engine == "" {
 		engine = ticketexec.EngineOf(inst.DBType)
 	}
 	switch engine {
 	case "postgres":
-		return pgdiag.TerminateBackend(ctx, inst, plain, p.SessionID)
+		return pgdiag.TerminateBackend(ctx, inst, plain, s.SessionID)
 	case "mysql", "starrocks":
-		return mysqldiag.Kill(ctx, inst, plain, p.SessionID)
+		return mysqldiag.Kill(ctx, inst, plain, s.SessionID)
 	case "redis":
 		return redisquery.KillClientID(ctx, inst, redisquery.Options{
 			Username: inst.Username, Password: plain, Host: inst.Host,
-		}, p.CurrentDB, p.SessionID)
+		}, s.DB, s.SessionID)
 	default:
 		return fmt.Errorf("数据库类型 %s 没有对应的终止命令", engine)
 	}

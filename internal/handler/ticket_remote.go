@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"strings"
 	"sync"
 	"time"
 
@@ -15,10 +16,11 @@ import (
 )
 
 type remoteHandle struct {
-	BaseURL  string
-	Username string
-	Password string
-	JobID    string
+	BaseURL    string
+	Username   string
+	Password   string
+	JobID      string
+	InstanceID string
 }
 
 type remoteSet struct {
@@ -41,6 +43,11 @@ func clearRemoteJobs(issueID string) {
 }
 
 func (h *TicketHandler) stopRemoteJobs(ctx context.Context, issueID string) error {
+	return h.stopRemoteJobsFor(ctx, issueID, nil)
+}
+
+// stopRemoteJobsFor 停止该工单的远程任务。only 非空时只停这些实例，其它实例的任务继续跑。
+func (h *TicketHandler) stopRemoteJobsFor(ctx context.Context, issueID string, only map[string]struct{}) error {
 	v, ok := ticketRemoteJobs.Load(issueID)
 	if !ok {
 		return nil
@@ -51,6 +58,11 @@ func (h *TicketHandler) stopRemoteJobs(ctx context.Context, issueID string) erro
 	set.mu.Unlock()
 	var last error
 	for _, item := range items {
+		if only != nil {
+			if _, ok := only[strings.TrimSpace(item.InstanceID)]; !ok {
+				continue
+			}
+		}
 		err := sqlexec.StopJob(ctx, item.BaseURL, item.Username, item.Password, item.JobID)
 		if err != nil {
 			err = sqlexec.StopJob(ctx, item.BaseURL, item.Username, item.Password, item.JobID)
@@ -102,6 +114,8 @@ func (h *TicketHandler) runDDLLanes(ctx context.Context, it *store.Issue, jobs [
 	if err != nil {
 		return err
 	}
+	beginDDLRun(it.ID, ddlExecutableInstanceIDs(jobs))
+	defer endDDLRun(it.ID)
 	lanes := map[string][]ddlExecJob{}
 	order := []string{}
 	laneExec := map[string]*sqlexec.Executor{}
@@ -193,16 +207,58 @@ func (h *TicketHandler) runDDLLanes(ctx context.Context, it *store.Issue, jobs [
 	}
 	wg.Wait()
 	clearRemoteJobs(it.ID)
+	if run := ddlRunOf(it.ID); run != nil && run.ticketStopped() {
+		return errExecStopped
+	}
 	return stopErr
 }
 
 func (h *TicketHandler) runLocalDDLLane(ctx context.Context, it *store.Issue, jobs []ddlExecJob, stmtN int, live *ddlLive) error {
+	groups := ddlJobsByInstance(jobs)
+	var wg sync.WaitGroup
+	var once sync.Once
+	var stopErr error
+	for _, group := range groups {
+		group := group
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if err := h.runLocalDDLInstance(ctx, it, group, stmtN, live); err != nil {
+				once.Do(func() { stopErr = err })
+			}
+		}()
+	}
+	wg.Wait()
+	return stopErr
+}
+
+func (h *TicketHandler) runLocalDDLInstance(ctx context.Context, it *store.Issue, jobs []ddlExecJob, stmtN int, live *ddlLive) error {
+	if len(jobs) == 0 {
+		return nil
+	}
+	id := strings.TrimSpace(jobs[0].id)
+	run := ddlRunOf(it.ID)
+	if run != nil && !run.startInstance(id) {
+		if run.halted(id) {
+			for _, job := range jobs {
+				h.liveFail(live, ddlTerminatedRecord(job), 0, 1)
+			}
+		}
+		return nil
+	}
+	if run != nil {
+		defer run.finishInstance(id)
+	}
 	for _, job := range jobs {
 		if errors.Is(ctx.Err(), context.Canceled) || h.issueStopped(it.ID) {
 			return errExecStopped
 		}
 		if err := ctx.Err(); err != nil {
 			return err
+		}
+		if run != nil && run.halted(id) {
+			h.liveFail(live, ddlTerminatedRecord(job), 0, 1)
+			continue
 		}
 		h.liveTouch(live, job, "", "", 0, stmtN, 0)
 		t, err := h.execTarget(job.inst, job.dbName, job.domain)
@@ -221,17 +277,39 @@ func (h *TicketHandler) runLocalDDLLane(ctx context.Context, it *store.Issue, jo
 		dbName := job.dbName
 		t.OnProgress = func(stmtIndex, stmtTotal int, sessionID int64) {
 			h.liveTouch(live, job, "", "", stmtIndex, stmtTotal, sessionID)
+			if run == nil {
+				return
+			}
+			if sessionID <= 0 {
+				run.clearSession(id)
+				return
+			}
+			engine := ""
+			host := t.Host
+			if inst != nil {
+				engine = ticketexec.EngineOf(inst.DBType)
+			}
+			run.noteSession(id, ddlSession{
+				InstanceID: id, Host: host, DB: dbName, Engine: engine, SessionID: sessionID,
+			})
 		}
 		res := ticketexec.Run(ctx, it.IssueType, it.SQLContent, t)
+		if run != nil {
+			run.clearSession(id)
+		}
 		if ctx.Err() != nil || h.issueStopped(it.ID) {
 			if errors.Is(ctx.Err(), context.Canceled) || h.issueStopped(it.ID) {
 				return errExecStopped
 			}
 			return ctx.Err()
 		}
+		ok := res != nil && res.Success
+		if run != nil && run.halted(id) && !ok {
+			h.liveFail(live, ddlTerminatedRecord(job), 0, 1)
+			continue
+		}
 		rec := ticketexec.Record{InstanceID: job.id, Host: t.Host, DB: dbName}
 		successSt, failSt := 0, 0
-		ok := res != nil && res.Success
 		if inst != nil {
 			rec.InstanceName = inst.Name
 		}
@@ -251,6 +329,41 @@ func (h *TicketHandler) runLocalDDLLane(ctx context.Context, it *store.Issue, jo
 func (h *TicketHandler) runRemoteDDLLane(ctx context.Context, it *store.Issue, exec *sqlexec.Executor, jobs []ddlExecJob, live *ddlLive) error {
 	if exec == nil {
 		return nil
+	}
+	groups := ddlJobsByInstance(jobs)
+	var wg sync.WaitGroup
+	var once sync.Once
+	var stopErr error
+	for _, group := range groups {
+		group := group
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if err := h.runRemoteDDLInstance(ctx, it, exec, group, live); err != nil {
+				once.Do(func() { stopErr = err })
+			}
+		}()
+	}
+	wg.Wait()
+	return stopErr
+}
+
+func (h *TicketHandler) runRemoteDDLInstance(ctx context.Context, it *store.Issue, exec *sqlexec.Executor, jobs []ddlExecJob, live *ddlLive) error {
+	if exec == nil || len(jobs) == 0 {
+		return nil
+	}
+	instanceID := strings.TrimSpace(jobs[0].id)
+	run := ddlRunOf(it.ID)
+	if run != nil && !run.startInstance(instanceID) {
+		if run.halted(instanceID) {
+			for _, job := range jobs {
+				h.liveFail(live, ddlTerminatedRecord(job), 0, 1)
+			}
+		}
+		return nil
+	}
+	if run != nil {
+		defer run.finishInstance(instanceID)
 	}
 	var targets []sqlexec.Target
 	var kept []ddlExecJob
@@ -283,6 +396,12 @@ func (h *TicketHandler) runRemoteDDLLane(ctx context.Context, it *store.Issue, e
 	if len(targets) == 0 {
 		return nil
 	}
+	if run != nil && run.halted(instanceID) {
+		for _, job := range kept {
+			h.liveFail(live, ddlTerminatedRecord(job), 0, 1)
+		}
+		return nil
+	}
 	jobID, err := sqlexec.Submit(ctx, exec.BaseURL, exec.Username, exec.Password, sqlexec.JobRequest{
 		IssueType: it.IssueType, SQL: it.SQLContent, Targets: targets,
 	})
@@ -299,18 +418,62 @@ func (h *TicketHandler) runRemoteDDLLane(ctx context.Context, it *store.Issue, e
 		}
 		return nil
 	}
-	trackRemoteJob(it.ID, remoteHandle{BaseURL: exec.BaseURL, Username: exec.Username, Password: exec.Password, JobID: jobID})
+	trackRemoteJob(it.ID, remoteHandle{
+		BaseURL: exec.BaseURL, Username: exec.Username, Password: exec.Password,
+		JobID: jobID, InstanceID: instanceID,
+	})
 	applied := 0
 	miss := 0
+	applyView := func(view sqlexec.JobView) {
+		fresh := view.Results
+		if !view.Incremental && applied < len(view.Results) {
+			fresh = view.Results[applied:]
+		}
+		if view.Incremental || applied < len(view.Results) {
+			for _, item := range fresh {
+				h.applyRemoteDB(live, item)
+			}
+			if view.Incremental {
+				applied += len(fresh)
+			} else {
+				applied = len(view.Results)
+			}
+		}
+		env := ""
+		if view.CurrentDB != "" {
+			for _, job := range kept {
+				if job.dbName == view.CurrentDB && (view.CurrentInstance == "" || job.inst == nil || job.inst.Name == view.CurrentInstance) {
+					if job.inst != nil {
+						env = job.inst.IDC
+					}
+					break
+				}
+			}
+		}
+		h.liveRemoteProgress(live, exec.Name, env, view)
+	}
+	stopThisJob := func() {
+		stopCtx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+		_ = sqlexec.StopJob(stopCtx, exec.BaseURL, exec.Username, exec.Password, jobID)
+		cancel()
+	}
 	for {
 		if errors.Is(ctx.Err(), context.Canceled) || h.issueStopped(it.ID) {
-			stopCtx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
-			_ = sqlexec.StopJob(stopCtx, exec.BaseURL, exec.Username, exec.Password, jobID)
-			cancel()
+			stopThisJob()
 			return errExecStopped
 		}
 		if err := ctx.Err(); err != nil {
 			return err
+		}
+		if run != nil && run.halted(instanceID) {
+			stopThisJob()
+			if view, getErr := sqlexec.Get(context.Background(), exec.BaseURL, exec.Username, exec.Password, jobID, applied); getErr == nil {
+				applyView(view)
+			}
+			for _, job := range ddlJobsAfter(kept, applied) {
+				h.liveFail(live, ddlTerminatedRecord(job), 0, 1)
+			}
+			return nil
 		}
 		view, err := sqlexec.Get(ctx, exec.BaseURL, exec.Username, exec.Password, jobID, applied)
 		if err != nil {
@@ -319,7 +482,7 @@ func (h *TicketHandler) runRemoteDDLLane(ctx context.Context, it *store.Issue, e
 				miss = 5
 			}
 			if miss >= 5 {
-				for _, job := range kept[applied:] {
+				for _, job := range ddlJobsAfter(kept, applied) {
 					name := job.id
 					if job.inst != nil {
 						name = job.inst.Name
@@ -333,33 +496,14 @@ func (h *TicketHandler) runRemoteDDLLane(ctx context.Context, it *store.Issue, e
 			}
 		} else {
 			miss = 0
-			fresh := view.Results
-			if !view.Incremental && applied < len(view.Results) {
-				fresh = view.Results[applied:]
-			}
-			if view.Incremental || applied < len(view.Results) {
-				for _, item := range fresh {
-					h.applyRemoteDB(live, item)
-				}
-				if view.Incremental {
-					applied += len(fresh)
-				} else {
-					applied = len(view.Results)
-				}
-			}
-			env := ""
-			if view.CurrentDB != "" {
-				for _, job := range kept {
-					if job.dbName == view.CurrentDB && (view.CurrentInstance == "" || job.inst == nil || job.inst.Name == view.CurrentInstance) {
-						if job.inst != nil {
-							env = job.inst.IDC
-						}
-						break
-					}
-				}
-			}
-			h.liveRemoteProgress(live, exec.Name, env, view)
+			applyView(view)
 			if view.Status == sqlexec.JobStopped {
+				if run != nil && run.halted(instanceID) && ctx.Err() == nil && !h.issueStopped(it.ID) {
+					for _, job := range ddlJobsAfter(kept, applied) {
+						h.liveFail(live, ddlTerminatedRecord(job), 0, 1)
+					}
+					return nil
+				}
 				return errExecStopped
 			}
 			if view.Status != sqlexec.JobRunning {
@@ -400,11 +544,9 @@ func (h *TicketHandler) liveRecord(live *ddlLive, rec ticketexec.Record, ok bool
 			live.merged.Message = rec.ErrorMessage
 		}
 	}
-	live.prog.Done = live.doneN
-	live.prog.Failed = live.failN
 	live.prog.SessionID = 0
 	live.prog.StmtIndex = 0
-	cp := *live.prog
+	cp := progressSnapshotLocked(live)
 	h.saveProgress(live.it.ID, &cp)
 	_ = h.checkpointExec(live.it, live.merged)
 	live.mu.Unlock()
@@ -419,11 +561,9 @@ func (h *TicketHandler) liveStatements(live *ddlLive, item sqlexec.DBResult) {
 	} else {
 		live.failN++
 	}
-	live.prog.Done = live.doneN
-	live.prog.Failed = live.failN
 	live.prog.SessionID = 0
 	live.prog.StmtIndex = 0
-	cp := *live.prog
+	cp := progressSnapshotLocked(live)
 	h.saveProgress(live.it.ID, &cp)
 	_ = h.checkpointExec(live.it, live.merged)
 	live.mu.Unlock()
@@ -452,12 +592,10 @@ func (h *TicketHandler) liveTouch(live *ddlLive, job ddlExecJob, executor, env s
 	write := stmtIndex <= 1 || now.Sub(live.last) >= 2*time.Second
 	if write {
 		live.last = now
-	}
-	cp := *live.prog
-	live.mu.Unlock()
-	if write {
+		cp := progressSnapshotLocked(live)
 		h.saveProgress(live.it.ID, &cp)
 	}
+	live.mu.Unlock()
 }
 
 func (h *TicketHandler) liveRemoteProgress(live *ddlLive, executor, env string, view sqlexec.JobView) {
@@ -473,17 +611,13 @@ func (h *TicketHandler) liveRemoteProgress(live *ddlLive, executor, env string, 
 	live.prog.StmtTotal = view.StmtTotal
 	live.prog.SessionID = view.SessionID
 	live.prog.Engine = view.Engine
-	live.prog.Done = live.doneN
-	live.prog.Failed = live.failN
 	write := view.StmtIndex <= 1 || now.Sub(live.last) >= 2*time.Second
 	if write {
 		live.last = now
-	}
-	cp := *live.prog
-	live.mu.Unlock()
-	if write {
+		cp := progressSnapshotLocked(live)
 		h.saveProgress(live.it.ID, &cp)
 	}
+	live.mu.Unlock()
 }
 
 // executeRemoteDML 把单库 DML 整段交给绑定了该环境的执行器。

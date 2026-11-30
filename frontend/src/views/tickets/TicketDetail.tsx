@@ -1,6 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react'
 import { useLocation, useNavigate, useParams } from 'react-router-dom'
-import { Alert, Avatar, Button, Descriptions, Input, Modal, Progress, Select, Tag, message } from 'antd'
+import { Alert, Avatar, Button, Checkbox, Descriptions, Input, Modal, Progress, Select, Tag, message } from 'antd'
 import ResponsiveTable from '../../components/ResponsiveTable'
 import api from '../../api/request'
 import { useAppDispatch, useAppSelector } from '../../store'
@@ -377,6 +377,7 @@ export default function TicketDetail() {
   const [notifyAudits, setNotifyAudits] = useState<any[] | null>(null)
   const [canApproveFlag, setCanApproveFlag] = useState(false)
   const [canStop, setCanStop] = useState(false)
+  const [stopInstanceIDs, setStopInstanceIDs] = useState<string[]>([])
   const [canTransferFlag, setCanTransferFlag] = useState(false)
   const [inst, setInst] = useState<any>(null)
   const [envByInstanceId, setEnvByInstanceId] = useState<Record<string, string>>({})
@@ -986,6 +987,21 @@ export default function TicketDetail() {
     }
   }, [item])
 
+  const ddlStopChoices = useMemo(() => {
+    const extra = parseDDLApplyExtra(String(item?.need_rollback || ''))
+    const labelByID = new Map<string, string>()
+    for (const s of extra?.sources || []) {
+      if (!s.instance_id || labelByID.has(s.instance_id)) continue
+      labelByID.set(
+        s.instance_id,
+        ddlSourceLabel(s, { domains: accessDomains, envByInstanceId, envByHost }),
+      )
+    }
+    return ddlDataSourceIds.map((id) => ({ label: labelByID.get(id) || id, value: id }))
+  }, [item, ddlDataSourceIds, accessDomains, envByInstanceId, envByHost])
+
+  const multiDDLStop = item?.issue_type === 'ddl' && item?.status === 'running' && ddlStopChoices.length > 1
+
   const neededInstanceIds = useMemo(() => {
     if (item?.issue_type === 'resource_apply' || item?.issue_type === 'dns_change') return [] as string[]
     const set = new Set<string>()
@@ -1368,11 +1384,27 @@ export default function TicketDetail() {
         })
         await api.put(`/tickets/${it.id}/reopen`)
       } else if (kind === 'stop') {
-        okMsg = '已终止执行'
+        let sourceIDs: string[] = []
+        try {
+          const parsed = JSON.parse(String(it.need_rollback || ''))
+          const raw = Array.isArray(parsed?.data_source_ids) ? parsed.data_source_ids : []
+          sourceIDs = raw.map((id: any) => String(id || '').trim()).filter(Boolean)
+        } catch {
+          sourceIDs = []
+        }
+        const multi = it.issue_type === 'ddl' && sourceIDs.length > 1
+        const picked = multi ? stopInstanceIDs.map((id) => String(id || '').trim()).filter(Boolean) : []
+        if (multi && picked.length === 0) {
+          message.warning('请选择要终止的实例')
+          return
+        }
+        okMsg = multi ? '已终止选中的实例' : '已终止执行'
         await new Promise<void>((resolve, reject) => {
           Modal.confirm({
             title: '终止执行',
-            content: '已完成的语句不会回滚，将按数据库类型终止当前会话，未开始的步骤不再执行。',
+            content: multi
+              ? '只终止选中的实例。已完成的语句不会回滚，该实例上还没开始的库不再执行。其它实例继续执行。'
+              : '已完成的语句不会回滚，将按数据库类型终止当前会话，未开始的步骤不再执行。',
             okText: '终止执行',
             okButtonProps: { danger: true },
             cancelText: '取消',
@@ -1380,7 +1412,11 @@ export default function TicketDetail() {
             onCancel: () => reject('cancel'),
           })
         })
-        await api.post(`/tickets/${it.id}/stop`)
+        const { data } = await api.post(
+          `/tickets/${it.id}/stop`,
+          multi ? { instance_ids: picked } : {},
+        )
+        if (data?.message) okMsg = String(data.message)
       }
       message.success(okMsg)
       setComment('')
@@ -1900,9 +1936,25 @@ export default function TicketDetail() {
                         ) : null}
                         {ddlProgress?.sub ? <div className="user-sub">{ddlProgress.sub}</div> : <div className="user-sub">页面将自动刷新执行结果</div>}
                         {canStop ? (
-                          <Button danger size="small" loading={acting} onClick={() => act('stop')}>
-                            终止执行
-                          </Button>
+                          <>
+                            {multiDDLStop ? (
+                              <Checkbox.Group
+                                value={stopInstanceIDs}
+                                options={ddlStopChoices}
+                                onChange={(values) => setStopInstanceIDs(values.map((v) => String(v)))}
+                                style={{ display: 'flex', flexDirection: 'column', gap: 4, margin: '8px 0' }}
+                              />
+                            ) : null}
+                            <Button
+                              danger
+                              size="small"
+                              loading={acting}
+                              disabled={multiDDLStop && stopInstanceIDs.length === 0}
+                              onClick={() => act('stop')}
+                            >
+                              终止执行
+                            </Button>
+                          </>
                         ) : null}
                       </>
                     ) : item.status === 'stopped' ? (
