@@ -484,7 +484,7 @@ func cdcInstanceIDsFromPayload(raw map[string]any) (sourceID, targetID string) {
 
 func cdcTaskTypeNeedsApproval(taskType string) bool {
 	switch strings.TrimSpace(taskType) {
-	case "init", "add_table", "alter_schema", "remove_table", "delete_task":
+	case "init", "add_table", "alter_schema", "remove_table", "delete_task", "config_patch":
 		return true
 	default:
 		return false
@@ -794,7 +794,7 @@ func (h *CDCHandler) persistCDCTaskShared(c *gin.Context, t *store.CDCTask, shar
 		Message:  fmt.Sprintf("任务已创建 type=%s name=%s publication=%s slot=%s connector=%s", t.TaskType, t.Name, jsonAnyString(extra["publication_name"]), jsonAnyString(extra["slot_name"]), jsonAnyString(extra["connector_name"])),
 		Operator: user,
 	})
-	if !needApproval {
+	if !needApproval && !c.GetBool(ctxCDCDeferApply) {
 		taskID := t.ID
 		timeout := 10 * time.Minute
 		if t.TaskType == "alter_schema" {

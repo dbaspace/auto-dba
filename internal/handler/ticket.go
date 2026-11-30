@@ -1786,7 +1786,7 @@ func (h *TicketHandler) syncCDCAfterIssue(it *store.Issue, issueStatus string) e
 			next := t.Status
 			if next == store.StatusPending || next == store.StatusRejected || next == store.StatusCanceled {
 				next = store.StatusInit
-				if t.TaskType == "add_table" || t.TaskType == "alter_schema" || t.TaskType == "remove_table" || t.TaskType == "delete_task" {
+				if t.TaskType == "add_table" || t.TaskType == "alter_schema" || t.TaskType == "remove_table" || t.TaskType == "delete_task" || t.TaskType == "config_patch" {
 					next = store.StatusRunning
 				}
 			}
@@ -1795,14 +1795,14 @@ func (h *TicketHandler) syncCDCAfterIssue(it *store.Issue, issueStatus string) e
 				continue
 			}
 			started++
-			if h.CDC != nil && (t.TaskType == "init" || t.TaskType == "add_table" || t.TaskType == "alter_schema" || t.TaskType == "remove_table" || t.TaskType == "delete_task") {
+			if h.CDC != nil && (t.TaskType == "init" || t.TaskType == "add_table" || t.TaskType == "alter_schema" || t.TaskType == "remove_table" || t.TaskType == "delete_task" || t.TaskType == "config_patch") {
 				_ = h.Store.InsertCDCLog(&store.CDCSyncLog{
 					TaskID: t.ID, Level: "INFO", Step: "orchestrate",
 					Message: "approval passed, start execution",
 				})
-				// 加列、加表、移除表、删除任务都在后台按顺序执行。加表会改 Debezium，
+				// 加列、加表、移除表、删除任务、批量改配置都在后台按顺序执行。加表会改 Debezium，
 				// 同步跑会在审批请求的 45 秒里撞上 Kafka Connect rebalance。
-				if t.TaskType == "alter_schema" || t.TaskType == "add_table" || t.TaskType == "remove_table" || t.TaskType == "delete_task" {
+				if t.TaskType == "alter_schema" || t.TaskType == "add_table" || t.TaskType == "remove_table" || t.TaskType == "delete_task" || t.TaskType == "config_patch" {
 					background = append(background, t.ID)
 					continue
 				}

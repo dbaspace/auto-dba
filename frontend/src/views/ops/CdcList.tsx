@@ -37,6 +37,7 @@ import { navigateToWorkOrderCreate } from '../../utils/workOrderDraft'
 import CdcReinitModal from './CdcReinitModal'
 import CdcReinitBatchModal from './CdcReinitBatchModal'
 import CdcAssignTenantModal from './CdcAssignTenantModal'
+import CdcDebeziumBatchModal from './CdcDebeziumBatchModal'
 import { useAppSelector } from '../../store'
 import {
   approvalText,
@@ -83,6 +84,7 @@ const TYPE_ALL = [
   { label: '移除表', value: 'remove_table' },
   { label: '源表加列', value: 'alter_schema' },
   { label: '删除任务', value: 'delete_task' },
+  { label: '配置变更', value: 'config_patch' },
 ]
 const RUNNING_STATUS_OPTIONS = [
   { label: '编排中', value: '编排中' },
@@ -193,6 +195,7 @@ export default function CdcList() {
   const currentTenantId = String((user as { current_tenant?: { id?: string } })?.current_tenant?.id || '')
   const [tenants, setTenants] = useState<{ id: string; name?: string; code?: string }[]>([])
   const [selectedKeys, setSelectedKeys] = useState<React.Key[]>([])
+  const [configOpen, setConfigOpen] = useState(false)
   const [assignRows, setAssignRows] = useState<any[]>([])
   const probeGenRef = useRef(0)
   const probeAbortRef = useRef<AbortController | null>(null)
@@ -292,6 +295,13 @@ export default function CdcList() {
     const start = (page - 1) * pageSize
     return filtered.slice(start, start + pageSize)
   }, [filtered, page, pageSize])
+
+  const configTasks = useMemo(() => {
+    const keys = new Set(selectedKeys.map(String))
+    return allRows
+      .filter((r) => keys.has(String(r.id)) && r.task_type === 'init')
+      .map((r) => ({ id: String(r.id), name: String(r.name || r.id) }))
+  }, [allRows, selectedKeys])
 
   const failedAddTables = useMemo(
     () => filtered.filter((r) => r.task_type === 'add_table' && (r.status === 'failed' || r.status === 'error') && !isPending(r)),
@@ -945,6 +955,9 @@ export default function CdcList() {
               划拨到租户{selectedKeys.length ? `（${selectedKeys.length}）` : ''}
             </Button>
           )}
+          <Button disabled={!configTasks.length} onClick={() => setConfigOpen(true)}>
+            批量修改 Debezium 配置{configTasks.length ? `（${configTasks.length}）` : ''}
+          </Button>
           {isAdmin && (
             <Button icon={<SyncOutlined />} onClick={() => setBatchOpen(true)}>
               按 Debezium 服务重新初始化
@@ -1073,7 +1086,7 @@ export default function CdcList() {
       )}
       {tab !== 'running' && (
         <p className="hint" style={{ marginTop: 12 }}>
-          任务类型选「全部」可查看 init / 新增表 / 移除表 / 源表加列 全部审批申请记录
+          任务类型选「全部」可查看 init / 新增表 / 移除表 / 源表加列 / 配置变更 全部审批申请记录
         </p>
       )}
 
@@ -1083,16 +1096,14 @@ export default function CdcList() {
         loading={loading}
         columns={columns}
         dataSource={pageRows}
-        rowSelection={
-          impersonating
-            ? {
-                selectedRowKeys: selectedKeys,
-                preserveSelectedRowKeys: true,
-                onChange: (keys) => setSelectedKeys(keys),
-                getCheckboxProps: (r: any) => ({ disabled: r.task_type !== 'init' }),
-              }
-            : undefined
-        }
+        rowSelection={{
+          selectedRowKeys: selectedKeys,
+          preserveSelectedRowKeys: true,
+          onChange: (keys) => setSelectedKeys(keys),
+          getCheckboxProps: (r: any) => ({
+            disabled: r.task_type !== 'init' || r.approval_status === 'pending' || r.status === 'pending',
+          }),
+        }}
         scroll={{ x: scrollX }}
         locale={{ emptyText }}
         style={{ marginTop: 12 }}
@@ -1116,6 +1127,15 @@ export default function CdcList() {
         onSubmitted={() => void refreshTasks()}
       />
       <CdcReinitBatchModal open={batchOpen} onClose={() => setBatchOpen(false)} onSubmitted={() => void refreshTasks()} />
+      <CdcDebeziumBatchModal
+        open={configOpen}
+        tasks={configTasks}
+        onClose={() => setConfigOpen(false)}
+        onSubmitted={() => {
+          setSelectedKeys([])
+          void load({ force: true })
+        }}
+      />
       <CdcAssignTenantModal
         rows={assignRows}
         tenants={tenants}

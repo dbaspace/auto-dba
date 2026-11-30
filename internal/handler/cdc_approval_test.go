@@ -7,8 +7,8 @@ import (
 )
 
 func TestCDCNeedsApproval(t *testing.T) {
-	if !cdcNeedsApproval("init") || !cdcNeedsApproval("add_table") || !cdcNeedsApproval("alter_schema") || !cdcNeedsApproval("remove_table") || !cdcNeedsApproval("delete_task") {
-		t.Fatal("init/add_table/alter_schema/remove_table/delete_task must require approval")
+	if !cdcNeedsApproval("init") || !cdcNeedsApproval("add_table") || !cdcNeedsApproval("alter_schema") || !cdcNeedsApproval("remove_table") || !cdcNeedsApproval("delete_task") || !cdcNeedsApproval("config_patch") {
+		t.Fatal("init/add_table/alter_schema/remove_table/delete_task/config_patch must require approval")
 	}
 }
 
@@ -16,6 +16,9 @@ func TestCDCApprovalRequiredReadsGlobalArg(t *testing.T) {
 	h := &CDCHandler{}
 	if !h.cdcApprovalRequired("add_table") {
 		t.Fatal("nil store should default require approval")
+	}
+	if !h.cdcApprovalRequired("config_patch") {
+		t.Fatal("config_patch should require approval")
 	}
 	if h.cdcApprovalRequired("unknown") {
 		t.Fatal("unknown type should not require")

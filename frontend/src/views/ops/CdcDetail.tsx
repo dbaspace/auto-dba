@@ -1248,6 +1248,24 @@ export default function CdcDetail() {
           )}
         </div>
       </div>
+      {task.task_type === 'config_patch' && (
+        <Alert
+          type="info"
+          showIcon
+          className="cdc-banner"
+          message={extra.config_patch_op === 'delete' ? '批量删除 Debezium 配置' : '批量新增或修改 Debezium 配置'}
+          description={
+            <div>
+              {(Array.isArray(extra.config_patch_items) ? extra.config_patch_items : []).map((it: any) => (
+                <div key={String(it.key)}>
+                  {extra.config_patch_op === 'delete' ? `删除 key：${it.key}` : `${it.key} = ${it.value ?? ''}`}
+                </div>
+              ))}
+              <div>审核通过后只改关联初始化任务的 Connector，按单个任务执行。</div>
+            </div>
+          }
+        />
+      )}
       <CdcReinitModal open={reinitOpen} task={task} onClose={() => setReinitOpen(false)} onSubmitted={load} />
 
       {task.status === 'reinitializing' && (

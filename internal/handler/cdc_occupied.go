@@ -218,6 +218,9 @@ func (h *CDCHandler) effectiveOccupiedSourceTables(ctx context.Context, initTask
 // ctxCDCAddTablesPrefiltered 批量加表已按父任务算好待加表，prepareCDCCreate 不再重复核对占用。
 const ctxCDCAddTablesPrefiltered = "cdc_add_tables_prefiltered"
 
+// ctxCDCDeferApply 批量配置变更自行按任务顺序执行，避免免审时每个子任务各起一次 Apply。
+const ctxCDCDeferApply = "cdc_defer_apply"
+
 type cdcParentTableState struct {
 	Occupied []string
 	// Existing 仅单库父任务可核对（分库模式只能连代表库，不据此跳过）

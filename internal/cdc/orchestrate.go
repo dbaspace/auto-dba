@@ -215,6 +215,8 @@ func (o *Orchestrator) Apply(ctx context.Context, taskID, fromStep string) error
 		return o.applyAddTableWithRebalanceRetry(ctx, t, fromStep)
 	case "delete_task":
 		return o.applyDeleteTask(ctx, t)
+	case "config_patch":
+		return o.applyConfigPatch(ctx, t)
 	}
 	extra := parseTaskExtra(t.Description)
 	if strings.EqualFold(strings.TrimSpace(t.Status), store.StatusSuperseded) {

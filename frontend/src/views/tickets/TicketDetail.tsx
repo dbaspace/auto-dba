@@ -687,7 +687,9 @@ export default function TicketDetail() {
             : it.issue_type === 'flashback'
             ? '审批通过后自动执行闪回解析'
             : it.issue_type === 'cdc_sync'
-              ? '审批通过后自动执行 CDC 同步'
+              ? String(it.sql_content || '').startsWith('批量修改 Debezium')
+                ? '审批通过后按单个任务修改 Debezium 配置'
+                : '审批通过后自动执行 CDC 同步'
               : it.issue_type === 'migration'
                 ? '审批通过后由后端按启动方式自动执行'
                 : it.issue_type === 'sr_cluster'

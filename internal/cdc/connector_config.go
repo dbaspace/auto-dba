@@ -2,6 +2,7 @@ package cdc
 
 import (
 	"encoding/json"
+	"fmt"
 	"regexp"
 	"strconv"
 	"strings"
@@ -16,6 +17,7 @@ const (
 	VersionSourceRemoveTable  = "remove_table"
 	VersionSourceReinit       = "reinit"
 	VersionSourceRepairSource = "repair_source"
+	VersionSourceBatchConfig  = "batch_config"
 	VersionKeepN              = 50
 	connectorMaskValue        = "********"
 )
@@ -337,6 +339,121 @@ func WriteTaskDebeziumConfig(st *store.DB, t *store.CDCTask, cfg map[string]stri
 	b, _ := json.Marshal(extra)
 	t.Description = strings.TrimSpace(text + "\n-- auto-dba-cdc:" + string(b))
 	return st.UpdateCDCDescription(t.ID, t.Description)
+}
+
+// 批量配置不允许改写各任务自己的连接身份、库表范围和 Connector 类型。
+var batchPrivateConfigKeys = map[string]struct{}{
+	"database.hostname":   {},
+	"database.port":       {},
+	"database.user":       {},
+	"database.password":   {},
+	"database.dbname":     {},
+	"slot.name":           {},
+	"publication.name":    {},
+	"topic.prefix":        {},
+	"table.include.list":  {},
+	"schema.include.list": {},
+	"column.include.list": {},
+	"name":                {},
+	"connector.class":     {},
+}
+
+// IsBatchPrivateConfigKey 这些 key 属于单个任务的连接身份或库表范围，不能批量改。
+func IsBatchPrivateConfigKey(key string) bool {
+	_, ok := batchPrivateConfigKeys[strings.TrimSpace(key)]
+	return ok
+}
+
+// BatchConfigItem 一次批量新增、修改或删除里的一个 key。
+type BatchConfigItem struct {
+	Key   string `json:"key"`
+	Value string `json:"value"`
+}
+
+// ValidateBatchConfigItems 拒绝空 key、重复 key 和任务私有项。删除不要求 value。
+func ValidateBatchConfigItems(op string, items []BatchConfigItem) error {
+	op = strings.ToLower(strings.TrimSpace(op))
+	if op != "set" && op != "delete" {
+		return fmt.Errorf("操作只支持新增/修改或删除")
+	}
+	if len(items) == 0 {
+		return fmt.Errorf("请填写配置项")
+	}
+	seen := map[string]struct{}{}
+	for _, it := range items {
+		key := strings.TrimSpace(it.Key)
+		if key == "" {
+			return fmt.Errorf("配置 key 不能为空")
+		}
+		if _, ok := seen[key]; ok {
+			return fmt.Errorf("配置 key 重复：%s", key)
+		}
+		seen[key] = struct{}{}
+		if _, ok := batchPrivateConfigKeys[key]; ok {
+			return fmt.Errorf("不能批量修改 %s", key)
+		}
+	}
+	return nil
+}
+
+// PatchConnectorConfig 只改指定 key。设置时已是目标值则不动；删除时没有该 key 则不动。
+// 各 Connector 上现有 value 可以不同。
+func PatchConnectorConfig(cfg map[string]string, op string, items []BatchConfigItem) (map[string]string, bool) {
+	out := map[string]string{}
+	for k, v := range cfg {
+		out[k] = v
+	}
+	changed := false
+	if strings.ToLower(strings.TrimSpace(op)) == "delete" {
+		for _, it := range items {
+			key := strings.TrimSpace(it.Key)
+			if _, ok := out[key]; !ok {
+				continue
+			}
+			delete(out, key)
+			changed = true
+		}
+		return out, changed
+	}
+	for _, it := range items {
+		key := strings.TrimSpace(it.Key)
+		if cur, ok := out[key]; ok && cur == it.Value {
+			continue
+		}
+		out[key] = it.Value
+		changed = true
+	}
+	return out, changed
+}
+
+// BatchConfigAlreadyDone 全部 Connector 都不用改时，该任务不进工单。
+func BatchConfigAlreadyDone(cfgs []map[string]string, op string, items []BatchConfigItem) bool {
+	if len(cfgs) == 0 {
+		return false
+	}
+	for _, cfg := range cfgs {
+		if _, changed := PatchConnectorConfig(cfg, op, items); changed {
+			return false
+		}
+	}
+	return true
+}
+
+// ParseBatchConfigPatch 从子任务描述读取操作和配置项。
+func ParseBatchConfigPatch(desc string) (string, []BatchConfigItem, error) {
+	extra := parseTaskExtra(desc)
+	op := strings.ToLower(strings.TrimSpace(extra["config_patch_op"]))
+	var items []BatchConfigItem
+	raw := strings.TrimSpace(extra["config_patch_items"])
+	if raw != "" {
+		if err := json.Unmarshal([]byte(raw), &items); err != nil {
+			return "", nil, fmt.Errorf("配置项无法解析")
+		}
+	}
+	if err := ValidateBatchConfigItems(op, items); err != nil {
+		return "", nil, err
+	}
+	return op, items, nil
 }
 
 func SaveConnectorConfigVersionIfChanged(st *store.DB, taskID string, before map[string]string, source, operator, ip string) (int, error) {

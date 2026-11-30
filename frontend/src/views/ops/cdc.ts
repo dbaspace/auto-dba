@@ -38,6 +38,7 @@ export const TYPE_LABELS: Record<string, string> = {
   remove_table: '移除表',
   alter_schema: '源表加列',
   delete_task: '删除任务',
+  config_patch: '配置变更',
 }
 
 export const PAGE_TITLES: Record<string, string> = {
@@ -67,7 +68,7 @@ export interface CdcExtra {
 }
 
 const STRING_ARRAY_KEYS = ['tables', 'source_db_names', 'parent_ids'] as const
-const OBJECT_KEYS = ['mappings', 'table_map', 'sql_overrides', 'sr_dynamic_partition', 'alter_schema_tables'] as const
+const OBJECT_KEYS = ['mappings', 'table_map', 'sql_overrides', 'sr_dynamic_partition', 'alter_schema_tables', 'config_patch_items'] as const
 const BOOL_KEYS = ['auto_create_table', 'filter_delete_events', 'sr_dynamic_partition_enable', 'shard_db'] as const
 const NUMBER_KEYS = [
   'kafka_topic_partitions',
@@ -139,9 +140,9 @@ export function normalizeCdcExtra(raw: any): CdcExtra {
 
   for (const k of OBJECT_KEYS) {
     if (!(k in out)) continue
-    const fallback = k === 'mappings' || k === 'alter_schema_tables' ? [] : {}
+    const fallback = k === 'mappings' || k === 'alter_schema_tables' || k === 'config_patch_items' ? [] : {}
     const parsed = asParsedJSON(out[k], fallback)
-    if (k === 'mappings' || k === 'alter_schema_tables') {
+    if (k === 'mappings' || k === 'alter_schema_tables' || k === 'config_patch_items') {
       out[k] = Array.isArray(parsed) ? parsed : fallback
     } else {
       out[k] = parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : fallback
@@ -216,7 +217,7 @@ export function typeText(t: string): string {
 // AntD Tag 颜色（对齐 universe-fe SyncTaskTypeTag）
 export function typeTagColor(t: string): string {
   return (
-    { init: 'blue', add_table: 'green', remove_table: 'orange', alter_schema: 'purple', delete_task: 'red' }[
+    { init: 'blue', add_table: 'green', remove_table: 'orange', alter_schema: 'purple', delete_task: 'red', config_patch: 'cyan' }[
       t
     ] || 'default'
   )
@@ -245,6 +246,7 @@ export function statusText(s: string): string {
       canceled: '已撤销',
       cancelled: '已撤销',
       reinitializing: '重新初始化中',
+      succeeded: '已执行',
     }[s] || s || '—'
   )
 }
@@ -1731,7 +1733,7 @@ export function isSensitiveConfigKey(key: any): boolean {
 
 export function formatOperationType(source: string): string {
   return (
-    { ui_save: '修改', restore: '恢复', add_table: '新增表', remove_table: '移除表', reinit: '重新初始化', repair_source: '修复源端' }[source] ||
+    { ui_save: '修改', restore: '恢复', add_table: '新增表', remove_table: '移除表', reinit: '重新初始化', repair_source: '修复源端', batch_config: '批量修改' }[source] ||
     (source ? '修改' : '—')
   )
 }
@@ -1739,7 +1741,7 @@ export function formatOperationType(source: string): string {
 // AntD Tag 颜色
 export function operationTypeTagColor(source: string): string {
   return (
-    { restore: 'orange', add_table: 'green', remove_table: 'red', ui_save: 'default', reinit: 'purple', repair_source: 'blue' }[source] ||
+    { restore: 'orange', add_table: 'green', remove_table: 'red', ui_save: 'default', reinit: 'purple', repair_source: 'blue', batch_config: 'cyan' }[source] ||
     'default'
   )
 }
