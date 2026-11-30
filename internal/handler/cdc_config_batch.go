@@ -128,7 +128,7 @@ func (h *CDCHandler) BatchDebeziumConfigPreview(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{"data": gin.H{
 		"op":                req.Op,
 		"approval_required": h.cdcApprovalRequired("config_patch"),
-		"submit":            submit,
+		"submit":            batchConfigSubmitViews(submit),
 		"skipped":           skipped,
 		"failed":            failed,
 	}})
@@ -227,6 +227,14 @@ func (h *CDCHandler) BatchDebeziumConfigSubmit(c *gin.Context) {
 type classifiedParent struct {
 	parent *store.CDCTask
 	view   batchConfigTaskView
+}
+
+func batchConfigSubmitViews(rows []classifiedParent) []batchConfigTaskView {
+	out := make([]batchConfigTaskView, 0, len(rows))
+	for _, row := range rows {
+		out = append(out, row.view)
+	}
+	return out
 }
 
 func bindBatchConfigReq(c *gin.Context) (batchConfigReq, []cdc.BatchConfigItem, bool) {

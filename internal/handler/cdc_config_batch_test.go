@@ -1,6 +1,7 @@
 package handler
 
 import (
+	"encoding/json"
 	"strings"
 	"testing"
 
@@ -17,6 +18,28 @@ func TestBatchConfigIssueSummaryListsEachTask(t *testing.T) {
 		!strings.Contains(summary, "- rt_b") ||
 		!strings.Contains(summary, "按单个任务执行") {
 		t.Fatalf("summary=%s", summary)
+	}
+}
+
+func TestBatchConfigPreviewSubmitViewsAreExported(t *testing.T) {
+	views := batchConfigSubmitViews([]classifiedParent{{
+		view: batchConfigTaskView{
+			ID:   "1",
+			Name: "rt_test_db_order_master_000",
+			Current: []batchConfigCur{{
+				Connector: "c1",
+				Key:       "column.exclude.list",
+				Value:     "（无此 key）",
+			}},
+		},
+	}})
+	raw, err := json.Marshal(map[string]any{"submit": views})
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := string(raw)
+	if strings.Contains(text, "{}") || !strings.Contains(text, "rt_test_db_order_master_000") || !strings.Contains(text, "column.exclude.list") {
+		t.Fatalf("submit json=%s", text)
 	}
 }
 
