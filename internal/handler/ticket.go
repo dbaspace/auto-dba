@@ -491,6 +491,19 @@ func ddlShardDBPrefix(needRollback string) string {
 	return strings.TrimSpace(extra.ShardDBPrefix)
 }
 
+// ddlRequireRegisteredDB 分库前缀非空时，只有代表实例要求登记代表库名；其它实例只校验实例可见。
+// 未勾选分库、前缀为空，或无法确定代表实例时，每个实例仍要求登记同名库。
+func ddlRequireRegisteredDB(instanceID, primaryInstanceID, needRollback string) bool {
+	if ddlShardDBPrefix(needRollback) == "" {
+		return true
+	}
+	primary := strings.TrimSpace(primaryInstanceID)
+	if primary == "" {
+		return true
+	}
+	return strings.TrimSpace(instanceID) == primary
+}
+
 func (h *TicketHandler) resolveReviewEngine(dbType, instanceID string) string {
 	if e := store.NormalizeReviewEngine(dbType); e != "" {
 		return e
@@ -741,7 +754,11 @@ func (h *TicketHandler) Submit(c *gin.Context) {
 			return
 		}
 		for _, id := range ids {
-			ok, _, msg, err := h.canActOnTarget(middleware.TenantID(c), id, req.DBName, middleware.UserID(c))
+			dbName := req.DBName
+			if !ddlRequireRegisteredDB(id, req.InstanceID, req.NeedRollback) {
+				dbName = ""
+			}
+			ok, _, msg, err := h.canActOnTarget(middleware.TenantID(c), id, dbName, middleware.UserID(c))
 			if err != nil {
 				c.JSON(http.StatusInternalServerError, gin.H{"message": err.Error()})
 				return
@@ -2153,15 +2170,17 @@ func (h *TicketHandler) executeDDLTicket(ctx context.Context, it *store.Issue) e
 				continue
 			}
 		}
-		// 执行前再确认代表库仍已登记（与提交硬约束一致）。分库其余库按前缀现查，不要求逐个登记。
-		dbEnt, err := h.Store.FindDatabase(id, it.DBName)
-		if err != nil {
-			return err
-		}
-		if dbEnt == nil {
-			msg := h.decorateTargetDeny(id, "库未登记，请先在「配置 → 已登记库」中登记 "+it.DBName)
-			jobs = append(jobs, ddlExecJob{inst: inst, id: id, domain: domain, dbName: it.DBName, host: dialHost, failMsg: msg})
-			continue
+		// 分库前缀非空时只要求代表实例登记代表库；其它实例按前缀现查，不要求同名库。
+		if ddlRequireRegisteredDB(id, it.InstanceID, it.NeedRollback) {
+			dbEnt, err := h.Store.FindDatabase(id, it.DBName)
+			if err != nil {
+				return err
+			}
+			if dbEnt == nil {
+				msg := h.decorateTargetDeny(id, "库未登记，请先在「配置 → 已登记库」中登记 "+it.DBName)
+				jobs = append(jobs, ddlExecJob{inst: inst, id: id, domain: domain, dbName: it.DBName, host: dialHost, failMsg: msg})
+				continue
+			}
 		}
 		skipSchema := ddlShardSkipSchema(it.NeedRollback)
 		check := h.checkTicketSQL(it.SQLContent, it.IssueType, inst.DBType, id, it.DBName, skipSchema, domain)

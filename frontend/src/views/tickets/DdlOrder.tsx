@@ -670,19 +670,23 @@ export default function DdlOrder() {
     }
     setSubmitting(true)
     try {
-      const { data } = await api.post('/tickets', {
-        type: 'ddl',
-        db_type: f.instance_type,
-        instance_id: rec.instance_id,
-        database_id: rec.database_id,
-        db_name: rec.db_name,
-        domain: rec.domain,
-        sql_content: sql,
-        description: f.description,
-        assigned_to: f.assigned_to,
-        scheduled_at: f.scheduled_at || '',
-        need_rollback: JSON.stringify(extra),
-      })
+      const { data } = await api.post(
+        '/tickets',
+        {
+          type: 'ddl',
+          db_type: f.instance_type,
+          instance_id: rec.instance_id,
+          database_id: rec.database_id,
+          db_name: rec.db_name,
+          domain: rec.domain,
+          sql_content: sql,
+          description: f.description,
+          assigned_to: f.assigned_to,
+          scheduled_at: f.scheduled_at || '',
+          need_rollback: JSON.stringify(extra),
+        },
+        { silent: true },
+      )
       message.success(data.data?.ticket_no ? `提交成功，工单号 ${data.data.ticket_no}` : '提交成功')
       clearOnSubmitSuccess()
       goTicketListAndClose(dispatch, navigate, location, menus)

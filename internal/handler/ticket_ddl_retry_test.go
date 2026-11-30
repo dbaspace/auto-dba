@@ -28,6 +28,31 @@ func TestDDLShardDBPrefix(t *testing.T) {
 	}
 }
 
+func TestDDLRequireRegisteredDB(t *testing.T) {
+	shard := `{"shard_db":true,"shard_db_prefix":"db_order_master_","data_source_ids":["bill01","bill02"]}`
+	// 代表实例仍核对 db_order_master_1；其它实例传空库名，只核对实例可见。
+	if !ddlRequireRegisteredDB("bill01", "bill01", shard) {
+		t.Fatal("代表实例仍要登记代表库")
+	}
+	if ddlRequireRegisteredDB("bill02", "bill01", shard) {
+		t.Fatal("分库时第二实例不应要求同名代表库")
+	}
+	if !ddlRequireRegisteredDB(" bill01 ", "bill01", shard) {
+		t.Fatal("代表实例 ID 两侧空白仍是代表实例")
+	}
+	// 未分库：第二实例仍走同名库登记，未登记时 canActOnTarget 返回「库未登记」。
+	plain := `{"shard_db":false,"data_source_ids":["bill01","bill02"]}`
+	if !ddlRequireRegisteredDB("bill02", "bill01", plain) {
+		t.Fatal("未分库时每个实例都要登记同名库")
+	}
+	if !ddlRequireRegisteredDB("bill02", "bill01", `{"shard_db":true,"shard_db_prefix":"  "}`) {
+		t.Fatal("前缀为空时不展开，仍要求同名库")
+	}
+	if !ddlRequireRegisteredDB("bill02", "", shard) {
+		t.Fatal("无法确定代表实例时仍要求同名库")
+	}
+}
+
 func TestDDLDoneSource(t *testing.T) {
 	rec := func(inst, status, sql string) ticketexec.Record {
 		return ticketexec.Record{InstanceID: inst, Host: "h-" + inst, DB: "app", Status: status, SQL: sql}
