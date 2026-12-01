@@ -12,12 +12,14 @@ func TestIsMissingRelation(t *testing.T) {
 		`Error 1146: Table 'db_ai_dev.tbl_login_config' doesn't exist`,
 		`Getting analyzing error. Detail message: Unknown table 'tbl_login_config'.`,
 		`relation "tbl_login_config" does not exist`,
+		`Error 1064 (HY000): Getting analyzing error. Detail message: Table db_ods.ods_tbl_order_refund_item_master_rt is not found.`,
 	}
 	no := []string{
 		`ERROR: column "id" does not exist (SQLSTATE 42703)`,
 		`ERROR: column "id" of relation "tbl_login_config" does not exist (SQLSTATE 42703)`,
 		`ERROR: operator does not exist: integer = text (SQLSTATE 42883)`,
 		`ERROR: syntax error at or near "INSER" (SQLSTATE 42601)`,
+		`Getting analyzing error. Detail message: Column 'id' is not found.`,
 		"",
 	}
 	for _, msg := range yes {

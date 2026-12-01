@@ -246,6 +246,9 @@ func checkStatement(stmt, issueType, dbType string, byName map[string]Rule, inTx
 				return checkPostgresDDLDo(stmt, dbType, byName, inTxn, allowExplicitTxn)
 			}
 		}
+		if dbType == "starrocks" && isRoutineLoadControl(stmt) {
+			return nil
+		}
 		if !isDDL(kw) && kw != "GRANT" && kw != "REVOKE" && kw != "LOCK" && kw != "VACUUM" && kw != "CLUSTER" && kw != "COMMENT" && kw != "REINDEX" && kw != "REFRESH" && !(dbType == "postgres" && isPGSecurityLabel(stmt)) {
 			return []*ruleHit{errID("TicketType", "语句必须是 DDL（CREATE/ALTER/DROP/TRUNCATE/RENAME/COMMENT）")}
 		}

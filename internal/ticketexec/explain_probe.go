@@ -48,6 +48,10 @@ func IsMissingRelation(msg string) bool {
 	if strings.Contains(m, "unknown table") {
 		return true
 	}
+	// StarRocks 分析 ALTER / EXPLAIN 时的缺表：Table db.t is not found。缺列不在此列。
+	if strings.Contains(m, "is not found") && strings.Contains(m, "table") && !strings.Contains(m, "column") {
+		return true
+	}
 	missing := strings.Contains(m, "does not exist") || strings.Contains(m, "doesn't exist")
 	if !missing {
 		return false

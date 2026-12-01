@@ -518,6 +518,14 @@ export default function DdlOrder() {
     setCheckLoading(true)
     try {
       const primary = pickPrimary()
+      const dataSources = (
+        selectedDomainSources.length
+          ? selectedDomainSources
+          : (f.data_source_ids.map((k) => parseSourceKey(k)).filter(Boolean) as {
+              instance_id: string
+              domain: string
+            }[])
+      ).map((p) => ({ instance_id: p.instance_id, domain: p.domain }))
       const { data } = await api.post('/tickets/check-sql', {
         sql_content: sql,
         type: 'ddl',
@@ -525,6 +533,9 @@ export default function DdlOrder() {
         instance_id: primary.instance_id || '',
         db_name: f.db_name,
         domain: primary.domain || '',
+        shard_db: f.shard_db,
+        shard_table: f.shard_table,
+        data_sources: dataSources,
       })
       const parsed = Number(data.statement_count)
       const n = Number.isFinite(parsed) && parsed > 0 ? parsed : (data.statements || []).length

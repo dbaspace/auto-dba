@@ -52,9 +52,10 @@ type ticketCheckReq struct {
 	InstanceID string `json:"instance_id"`
 	DBName     string `json:"db_name"`
 	// 分库/分表：SQL 为待前缀展开的模板，字面表名通常不存在，跳过库表存在性校验。
-	ShardDB    bool   `json:"shard_db"`
-	ShardTable bool   `json:"shard_table"`
-	Domain     string `json:"domain"`
+	ShardDB     bool             `json:"shard_db"`
+	ShardTable  bool             `json:"shard_table"`
+	Domain      string           `json:"domain"`
+	DataSources []ddlCheckSource `json:"data_sources"`
 }
 
 type ticketSubmitReq struct {
@@ -451,7 +452,13 @@ func (h *TicketHandler) CheckSQL(c *gin.Context) {
 		return
 	}
 	skipSchema := skipDDLSchemaCheck(req.ShardDB, req.ShardTable)
-	c.JSON(http.StatusOK, h.checkTicketSQL(req.SQLContent, req.Type, req.DBType, req.InstanceID, req.DBName, skipSchema, req.Domain))
+	res := h.checkTicketSQL(req.SQLContent, req.Type, req.DBType, req.InstanceID, req.DBName, skipSchema, req.Domain)
+	sources := req.DataSources
+	if len(sources) == 0 && strings.TrimSpace(req.InstanceID) != "" {
+		sources = []ddlCheckSource{{InstanceID: req.InstanceID, Domain: req.Domain}}
+	}
+	res = h.confirmStarRocksDDLTables(res, req.Type, req.DBType, req.SQLContent, req.DBName, req.InstanceID, skipSchema, sources)
+	c.JSON(http.StatusOK, res)
 }
 
 // skipDDLSchemaCheck 分库/分表模式下仅做语法与规范校验，不连库校验对象是否存在。
@@ -794,6 +801,7 @@ func (h *TicketHandler) Submit(c *gin.Context) {
 	}
 	skipSchema := req.Type == store.IssueTypeDDL && ddlShardSkipSchema(req.NeedRollback)
 	res := h.checkTicketSQL(req.SQLContent, req.Type, req.DBType, req.InstanceID, req.DBName, skipSchema, req.Domain)
+	res = h.confirmStarRocksDDLTables(res, req.Type, req.DBType, req.SQLContent, req.DBName, req.InstanceID, skipSchema, ddlSourcesFromRollback(req.NeedRollback, req.InstanceID, req.Domain))
 	if !res.OK {
 		c.JSON(http.StatusBadRequest, gin.H{"message": "SQL 校验未通过", "details": res})
 		return

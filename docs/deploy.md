@@ -27,13 +27,13 @@ KeePlus（进程 `auto-dba`）支持多种打包方式。**构建在有 Node 18+
 
 一体包与后端包解压后工作目录须为**包根**（存在 `deploy/node-agent/bin/node-agent`、`deploy/sql-agent/bin/sql-agent` 等），集群部署和 SQL 执行器 SSH 下发无需再本机构建。
 
-可选环境变量：`GOOS` `GOARCH`（默认 `linux`/`amd64`）、`STAMP`（默认时间戳；发版用 `STAMP=v1.12.188`）、`IMAGE_TAG`、`SKIP_PNPM_INSTALL=1`（已有 `node_modules` 时）。
+可选环境变量：`GOOS` `GOARCH`（默认 `linux`/`amd64`）、`STAMP`（默认时间戳；发版用 `STAMP=v1.12.189`）、`IMAGE_TAG`、`SKIP_PNPM_INSTALL=1`（已有 `node_modules` 时）。
 
 ```bash
-STAMP=v1.12.188 ./scripts/pack_release.sh all
-STAMP=v1.12.188 ./scripts/pack_release.sh backend
-STAMP=v1.12.188 ./scripts/pack_release.sh frontend
-IMAGE_TAG=auto-dba:v1.12.188 ./scripts/pack_release.sh docker
+STAMP=v1.12.189 ./scripts/pack_release.sh all
+STAMP=v1.12.189 ./scripts/pack_release.sh backend
+STAMP=v1.12.189 ./scripts/pack_release.sh frontend
+IMAGE_TAG=auto-dba:v1.12.189 ./scripts/pack_release.sh docker
 ```
 
 ## 发布到 GitHub Release（固定流程）
@@ -46,13 +46,13 @@ IMAGE_TAG=auto-dba:v1.12.188 ./scripts/pack_release.sh docker
 # 已 push 的提交 + 写好 docs/changelog-vX.Y.Z.md 后：
 
 # 推荐：打包 + 打 tag + 创建 Release（一体包）
-PACK=1 ./scripts/publish_github_release.sh v1.12.188
+PACK=1 ./scripts/publish_github_release.sh v1.12.189
 
-# 已有 dist/*-v1.12.188.tgz 时只发版
-./scripts/publish_github_release.sh v1.12.188
+# 已有 dist/*-v1.12.189.tgz 时只发版
+./scripts/publish_github_release.sh v1.12.189
 
 # 发版前顺带删若干旧 Release（不删受仓库 Rules 保护的 tag）
-DELETE_RELEASES='v2.3.6 v2.3.7' PACK=1 ./scripts/publish_github_release.sh v1.12.188
+DELETE_RELEASES='v2.3.6 v2.3.7' PACK=1 ./scripts/publish_github_release.sh v1.12.189
 ```
 
 前提：本机能 `git push origin HEAD`；已安装 `gh`。若 Keychain 无凭据，先手动 push 一次或导出 `GH_TOKEN=...`。
@@ -61,7 +61,8 @@ DELETE_RELEASES='v2.3.6 v2.3.7' PACK=1 ./scripts/publish_github_release.sh v1.12
 
 | 版本 | 要点 |
 |------|------|
-| [v1.12.188](changelog-v1.12.188.md) | **当前推荐**。多实例 DDL 同时执行，可只终止选中的实例 |
+| [v1.12.189](changelog-v1.12.189.md) | **当前推荐**。StarRocks DDL 提交前按每个选中实例确认目标表存在 |
+| [v1.12.188](changelog-v1.12.188.md) | 多实例 DDL 同时执行，可只终止选中的实例 |
 | [v1.12.187](changelog-v1.12.187.md) | CDC 批量修改预览列出任务名和当前配置值 |
 | [v1.12.186](changelog-v1.12.186.md) | CDC 列表可批量新增、修改或删除初始化任务的 Debezium 配置 |
 | [v1.12.185](changelog-v1.12.185.md) | DDL 分库选多个实例时，只要求代表实例登记代表库 |
