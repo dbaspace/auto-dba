@@ -56,6 +56,7 @@ type ticketCheckReq struct {
 	ShardTable  bool             `json:"shard_table"`
 	Domain      string           `json:"domain"`
 	DataSources []ddlCheckSource `json:"data_sources"`
+	DBNames     []string         `json:"db_names"`
 }
 
 type ticketSubmitReq struct {
@@ -451,6 +452,10 @@ func (h *TicketHandler) CheckSQL(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"message": err.Error()})
 		return
 	}
+	if strings.EqualFold(strings.TrimSpace(req.Type), store.IssueTypeDML) {
+		c.JSON(http.StatusOK, h.checkDMLRequest(req))
+		return
+	}
 	skipSchema := skipDDLSchemaCheck(req.ShardDB, req.ShardTable)
 	res := h.checkTicketSQL(req.SQLContent, req.Type, req.DBType, req.InstanceID, req.DBName, skipSchema, req.Domain)
 	sources := req.DataSources
@@ -775,6 +780,29 @@ func (h *TicketHandler) Submit(c *gin.Context) {
 				return
 			}
 		}
+	} else if req.Type == store.IssueTypeDML {
+		targets, msg := dmlTargetsFromIssue(&store.Issue{
+			IssueType: req.Type, InstanceID: req.InstanceID, Domain: req.Domain, DBName: req.DBName, NeedRollback: req.NeedRollback,
+		})
+		if msg != "" {
+			c.JSON(http.StatusBadRequest, gin.H{"message": msg})
+			return
+		}
+		for _, target := range targets {
+			ok, _, deny, err := h.canActOnTarget(middleware.TenantID(c), target.InstanceID, target.DBName, middleware.UserID(c))
+			if err != nil {
+				c.JSON(http.StatusInternalServerError, gin.H{"message": err.Error()})
+				return
+			}
+			if !ok {
+				text := deny
+				if len(targets) > 1 {
+					text = h.decorateTargetDeny(target.InstanceID, deny)
+				}
+				c.JSON(http.StatusBadRequest, gin.H{"message": text})
+				return
+			}
+		}
 	} else {
 		ok, _, msg, err := h.canActOnTarget(middleware.TenantID(c), req.InstanceID, req.DBName, middleware.UserID(c))
 		if err != nil {
@@ -795,12 +823,25 @@ func (h *TicketHandler) Submit(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"message": err.Error()})
 		return
 	}
-	if msg := h.reviewerCoversInstances(reviewer, req.DBName, submitInstanceIDs(req), req.NeedRollback); msg != "" {
+	if req.Type == store.IssueTypeDML {
+		targets, _ := dmlTargetsFromIssue(&store.Issue{
+			IssueType: req.Type, InstanceID: req.InstanceID, Domain: req.Domain, DBName: req.DBName, NeedRollback: req.NeedRollback,
+		})
+		if msg := h.reviewerCoversTargets(reviewer, targets); msg != "" {
+			c.JSON(http.StatusBadRequest, gin.H{"message": msg})
+			return
+		}
+	} else if msg := h.reviewerCoversInstances(reviewer, req.DBName, submitInstanceIDs(req), req.NeedRollback); msg != "" {
 		c.JSON(http.StatusBadRequest, gin.H{"message": msg})
 		return
 	}
 	skipSchema := req.Type == store.IssueTypeDDL && ddlShardSkipSchema(req.NeedRollback)
-	res := h.checkTicketSQL(req.SQLContent, req.Type, req.DBType, req.InstanceID, req.DBName, skipSchema, req.Domain)
+	var res sqlcheck.Result
+	if req.Type == store.IssueTypeDML {
+		res = h.checkDMLRequest(dmlCheckReqFromSubmit(req))
+	} else {
+		res = h.checkTicketSQL(req.SQLContent, req.Type, req.DBType, req.InstanceID, req.DBName, skipSchema, req.Domain)
+	}
 	res = h.confirmStarRocksDDLTables(res, req.Type, req.DBType, req.SQLContent, req.DBName, req.InstanceID, skipSchema, ddlSourcesFromRollback(req.NeedRollback, req.InstanceID, req.Domain))
 	if !res.OK {
 		c.JSON(http.StatusBadRequest, gin.H{"message": "SQL 校验未通过", "details": res})
@@ -1684,6 +1725,11 @@ func asyncExecMaxWait(st *store.DB, it *store.Issue) time.Duration {
 	if it.IssueType == store.IssueTypeDDL {
 		targets = len(ddlDataSourceIDs(it.NeedRollback, it.InstanceID))
 	}
+	if it.IssueType == store.IssueTypeDML {
+		if n := dmlSerialDepth(it.NeedRollback, it.InstanceID, it.DBName); n > 1 {
+			return ticketexec.DMLSerialMaxWait(it.SQLContent, n, st.TicketDDLLongStmtTimeout())
+		}
+	}
 	return ticketexec.AsyncMaxWait(it.SQLContent, targets, st.TicketDDLLongStmtTimeout())
 }
 
@@ -1983,6 +2029,17 @@ func (h *TicketHandler) executeTicket(ctx context.Context, it *store.Issue) erro
 	}
 	if it.IssueType == store.IssueTypeBackupRestore {
 		return h.executeBackupRestoreTicket(ctx, it)
+	}
+	if it.IssueType == store.IssueTypeDML {
+		targets, msg := dmlTargetsFromIssue(it)
+		if msg != "" {
+			return h.persistExec(it, ticketexec.FailBeforeExec(msg, ticketexec.Record{
+				InstanceID: it.InstanceID, DB: it.DBName,
+			}))
+		}
+		if len(targets) > 1 {
+			return h.executeDMLTargets(ctx, it, targets)
+		}
 	}
 	inst, err := h.instanceUsableOrRegistered(it.InstanceID, it.TenantID)
 	if err != nil {

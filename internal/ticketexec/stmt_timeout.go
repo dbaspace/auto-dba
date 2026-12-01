@@ -116,3 +116,16 @@ func AsyncMaxWait(sqlContent string, targets int, long time.Duration) time.Durat
 	}
 	return AsyncAutoExecMaxWait + time.Duration(targets)*effectiveLongTimeout(long)
 }
+
+// DMLSerialMaxWait 同一实例上多个库串行时，按库数放宽后台总墙钟。
+// 一个库时与 AsyncMaxWait 相同。多个库且没有长语句时，每个后续库再加一段单库超时。
+func DMLSerialMaxWait(sqlContent string, serialDBs int, long time.Duration) time.Duration {
+	if serialDBs < 1 {
+		serialDBs = 1
+	}
+	base := AsyncMaxWait(sqlContent, serialDBs, long)
+	if serialDBs == 1 || HasLongRunningPGStatement(sqlcheck.SplitSQL(sqlContent)) {
+		return base
+	}
+	return base + time.Duration(serialDBs-1)*ddlTimeout
+}

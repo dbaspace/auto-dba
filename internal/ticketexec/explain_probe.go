@@ -136,6 +136,38 @@ func stmtCreatesRelation(stmt, name string) bool {
 	return re.MatchString(stmt)
 }
 
+// PingTarget 打开目标库并确认能连上。库不存在时返回驱动错误，不执行 SQL。
+func PingTarget(ctx context.Context, t Target) error {
+	if strings.TrimSpace(t.Host) == "" || t.Port <= 0 {
+		return fmt.Errorf("实例未配置连接主机或端口")
+	}
+	if strings.TrimSpace(t.Username) == "" {
+		return fmt.Errorf("实例未配置执行账号")
+	}
+	if strings.TrimSpace(t.DBName) == "" {
+		return fmt.Errorf("工单未指定数据库")
+	}
+	var (
+		db  *sql.DB
+		err error
+	)
+	if EngineOf(t.DBType) == "postgres" {
+		db, err = openPostgres(t, 20*time.Second)
+	} else {
+		db, err = openMySQL(t)
+	}
+	if err != nil {
+		return fmt.Errorf("连接失败: %w", err)
+	}
+	defer db.Close()
+	pingCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
+	defer cancel()
+	if err = db.PingContext(pingCtx); err != nil {
+		return fmt.Errorf("连接失败: %w", err)
+	}
+	return nil
+}
+
 // ProbeExplain 在目标库逐条 EXPLAIN，不写入数据。连接失败时返回 error。
 func ProbeExplain(ctx context.Context, t Target, stmts []string) ([]ExplainHit, error) {
 	if strings.TrimSpace(t.Host) == "" || t.Port <= 0 {

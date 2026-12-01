@@ -5,9 +5,41 @@
 }
 .ds-opt {
   display: flex;
-  justify-content: space-between;
-  gap: 12px;
+  align-items: center;
+  gap: 8px;
   width: 100%;
+}
+.ds-opt-check {
+  pointer-events: none;
+  flex-shrink: 0;
+}
+.ds-opt-main {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.ds-select .ant-select-selector {
+  flex-wrap: wrap;
+}
+.ds-select-dropdown-panel {
+  display: flex;
+  flex-direction: column;
+}
+.ds-select-dropdown-filter {
+  padding: 8px 12px 4px;
+}
+.ds-select-match-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 12px;
+  border-bottom: 1px solid #f0f0f0;
+}
+.ds-select-invert-btn {
+  padding-inline: 0;
+  height: auto;
 }
 .muted {
   color: #9ca3af;

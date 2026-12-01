@@ -108,3 +108,13 @@ func TestAsyncMaxWait(t *testing.T) {
 		t.Fatalf("目标数至少 1、超时取默认: %v", got)
 	}
 }
+
+func TestDMLSerialMaxWaitScalesByDatabase(t *testing.T) {
+	sqlText := "UPDATE t SET c=1 WHERE id=1;"
+	if got := DMLSerialMaxWait(sqlText, 1, time.Hour); got != AsyncMaxWait(sqlText, 1, time.Hour) {
+		t.Fatalf("one database keeps the single-target wait: %v", got)
+	}
+	if got := DMLSerialMaxWait(sqlText, 2, time.Hour); got != AsyncAutoExecMaxWait+ddlTimeout {
+		t.Fatalf("two databases add one more database window: %v", got)
+	}
+}

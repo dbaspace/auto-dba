@@ -335,6 +335,24 @@ function parseDDLApplyExtra(raw: string) {
   }
 }
 
+function dmlDbNames(raw: string, fallback: string): string[] {
+  const names: string[] = []
+  try {
+    const parsed = JSON.parse(raw || '{}')
+    if (Array.isArray(parsed?.db_names)) {
+      for (const name of parsed.db_names) {
+        const text = String(name || '').trim()
+        if (text && !names.includes(text)) names.push(text)
+      }
+    }
+  } catch {
+    /* 旧工单没有库名列表 */
+  }
+  const one = String(fallback || '').trim()
+  if (!names.length && one) names.push(one)
+  return names
+}
+
 function ddlSourceLabel(
   s: { instance_id: string; domain: string },
   opts: {
@@ -491,17 +509,32 @@ export default function TicketDetail() {
       const name = String(inst?.name || '').trim()
       const host = String(inst?.host || '').trim()
       const port = Number(inst?.port || 0)
-      return [
+      const extra = parseDDLApplyExtra(it.need_rollback)
+      const dbNames = dmlDbNames(it.need_rollback, it.db_name)
+      const fields: ApplyField[] = [
         { key: 'reason', label: '原因', value: it.description || '-' },
         { key: 'env', label: '环境', value: dbEnv || '-' },
         { key: 'db_type', label: '数据库类型', kind: 'type-tag', value: dbType || '-' },
-        {
+      ]
+      if (extra && extra.sources.length > 1) {
+        fields.push({
+          key: 'source',
+          label: '数据源',
+          kind: 'ddl-sources',
+          value: extra.sources.map((s) =>
+            ddlSourceLabel(s, { domains: accessDomains, envByInstanceId, envByHost }),
+          ),
+        })
+      } else {
+        fields.push({
           key: 'source',
           label: '数据源',
           kind: 'dml-source',
           value: { domain, name, host, port },
-        },
-        { key: 'db', label: '数据库', kind: 'db-tag', value: it.db_name || '-' },
+        })
+      }
+      fields.push(
+        { key: 'db', label: '数据库', kind: 'db-tag', value: dbNames.join('、') || it.db_name || '-' },
         { key: 'sql', label: '执行SQL', kind: 'sql', value: it.sql_content || '' },
         {
           key: 'schedule',
@@ -510,7 +543,8 @@ export default function TicketDetail() {
           value: it.scheduled_at ? `定时 ${fmtTime(it.scheduled_at)}` : '审批完立即执行',
         },
         { key: 'created', label: '申请时间', value: fmtTime(it.created_at) },
-      ]
+      )
+      return fields
     }
     const isResourceApply = it.issue_type === 'resource_apply'
     const reason =
