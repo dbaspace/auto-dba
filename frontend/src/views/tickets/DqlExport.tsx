@@ -23,6 +23,7 @@ import {
   type DomainSource,
 } from '../../utils/instanceSource'
 import DbTypeIcon from '../../components/DbTypeIcon'
+import { sourceSearchText } from '../../utils/keywordMatch'
 import { useTicketSubmitFreeze } from '../../hooks/useTicketSubmitFreeze'
 import { useWorkOrderDraft } from '../../hooks/useWorkOrderDraft'
 import { matchDqlMask, needPlainApprovers, showEncryptSwitch } from './dqlMask'
@@ -266,9 +267,10 @@ export default function DqlExport() {
     const opts = dataSourceOptions.map((i) => ({
       value: i.key,
       label: sourcePrimaryLabel(i),
+      search: sourceSearchText(i),
     }))
     if (selectedSourceKey && form.domain && !opts.some((o) => o.value === selectedSourceKey)) {
-      opts.unshift({ value: selectedSourceKey, label: form.domain })
+      opts.unshift({ value: selectedSourceKey, label: form.domain, search: form.domain })
     }
     return opts
   }, [dataSourceOptions, selectedSourceKey, form.domain])
@@ -281,9 +283,13 @@ export default function DqlExport() {
   }, [databases, form.instance_id, form.domain])
 
   const dbSelectOptions = useMemo(() => {
-    const opts = dbOptions.map((d) => ({ value: d.id, label: dqlDbOptionLabel(d) }))
+    const opts = dbOptions.map((d) => ({
+      value: d.id,
+      label: dqlDbOptionLabel(d),
+      search: String(d.db_name || d.name || ''),
+    }))
     if (form.database_id && form.db_name && !opts.some((o) => o.value === form.database_id)) {
-      opts.unshift({ value: form.database_id, label: form.db_name })
+      opts.unshift({ value: form.database_id, label: form.db_name, search: form.db_name })
     }
     return opts
   }, [dbOptions, form.database_id, form.db_name])
@@ -662,7 +668,7 @@ export default function DqlExport() {
             <Select
               showSearch
               allowClear
-              optionFilterProp="label"
+              optionFilterProp="search"
               disabled={!form.env || !form.db_type}
               placeholder={!form.env ? '请先选择环境' : !form.db_type ? '请先选择数据库类型' : '请选择数据源（域名）'}
               value={selectedSourceKey}
@@ -673,7 +679,7 @@ export default function DqlExport() {
           <Form.Item name="database_id" label="数据库" rules={[{ required: true, message: '请选择数据库' }]}>
             <Select
               showSearch
-              optionFilterProp="label"
+              optionFilterProp="search"
               disabled={!form.instance_id}
               placeholder={form.instance_id ? '请选择数据库' : '请先选择数据源'}
               onChange={(v) => onDbChange(v)}

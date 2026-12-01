@@ -1,5 +1,6 @@
 import React, { useMemo, useRef, useState } from 'react'
 import { Checkbox, Input } from 'antd'
+import { keywordIncludes } from '../utils/keywordMatch'
 import './DatabasePicker.css'
 
 const SYSTEM_DB = new Set([
@@ -10,6 +11,8 @@ const SYSTEM_DB = new Set([
 export interface DbOption {
   value: string
   label: string
+  /** 关键字只匹配库名。缺省时退回整句 label。 */
+  name?: string
 }
 
 interface Props {
@@ -48,7 +51,7 @@ export default function DatabasePicker({
         return false
       }
       if (!q) return true
-      return String(opt.label).toLowerCase().includes(q)
+      return keywordIncludes(opt.name || opt.label, q)
     })
   }, [options, hideSystemDb, searchQ, selectedSet])
 

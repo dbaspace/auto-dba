@@ -4,6 +4,8 @@ import (
 	"context"
 	"strings"
 	"testing"
+
+	"auto-dba/internal/sqlcheck"
 )
 
 func TestIsMissingRelation(t *testing.T) {
@@ -64,6 +66,32 @@ func TestExplainSQL(t *testing.T) {
 	}
 	if got := ExplainSQL("BEGIN"); got != "" {
 		t.Fatalf("got %q", got)
+	}
+	bare := "WITH clear_order AS ( SELECT m.order_id FROM tbl_order_master AS m WHERE m.order_id IN (2120357531493916716) )"
+	if got := ExplainSQL(bare); got != "" {
+		t.Fatalf("bare cte must not be sent: %q", got)
+	}
+	if got := ExplainSQL("EXPLAIN " + bare); got != "" {
+		t.Fatalf("explain plus bare cte must not be sent: %q", got)
+	}
+	sql := `WITH clear_order AS (
+    SELECT m.order_id, m.business_date
+    FROM tbl_order_master AS m
+    WHERE m.is_deleted = true
+      AND m.shop_id IN (406128428)
+      AND m.order_id IN (2120357531493916716)
+)
+UPDATE tbl_order_item_master AS sub
+SET is_deleted = true
+FROM clear_order
+WHERE sub.order_id = clear_order.order_id;`
+	parts := sqlcheck.SplitSQL(sql)
+	if len(parts) != 1 {
+		t.Fatalf("want one statement, got %d: %#v", len(parts), parts)
+	}
+	got := ExplainSQL(parts[0])
+	if !strings.Contains(strings.ToLower(got), "update tbl_order_item_master") {
+		t.Fatalf("explain dropped the update: %q", got)
 	}
 }
 

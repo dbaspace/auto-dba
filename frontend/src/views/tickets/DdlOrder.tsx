@@ -23,6 +23,7 @@ import type { ColumnsType } from 'antd/es/table'
 import dayjs, { Dayjs } from 'dayjs'
 import api from '../../api/request'
 import { dbLabel } from '../../utils/db'
+import { sourceMatchesKeyword, sourceSearchText } from '../../utils/keywordMatch'
 import { formatSqlContent } from '../../utils/formatSql'
 import {
   filterDbsByDomain,
@@ -201,9 +202,8 @@ export default function DdlOrder() {
   }, [accessDomains, form.env, form.instance_type, envGroups])
 
   const matchedDataSources = useMemo(() => {
-    const q = dsSearch.trim().toLowerCase()
-    if (!q) return dataSourceOptions
-    return dataSourceOptions.filter((s) => String(s.domain || '').toLowerCase().includes(q))
+    if (!dsSearch.trim()) return dataSourceOptions
+    return dataSourceOptions.filter((s) => sourceMatchesKeyword(s, dsSearch))
   }, [dataSourceOptions, dsSearch])
 
   const selectedDsKeys = useMemo(() => new Set(form.data_source_ids || []), [form.data_source_ids])
@@ -894,7 +894,7 @@ export default function DdlOrder() {
                         ref={dsFilterInputRef}
                         allowClear
                         value={dsSearch}
-                        placeholder="输入关键字过滤域名"
+                        placeholder="输入关键字过滤域名或实例名"
                         onChange={(e) => setDsSearch(e.target.value)}
                         onMouseDown={(e) => e.stopPropagation()}
                         onClick={(e) => e.stopPropagation()}
@@ -934,6 +934,7 @@ export default function DdlOrder() {
                   value: s.key,
                   label: sourcePrimaryLabel(s),
                   optlabel: sourcePrimaryLabel(s),
+                  search: sourceSearchText(s),
                 }))}
                 optionRender={(opt) => {
                   const value = String(opt.value ?? '')
@@ -955,10 +956,10 @@ export default function DdlOrder() {
                 loading={dbLoading}
                 placeholder={dbPlaceholder}
                 style={{ width: '100%' }}
-                optionFilterProp="label"
+                optionFilterProp="search"
                 value={form.db_name || undefined}
                 onChange={(v) => onDatabaseChange(v || '')}
-                options={dbNameOptions.map((d) => ({ value: d.value, label: d.label }))}
+                options={dbNameOptions.map((d) => ({ value: d.value, label: d.label, search: d.value }))}
               />
             </Form.Item>
 

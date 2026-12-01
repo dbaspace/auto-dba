@@ -14,6 +14,7 @@ import {
   type AccessDomainRow,
   type DomainSource,
 } from '../../utils/instanceSource'
+import { sourceSearchText } from '../../utils/keywordMatch'
 import {
   envCodeForSource,
   filterAccessDomainsByGroup,
@@ -442,10 +443,11 @@ export default function CreateDb() {
                   patchForm({ instance_ids: v || [] })
                   resetCheck()
                 }}
-                optionFilterProp="label"
+                optionFilterProp="search"
                 options={dataSourceOptions.map((s) => ({
                   value: s.key,
                   label: sourcePrimaryLabel(s),
+                  search: sourceSearchText(s),
                 }))}
                 optionRender={(opt) => {
                   const s = dataSourceOptions.find((x) => x.key === opt.value)

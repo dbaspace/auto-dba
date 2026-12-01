@@ -16,6 +16,7 @@ import type { ColumnsType } from 'antd/es/table'
 import dayjs, { Dayjs } from 'dayjs'
 import api from '../../api/request'
 import { dbLabel } from '../../utils/db'
+import { sourceSearchText } from '../../utils/keywordMatch'
 import { formatSqlContent } from '../../utils/formatSql'
 import {
   filterDbsByDomain,
@@ -676,13 +677,14 @@ export default function DmlOrder() {
                 loading={dsLoading}
                 placeholder={dsPlaceholder}
                 style={{ width: '100%' }}
-                optionFilterProp="label"
+                optionFilterProp="search"
                 value={selectedSourceKey}
                 onChange={(v) => onDataSourceChange(v || '')}
                 options={dataSourceOptions.map((i) => ({
                   value: i.key,
                   label: sourcePrimaryLabel(i),
                   optlabel: sourcePrimaryLabel(i),
+                  search: sourceSearchText(i),
                 }))}
                 optionRender={(opt) => (
                   <div className="ds-opt">
@@ -700,10 +702,10 @@ export default function DmlOrder() {
                 loading={dbLoading}
                 placeholder={dbPlaceholder}
                 style={{ width: '100%' }}
-                optionFilterProp="label"
+                optionFilterProp="search"
                 value={form.db_name || undefined}
                 onChange={(v) => onDatabaseChange(v || '')}
-                options={dbNameOptions.map((d) => ({ value: d.value, label: d.label }))}
+                options={dbNameOptions.map((d) => ({ value: d.value, label: d.label, search: d.value }))}
               />
             </Form.Item>
 

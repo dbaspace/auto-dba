@@ -232,6 +232,39 @@ alter table tbl_test add column xx int;`
 	}
 }
 
+func TestSplitSQL_MultilineWithUpdateKeepsBody(t *testing.T) {
+	sql := `UPDATE tbl_order_master AS m
+SET is_deleted = true
+WHERE m.is_deleted = false
+  AND m.order_id IN (2120357531493916716);
+
+WITH clear_order AS (
+    SELECT m.order_id, m.business_date
+    FROM tbl_order_master AS m
+    WHERE m.is_deleted = true
+      AND m.corporation_id = 430053880
+      AND m.shop_id IN (406128428)
+      AND m.order_id IN (2120357531493916716)
+)
+UPDATE tbl_order_item_master AS sub
+SET origin_business_date = clear_order.business_date,
+    is_deleted = true
+FROM clear_order
+WHERE sub.is_deleted = false
+  AND sub.order_id = clear_order.order_id;`
+	st := SplitSQL(sql)
+	if len(st) != 2 {
+		t.Fatalf("want 2 statements, got %d: %#v", len(st), st)
+	}
+	low := strings.ToLower(st[1])
+	if !strings.HasPrefix(low, "with ") || !strings.Contains(low, "update tbl_order_item_master") {
+		t.Fatalf("closing paren on its own line must stay with UPDATE: %s", st[1])
+	}
+	if IsBareCTE(st[1]) {
+		t.Fatalf("statement is only a CTE: %s", st[1])
+	}
+}
+
 func TestSplitSQL_WithUpdateIsOneStatement(t *testing.T) {
 	sql := `update tbl_order_master set is_deleted = true, origin_business_date = business_date where is_deleted = false and corporation_id = 101 and shop_id in (407175243) and origin_business_date <= '2026-10-16';
 

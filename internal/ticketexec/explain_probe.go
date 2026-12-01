@@ -9,6 +9,8 @@ import (
 	"time"
 
 	"github.com/go-sql-driver/mysql"
+
+	"auto-dba/internal/sqlcheck"
 )
 
 // ExplainHit 是一条语句的 EXPLAIN 结果。ErrText 为空表示目标库能解析该语句。
@@ -25,7 +27,7 @@ func ExplainSQL(stmt string) string {
 	s := strings.TrimSpace(stmt)
 	s = strings.TrimRight(s, "; \t\r\n")
 	s = strings.TrimSpace(s)
-	if s == "" {
+	if s == "" || sqlcheck.IsBareCTE(s) || sqlcheck.IsBareCTE(stripOneExplain(s)) {
 		return ""
 	}
 	head := strings.ToUpper(strings.TrimSpace(stripLeadingComments(s)))
@@ -33,6 +35,22 @@ func ExplainSQL(stmt string) string {
 		return s
 	}
 	return "EXPLAIN " + s
+}
+
+// stripOneExplain 去掉句首的 EXPLAIN，便于识别「EXPLAIN + 残缺 CTE」。
+func stripOneExplain(s string) string {
+	t := strings.TrimSpace(stripLeadingComments(s))
+	if len(t) < len("EXPLAIN") || !strings.EqualFold(t[:len("EXPLAIN")], "EXPLAIN") {
+		return t
+	}
+	if len(t) > len("EXPLAIN") && isIdentByte(t[len("EXPLAIN")]) {
+		return t
+	}
+	return strings.TrimSpace(t[len("EXPLAIN"):])
+}
+
+func isIdentByte(b byte) bool {
+	return b == '_' || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
 }
 
 // IsMissingRelation 判断 EXPLAIN 失败是不是目标表不存在。

@@ -242,7 +242,12 @@ func bufferInPendingCreateMaterializedView(buf string) bool {
 
 // bufferIsPendingCTEHead 判断缓冲区是否只有 WITH [RECURSIVE] cte AS (...) 定义、主体还没出现。
 func bufferIsPendingCTEHead(buf string) bool {
-	names, rest, ok := parseLeadingCTEs(buf)
+	return IsBareCTE(buf)
+}
+
+// IsBareCTE 语句只有 WITH ... AS (...)，后面没有 SELECT/INSERT/UPDATE/DELETE。
+func IsBareCTE(stmt string) bool {
+	names, rest, ok := parseLeadingCTEs(stmt)
 	return ok && len(names) > 0 && strings.TrimSpace(rest) == ""
 }
 

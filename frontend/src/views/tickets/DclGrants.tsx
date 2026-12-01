@@ -4,6 +4,7 @@ import { Alert, AutoComplete, Button, Checkbox, Form, Input, Select, Space, mess
 import api from '../../api/request'
 import DatabasePicker from '../../components/DatabasePicker'
 import { dbLabel } from '../../utils/db'
+import { sourceSearchText } from '../../utils/keywordMatch'
 import { filterPermissions, permissionOptions, previewStarRocksGrantSql } from '../../utils/dbPermissions'
 import {
   filterAccessDomainsByGroup,
@@ -146,7 +147,7 @@ export default function DclGrants() {
   const dbOptions = useMemo(() => {
     let list = databases.filter((d) => d.instance_id === form.instance_id)
     if (form.domain) list = filterDbsByDomain(list, form.domain)
-    return list.map((d) => ({ value: d.id, label: dbLabel(d) }))
+    return list.map((d) => ({ value: d.id, label: dbLabel(d), name: String(d.db_name || '') }))
   }, [databases, form.instance_id, form.domain])
 
   const approverOptions = useMemo(() => {
@@ -467,10 +468,11 @@ export default function DclGrants() {
               placeholder={sourcePlaceholder}
               value={sourceSelectValue}
               onChange={(v) => onSourceChange(v || '')}
-              optionFilterProp="label"
+              optionFilterProp="search"
               options={sourceOptions.map((s) => ({
                 value: s.key,
                 label: sourcePrimaryLabel(s),
+                search: sourceSearchText(s),
               }))}
               optionRender={(opt) => (
                 <div className="ds-opt">
