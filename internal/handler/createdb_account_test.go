@@ -3,6 +3,8 @@ package handler
 import (
 	"strings"
 	"testing"
+
+	"auto-dba/internal/store"
 )
 
 func TestUnionApproverNames(t *testing.T) {
@@ -110,6 +112,27 @@ func TestBuildSchemaGrantSQL_MySQL(t *testing.T) {
 	got := buildSchemaGrantSQL("mysql", "u", "db1", "", []string{"r", "c"})
 	if got != "GRANT SELECT, INSERT ON `db1`.* TO 'u'@'%'" {
 		t.Fatalf("mysql: %s", got)
+	}
+}
+
+func TestNewCreateDBRegisteredDatabase(t *testing.T) {
+	got := newCreateDBRegisteredDatabase(&store.Issue{Submitter: " alice ", TenantID: " tenant-a "}, "inst-1", "app_db", "db.example")
+	if got.InstanceID != "inst-1" || got.DBName != "app_db" || got.Visibility != "global" {
+		t.Fatalf("base %+v", got)
+	}
+	if len(got.Approvers) != 1 || got.Approvers[0] != "alice" {
+		t.Fatalf("approvers %v", got.Approvers)
+	}
+	if got.TenantID != "tenant-a" {
+		t.Fatalf("tenant %q", got.TenantID)
+	}
+	if len(got.Domains) != 1 || got.Domains[0] != "db.example" {
+		t.Fatalf("domains %v", got.Domains)
+	}
+
+	empty := newCreateDBRegisteredDatabase(&store.Issue{}, "inst-1", "app_db", "")
+	if len(empty.Approvers) != 0 || empty.TenantID != "" || len(empty.Domains) != 0 {
+		t.Fatalf("empty ticket should leave approver and tenant unset: %+v", empty)
 	}
 }
 

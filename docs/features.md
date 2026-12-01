@@ -96,7 +96,7 @@ Client Secret（及 LDAP Bind 密码）用字段加密密钥落库（优先 `app
 | Redis 工单 | `/ops/redis` | 按 Redis 命令规则提交变更；地址选自域名管理，环境选自环境管理 |
 | 权限申请 | `/ops/dcl` | 为数据库账号申请权限并选择目标库。PostgreSQL：提交/执行时按库查 `pg_database.datdba` 写入可执行 `ALTER DEFAULT PRIVILEGES FOR ROLE`；schema 仅 `GRANT USAGE`（无 CREATE）；账号不存在则 `CREATE USER … ENCRYPTED PASSWORD` 并飞书通知密码；逐库 CONNECT + 表/序列授权（勾选 SELECT/INSERT/UPDATE/DELETE）。MySQL/StarRocks 为库级 GRANT。与平台资源申请不同 |
 | 平台资源申请 | `/ops/resource-apply` | 资源可见：申请库/域名/主机/集群对本租户可用（同租 ACL、跨租 grant、默认租户划拨）。库审核人：从本租成员多选用户写入所选库 `approvers`（私有库同步开通可见）。划拨/跨租可见性工单审批人 = 平台管理员 ∪ `issue_global_approver_whitelist` ∪ **dba 租户成员**；平台管理员/白名单可跨租查看全平台该类工单，dba 等普通审批人可看 `assigned_to` 为自己的异租单。均审批后自动生效；不替代手工划拨与 DCL |
-| 新增数据库 | `/ops/createdb` | 在已登记实例上申请建库；成功后开通账号。PG 库内授权与权限申请相同（查 datdba → `FOR ROLE`；schema 仅 USAGE，无 CREATE） |
+| 新增数据库 | `/ops/createdb` | 在已登记实例上申请建库；成功后开通账号。本次新建的已登记库把申请者设为默认审核人，归属设为该工单的租户；库已经登记过时不改。邮件、飞书通知和账号登记不变。PG 库内授权与权限申请相同（查 datdba → `FOR ROLE`；schema 仅 USAGE，无 CREATE） |
 
 申请页支持草稿。DDL / DML 在执行前可生成影响说明。详情「执行 SQL」默认折叠并支持复制；执行明细中失败语句保留全文。DDL / DML / 建库在审批通过或手动执行后先置「执行中」并立即返回，后台脱离 HTTP 超时执行；详情页轮询至成功或失败。大批量结果自动收敛（按库汇总计数、失败全留、成功抽样、清空冗长 success_sqls），防止结果 JSON 撑爆内存或落库失败。不抬高全局 HTTP WriteTimeout。执行失败、审批后仍待执行、以及长时间停在待执行，可按通知配置邮件告知提交人。多语句缺分号可由审核规则 `SQLRequireSemicolon` 拦截（默认开启）。
 

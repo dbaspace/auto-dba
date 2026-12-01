@@ -547,6 +547,23 @@ func cryptoRandInt(max int) int {
 	return int(v.Int64())
 }
 
+// newCreateDBRegisteredDatabase 建库成功后新建已登记库。审核人是申请者，租户是工单租户。
+// 申请者为空时不写审核人。工单没有租户时留空，CreateDatabase 仍继承实例租户。
+func newCreateDBRegisteredDatabase(it *store.Issue, instanceID, dbName, domain string) *store.Database {
+	rec := &store.Database{InstanceID: instanceID, DBName: dbName, Visibility: "global"}
+	if domain != "" {
+		rec.Domains = []string{domain}
+	}
+	if it == nil {
+		return rec
+	}
+	if name := strings.TrimSpace(it.Submitter); name != "" {
+		rec.Approvers = []string{name}
+	}
+	rec.TenantID = strings.TrimSpace(it.TenantID)
+	return rec
+}
+
 // materializeCreateDBAccounts 审批通过后写入账号管理（密码 AES-256-GCM 加密）。幂等。
 func materializeCreateDBAccounts(st *store.DB, secretKey string, it *store.Issue) error {
 	if it == nil {
@@ -606,10 +623,7 @@ func materializeCreateDBAccounts(st *store.DB, secretKey string, it *store.Issue
 				dbID = rec.ID
 			} else {
 				dom := ddlDomainForInstance(it.NeedRollback, instanceID, it.Domain)
-				rec := &store.Database{InstanceID: instanceID, DBName: dbName, Visibility: "global"}
-				if dom != "" {
-					rec.Domains = []string{dom}
-				}
+				rec := newCreateDBRegisteredDatabase(it, instanceID, dbName, dom)
 				if err := st.CreateDatabase(rec); err == nil {
 					dbID = rec.ID
 				}
