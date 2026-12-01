@@ -422,18 +422,26 @@ func (h *MigrationHandler) Create(c *gin.Context) {
 	pctx, pcancel := context.WithTimeout(c.Request.Context(), 60*time.Second)
 	items := dbmig.Precheck(pctx, h.Store, h.Secret, t)
 	pcancel()
-	_ = h.Store.ReplaceMigrationPrechecks(t.ID, items)
 	if !dbmig.PrecheckPassed(items) {
-		t.Status = store.StatusPreCheckFailed
-		t.ErrorMessage = "预检未通过"
-		_ = h.Store.UpdateMigration(t)
-		_ = h.Store.AddMigrationLog(t.ID, "ERROR", "创建后预检未通过")
-		saved, _ := h.Store.GetMigrationInTenant(t.ID, effectiveListTenantID(h.Store, c))
-		c.JSON(http.StatusOK, gin.H{"data": saved, "ok": false, "items": items, "message": "预检未通过"})
+		if err := h.Store.DeleteMigration(t.ID); err != nil {
+			c.JSON(http.StatusInternalServerError, gin.H{"ok": false, "items": items, "message": err.Error()})
+			return
+		}
+		c.JSON(http.StatusBadRequest, gin.H{"ok": false, "items": items, "message": migrationPrecheckRejectMessage(items)})
 		return
 	}
+	_ = h.Store.ReplaceMigrationPrechecks(t.ID, items)
 
 	h.finishMigration(c, t, reviewer, approvalOn, items)
+}
+
+func migrationPrecheckRejectMessage(items []store.MigrationPrecheck) string {
+	for _, it := range items {
+		if it.Item == "target_database" && it.Status == "failed" && strings.Contains(it.Message, "不存在") {
+			return "目标库不存在，不能创建任务"
+		}
+	}
+	return "预检未通过"
 }
 
 func (h *MigrationHandler) finishMigration(c *gin.Context, t *store.MigrationTask, reviewer string, approvalOn bool, items []store.MigrationPrecheck) {

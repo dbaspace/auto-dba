@@ -426,13 +426,12 @@ export default function MigrationCreate() {
         ? api.put(`/migration/tasks/${editTaskId}`, payload(), { timeout: 60000 })
         : api.post('/migration/tasks', payload(), { timeout: 60000 })
       const { data } = await req
-      clearOnSubmitSuccess()
       if (data.ok === false) {
-        message.warning(data.message || '已创建但预检未通过')
-        const id = data.data?.id
-        navigate(id ? `/ops/migration/${id}` : '/ops/migration')
+        setPrecheckItems(data.items || [])
+        message.warning(data.message || '预检未通过')
         return
       }
+      clearOnSubmitSuccess()
       if (data.approval_required === false) {
         message.success(form.start_mode === 'scheduled' ? '预检通过，已进入定时' : '预检通过，已开始执行')
         const curKey = tabKey(location.pathname, location.search)
@@ -443,6 +442,9 @@ export default function MigrationCreate() {
       }
       message.success('已提交审批，通过后自动执行')
       goTicketListAndClose(dispatch, navigate, location, menus)
+    } catch (err: any) {
+      const items = err?.response?.data?.items
+      if (Array.isArray(items)) setPrecheckItems(items)
     } finally {
       setSubmitting(false)
     }
@@ -925,7 +927,15 @@ export default function MigrationCreate() {
             下一步
           </Button>
         ) : (
-          <Button type="primary" loading={submitting} disabled={approvalOn && !form.assigned_approver} onClick={submit}>
+          <Button
+            type="primary"
+            loading={submitting}
+            disabled={
+              precheckItems.some((it) => it.check_level === 'required' && it.check_status === 'failed') ||
+              (approvalOn && !form.assigned_approver)
+            }
+            onClick={submit}
+          >
             {approvalOn ? '提交审批' : '提交'}
           </Button>
         )}

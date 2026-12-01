@@ -10,6 +10,9 @@ import (
 	"auto-dba/internal/store"
 )
 
+// openPrecheckDB 打开预检要核对的库。测试替换它，避免连真实库。
+var openPrecheckDB = OpenInstance
+
 func Precheck(ctx context.Context, st *store.DB, secretKey string, t *store.MigrationTask) []store.MigrationPrecheck {
 	var items []store.MigrationPrecheck
 	add := func(item, level, status, msg string) {
@@ -83,6 +86,12 @@ func Precheck(ctx context.Context, st *store.DB, secretKey string, t *store.Migr
 			add("target_privileges", "required", "passed", "临时表读写可用")
 		}
 	}
+	var closedTargets map[string]struct{}
+	if tgt != nil {
+		var dbItems []store.MigrationPrecheck
+		dbItems, closedTargets = targetDatabaseChecks(ctx, tgt, secretKey, selectedTargetDBs(t))
+		items = append(items, dbItems...)
+	}
 	// 多库抽样：对已选库做 SELECT 1，避免只看首表
 	sampleDBs := uniqueSampleDBs(t, 3)
 	if src != nil && len(sampleDBs) > 0 {
@@ -113,25 +122,27 @@ func Precheck(ctx context.Context, st *store.DB, secretKey string, t *store.Migr
 				add("extension_version", "warning", "warning", "源端扩展版本更高："+strings.Join(gaps, "；"))
 			}
 		}
-		existing, existErr := existingTargetTables(ctx, tgt, secretKey, engine, t, tgtDB)
-		switch {
-		case existErr != "":
-			add("object_conflict", "warning", "warning", existErr)
-		case len(existing) == 0:
-			add("object_conflict", "required", "passed", "冲突策略 "+t.ConflictStrategy)
-		case t.SchemaStrategy == "no_init" || t.ConflictStrategy == "skip" || t.ConflictStrategy == "truncate":
-			add("object_conflict", "warning", "warning", "目标端已有同名表 "+formatExistingTables(existing)+"，仍按当前冲突策略处理")
-			add("object_conflict", "required", "passed", "冲突策略 "+t.ConflictStrategy)
-		case t.ConflictStrategy == "drop_create":
-			add("object_conflict", "required", "passed", "将删除目标表后从源端导入："+formatExistingTables(existing))
-		default:
-			add("object_conflict", "required", "failed", "目标端已有同名表 "+formatExistingTables(existing)+"。确认后将删除这些目标表，再从源端导入")
+		if conflictTask, ok := taskForConflictCheck(t, closedTargets); ok {
+			existing, existErr := existingTargetTables(ctx, tgt, secretKey, engine, conflictTask, tgtDB)
+			switch {
+			case existErr != "":
+				add("object_conflict", "warning", "warning", existErr)
+			case len(existing) == 0:
+				add("object_conflict", "required", "passed", "冲突策略 "+t.ConflictStrategy)
+			case t.SchemaStrategy == "no_init" || t.ConflictStrategy == "skip" || t.ConflictStrategy == "truncate":
+				add("object_conflict", "warning", "warning", "目标端已有同名表 "+formatExistingTables(existing)+"，仍按当前冲突策略处理")
+				add("object_conflict", "required", "passed", "冲突策略 "+t.ConflictStrategy)
+			case t.ConflictStrategy == "drop_create":
+				add("object_conflict", "required", "passed", "将删除目标表后从源端导入："+formatExistingTables(existing))
+			default:
+				add("object_conflict", "required", "failed", "目标端已有同名表 "+formatExistingTables(existing)+"。确认后将删除这些目标表，再从源端导入")
+			}
 		}
 	}
 
 	tableObjs := tableObjectsForPrecheck(t)
 	if len(tableObjs) > 0 && src != nil && tgt != nil {
-		appendSchemaPrechecks(ctx, &items, engine, src, tgt, secretKey, t, tableObjs)
+		appendSchemaPrechecks(ctx, &items, engine, src, tgt, secretKey, t, tableObjs, closedTargets)
 	}
 	return items
 }
@@ -147,7 +158,7 @@ func tableObjectsForPrecheck(t *store.MigrationTask) []store.MigrationObject {
 	return out
 }
 
-func appendSchemaPrechecks(ctx context.Context, items *[]store.MigrationPrecheck, engine string, src, tgt *store.Instance, secretKey string, t *store.MigrationTask, objs []store.MigrationObject) {
+func appendSchemaPrechecks(ctx context.Context, items *[]store.MigrationPrecheck, engine string, src, tgt *store.Instance, secretKey string, t *store.MigrationTask, objs []store.MigrationObject, closed map[string]struct{}) {
 	add := func(item, level, status, msg string) {
 		*items = append(*items, store.MigrationPrecheck{Item: item, Level: level, Status: status, Message: msg})
 	}
@@ -163,9 +174,10 @@ func appendSchemaPrechecks(ctx context.Context, items *[]store.MigrationPrecheck
 		}
 	}
 
-	if err := checkSchemaCompatibility(ctx, engine, src, tgt, secretKey, t, objs); err != nil {
+	compared, skippedMissing, err := checkSchemaCompatibility(ctx, engine, src, tgt, secretKey, t, objs, closed)
+	if err != nil {
 		add("schema_compatibility", "required", "failed", err.Error())
-	} else {
+	} else if compared || !skippedMissing {
 		add("schema_compatibility", "required", "passed", "基础结构检查通过")
 	}
 
@@ -213,9 +225,9 @@ func checkPGSourceTables(ctx context.Context, src *store.Instance, secretKey str
 	return nil
 }
 
-func checkSchemaCompatibility(ctx context.Context, engine string, src, tgt *store.Instance, secretKey string, t *store.MigrationTask, objs []store.MigrationObject) error {
+func checkSchemaCompatibility(ctx context.Context, engine string, src, tgt *store.Instance, secretKey string, t *store.MigrationTask, objs []store.MigrationObject, closed map[string]struct{}) (compared, skippedMissing bool, err error) {
 	if strings.EqualFold(t.SchemaStrategy, "no_init") && strings.EqualFold(t.MigrationMode, "schema_only") {
-		return nil
+		return false, false, nil
 	}
 	srcConns := map[string]*sql.DB{}
 	tgtConns := map[string]*sql.DB{}
@@ -242,7 +254,7 @@ func checkSchemaCompatibility(ctx context.Context, engine string, src, tgt *stor
 		if db, ok := tgtConns[dbName]; ok {
 			return db, nil
 		}
-		db, err := OpenInstance(ctx, tgt, secretKey, dbName)
+		db, err := openPrecheckDB(ctx, tgt, secretKey, dbName)
 		if err != nil {
 			return nil, err
 		}
@@ -259,13 +271,22 @@ func checkSchemaCompatibility(ctx context.Context, engine string, src, tgt *stor
 		if srcDBName == "" || tgtDBName == "" || o.SourceTable == "" {
 			continue
 		}
+		if _, skip := closed[strings.ToLower(tgtDBName)]; skip {
+			skippedMissing = true
+			continue
+		}
 		tgtDB, err := openTgt(tgtDBName)
 		if err != nil {
-			return fmt.Errorf("目标库 %s: %w", tgtDBName, err)
+			if databaseMissing(err) {
+				skippedMissing = true
+				continue
+			}
+			return false, skippedMissing, fmt.Errorf("目标库 %s: %w", tgtDBName, err)
 		}
+		compared = true
 		exists, err := tableExists(ctx, tgtDB, engine, ts, tgtTable)
 		if err != nil {
-			return err
+			return false, skippedMissing, err
 		}
 		if !exists {
 			// 结构初始化会建表，目标尚不存在时跳过比对
@@ -277,38 +298,38 @@ func checkSchemaCompatibility(ctx context.Context, engine string, src, tgt *stor
 
 		srcDB, err := openSrc(srcDBName)
 		if err != nil {
-			return fmt.Errorf("源库 %s: %w", srcDBName, err)
+			return false, skippedMissing, fmt.Errorf("源库 %s: %w", srcDBName, err)
 		}
 
 		if engine == "postgres" {
 			srcSch, err := fetchPGTableSchemaInfo(ctx, srcDB, ss, o.SourceTable)
 			if err != nil {
-				return fmt.Errorf("源表 %s: %w", o.SourceTable, err)
+				return false, skippedMissing, fmt.Errorf("源表 %s: %w", o.SourceTable, err)
 			}
 			tgtSch, err := fetchPGTableSchemaInfo(ctx, tgtDB, ts, tgtTable)
 			if err != nil {
-				return fmt.Errorf("目标表 %s: %w", tgtTable, err)
+				return false, skippedMissing, fmt.Errorf("目标表 %s: %w", tgtTable, err)
 			}
 			skipAM := olderTargetSkipAMs(ctx, srcDB, tgtDB)
 			if err := comparePGTableSchemaInfoSkip(srcSch, tgtSch, o.SourceTable, skipAM); err != nil {
-				return err
+				return false, skippedMissing, err
 			}
 			continue
 		}
 
 		srcCols, err := listTableColumns(ctx, srcDB, engine, ss, o.SourceTable)
 		if err != nil {
-			return fmt.Errorf("源表 %s: %w", o.SourceTable, err)
+			return false, skippedMissing, fmt.Errorf("源表 %s: %w", o.SourceTable, err)
 		}
 		tgtCols, err := listTableColumns(ctx, tgtDB, engine, ts, tgtTable)
 		if err != nil {
-			return fmt.Errorf("目标表 %s: %w", tgtTable, err)
+			return false, skippedMissing, fmt.Errorf("目标表 %s: %w", tgtTable, err)
 		}
 		if srcCols != tgtCols {
-			return fmt.Errorf("表 %s 列不一致", o.SourceTable)
+			return false, skippedMissing, fmt.Errorf("表 %s 列不一致", o.SourceTable)
 		}
 	}
-	return nil
+	return compared, skippedMissing, nil
 }
 
 func estimateSourceRows(ctx context.Context, engine string, src *store.Instance, secretKey string, objs []store.MigrationObject) map[string]int64 {
@@ -377,6 +398,118 @@ func uniqueSampleDBs(t *store.MigrationTask, n int) []string {
 		return out[:n]
 	}
 	return out
+}
+
+// databaseMissing 只认库本身不存在。表或列不存在不是缺库。
+func databaseMissing(err error) bool {
+	if err == nil {
+		return false
+	}
+	m := strings.ToLower(err.Error())
+	if strings.Contains(m, "relation") {
+		return false
+	}
+	if strings.Contains(m, "3d000") || strings.Contains(m, "unknown database") {
+		return strings.Contains(m, "database")
+	}
+	if strings.Contains(m, "1049") && strings.Contains(m, "database") {
+		return true
+	}
+	return strings.Contains(m, "database") && (strings.Contains(m, "does not exist") || strings.Contains(m, "doesn't exist"))
+}
+
+func selectedTargetDBs(t *store.MigrationTask) []string {
+	if t == nil {
+		return nil
+	}
+	seen := map[string]struct{}{}
+	var out []string
+	add := func(s string) {
+		s = strings.TrimSpace(s)
+		if s == "" {
+			return
+		}
+		key := strings.ToLower(s)
+		if _, ok := seen[key]; ok {
+			return
+		}
+		seen[key] = struct{}{}
+		out = append(out, s)
+	}
+	for _, o := range t.Objects {
+		add(firstNonEmpty(o.TargetDB, t.TargetDB, o.SourceDB))
+	}
+	if len(out) == 0 {
+		add(t.TargetDB)
+	}
+	return out
+}
+
+func targetDatabaseChecks(ctx context.Context, tgt *store.Instance, secretKey string, names []string) ([]store.MigrationPrecheck, map[string]struct{}) {
+	closed := map[string]struct{}{}
+	if tgt == nil || len(names) == 0 {
+		return nil, closed
+	}
+	var missing, other []string
+	for _, name := range names {
+		db, err := openPrecheckDB(ctx, tgt, secretKey, name)
+		if err != nil {
+			closed[strings.ToLower(name)] = struct{}{}
+			if databaseMissing(err) {
+				missing = append(missing, name)
+			} else {
+				other = append(other, name+": "+err.Error())
+			}
+			continue
+		}
+		if db != nil {
+			_ = db.Close()
+		}
+	}
+	item := store.MigrationPrecheck{Item: "target_database", Level: "required"}
+	switch {
+	case len(missing) > 0:
+		item.Status = "failed"
+		item.Message = "目标库 " + strings.Join(missing, "、") + " 不存在"
+		if len(other) > 0 {
+			item.Message += "；" + strings.Join(other, "；")
+		}
+	case len(other) > 0:
+		item.Status = "failed"
+		item.Message = strings.Join(other, "；")
+	default:
+		item.Status = "passed"
+		item.Message = "目标库 " + strings.Join(names, "、")
+	}
+	return []store.MigrationPrecheck{item}, closed
+}
+
+// taskForConflictCheck 缺库时不用默认库连接判断同名表。全部目标库都打不开则跳过冲突检查。
+func taskForConflictCheck(t *store.MigrationTask, closed map[string]struct{}) (*store.MigrationTask, bool) {
+	if t == nil || len(closed) == 0 {
+		return t, true
+	}
+	if len(t.Objects) == 0 {
+		name := strings.ToLower(strings.TrimSpace(t.TargetDB))
+		if _, skip := closed[name]; skip {
+			return nil, false
+		}
+		return t, true
+	}
+	var keep []store.MigrationObject
+	for _, o := range t.Objects {
+		name := strings.ToLower(firstNonEmpty(o.TargetDB, t.TargetDB, o.SourceDB))
+		if _, skip := closed[name]; skip {
+			continue
+		}
+		keep = append(keep, o)
+	}
+	if len(keep) == 0 {
+		return nil, false
+	}
+	cp := *t
+	cp.Objects = keep
+	return &cp, true
 }
 
 func PrecheckPassed(items []store.MigrationPrecheck) bool {
