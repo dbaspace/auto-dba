@@ -1,10 +1,18 @@
 import { describe, expect, it } from 'vitest'
-import { dbBoundDomains, dbHasDomain, filterDbsByDomain, pickRegisteredExportDomain, registeredDbDomains } from './instanceSource'
+import {
+  dbBoundDomains,
+  dbExplicitlyHasDomain,
+  dbHasDomain,
+  filterDbsByDomain,
+  pickRegisteredExportDomain,
+  registeredDbDomains,
+} from './instanceSource'
 
 describe('dbHasDomain / filterDbsByDomain', () => {
   it('empty domains matches any selected domain', () => {
     const db = { db_name: 'a', domains: [] }
     expect(dbHasDomain(db, 'pg.pay.testsuite.cn')).toBe(true)
+    expect(dbExplicitlyHasDomain(db, 'pg.pay.testsuite.cn')).toBe(false)
     expect(filterDbsByDomain([db], 'pg.pay.testsuite.cn')).toHaveLength(1)
   })
 

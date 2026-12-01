@@ -195,6 +195,15 @@ export function dbHasDomain(db: any, domain: string): boolean {
   return list.some((d) => domainKey(d) === want)
 }
 
+/** 库记录是否明确绑定了该域名。没有绑定域名时不算。 */
+export function dbExplicitlyHasDomain(db: any, domain: string): boolean {
+  const want = domainKey(domain)
+  if (!want) return false
+  const list = dbBoundDomains(db)
+  if (!list.length) return false
+  return list.some((d) => domainKey(d) === want)
+}
+
 export function filterDbsByDomain(dbs: any[], domain: string): any[] {
   const want = String(domain || '').trim()
   if (!want) return []

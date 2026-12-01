@@ -781,9 +781,23 @@ func (h *TicketHandler) Submit(c *gin.Context) {
 			}
 		}
 	} else if req.Type == store.IssueTypeDML {
-		targets, msg := dmlTargetsFromIssue(&store.Issue{
-			IssueType: req.Type, InstanceID: req.InstanceID, Domain: req.Domain, DBName: req.DBName, NeedRollback: req.NeedRollback,
+		targets, msg := h.dmlTargetsForIssue(&store.Issue{
+			IssueType: req.Type, InstanceID: req.InstanceID, Domain: req.Domain, DBName: req.DBName, NeedRollback: stripDMLTargets(req.NeedRollback),
 		})
+		if msg == "" {
+			req.NeedRollback = stampDMLTargets(req.NeedRollback, targets)
+			if len(targets) > 0 {
+				req.InstanceID = targets[0].InstanceID
+				req.Domain = targets[0].Domain
+				req.DBName = targets[0].DBName
+				req.DatabaseID = ""
+				if h.Store != nil {
+					if db, err := h.Store.FindDatabase(targets[0].InstanceID, targets[0].DBName); err == nil && db != nil {
+						req.DatabaseID = db.ID
+					}
+				}
+			}
+		}
 		if msg != "" {
 			c.JSON(http.StatusBadRequest, gin.H{"message": msg})
 			return
@@ -824,7 +838,7 @@ func (h *TicketHandler) Submit(c *gin.Context) {
 		return
 	}
 	if req.Type == store.IssueTypeDML {
-		targets, _ := dmlTargetsFromIssue(&store.Issue{
+		targets, _ := h.dmlTargetsForIssue(&store.Issue{
 			IssueType: req.Type, InstanceID: req.InstanceID, Domain: req.Domain, DBName: req.DBName, NeedRollback: req.NeedRollback,
 		})
 		if msg := h.reviewerCoversTargets(reviewer, targets); msg != "" {
@@ -2031,7 +2045,7 @@ func (h *TicketHandler) executeTicket(ctx context.Context, it *store.Issue) erro
 		return h.executeBackupRestoreTicket(ctx, it)
 	}
 	if it.IssueType == store.IssueTypeDML {
-		targets, msg := dmlTargetsFromIssue(it)
+		targets, msg := h.dmlTargetsForIssue(it)
 		if msg != "" {
 			return h.persistExec(it, ticketexec.FailBeforeExec(msg, ticketexec.Record{
 				InstanceID: it.InstanceID, DB: it.DBName,

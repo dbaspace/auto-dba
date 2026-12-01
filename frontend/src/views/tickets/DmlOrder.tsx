@@ -20,7 +20,14 @@ import api from '../../api/request'
 import { dbLabel } from '../../utils/db'
 import { keywordIncludes, sourceMatchesKeyword, sourceSearchText } from '../../utils/keywordMatch'
 import { deselectMatchedKeys, invertMatchedKeys, matchedCheckState, selectMatchedKeys } from '../../utils/matchedSelection'
-import { approverPairs, collapseDbNames, commonDatabaseNames } from '../../utils/dmlTargets'
+import {
+  approverPairs,
+  collapseDbNames,
+  commonDatabaseNames,
+  commonDatabaseOptions,
+  dmlExecutionTargets,
+  dmlSelectionProblem,
+} from '../../utils/dmlTargets'
 import { formatSqlContent } from '../../utils/formatSql'
 import {
   filterDbsByDomain,
@@ -249,6 +256,7 @@ export default function DmlOrder() {
   const envGroupsRef = useRef<TicketEnvGroup[]>([])
   const [dbTypes, setDbTypes] = useState<DbType[]>(DEFAULT_DB_TYPES)
   const [dbRecords, setDbRecords] = useState<any[]>([])
+  const dbRecordsRef = useRef<any[]>([])
   const [approvers, setApprovers] = useState<string[]>([])
   const [checkRows, setCheckRows] = useState<CheckRow[]>([])
   const [statementCount, setStatementCount] = useState(0)
@@ -298,12 +306,7 @@ export default function DmlOrder() {
   }, [dbRecords, form.domain, multiSource])
 
   const dbNameOptions = useMemo(() => {
-    if (multiSource) {
-      return commonDatabaseNames(
-        dbRecords,
-        selectedSources.map((s) => s.instance_id),
-      ).map((name) => ({ value: name, label: name }))
-    }
+    if (multiSource) return commonDatabaseOptions(dbRecords, selectedSources)
     const seen = new Set<string>()
     const out: { value: string; label: string }[] = []
     for (const d of filteredDbRecords) {
@@ -322,6 +325,7 @@ export default function DmlOrder() {
 
   const matchedDbOptions = useMemo(() => {
     if (!dbSearch.trim()) return dbNameOptions
+    // 只匹配库名。标签里的域名不参与过滤。
     return dbNameOptions.filter((item) => keywordIncludes(item.value, dbSearch))
   }, [dbNameOptions, dbSearch])
 
@@ -379,10 +383,8 @@ export default function DmlOrder() {
     : dbLoading
       ? '加载逻辑库…'
       : multiSource && !dbNameOptions.length
-        ? '所选数据源没有共同的库'
-        : multiSource
-          ? '请选择一个库'
-          : '请选择，可多选'
+        ? '所选数据源没有已登记的库'
+        : '请选择，可多选'
 
   const reviewerPlaceholder = !form.db_names.length || !form.data_source_ids.length
     ? '请先选择数据源与数据库'
@@ -422,6 +424,7 @@ export default function DmlOrder() {
     const first = parsed[0]
     if (!parsed.length) {
       patchForm({ instance_id: '', domain: '', data_source_ids: [], db_name: '', db_names: [], assigned_to: '' })
+      dbRecordsRef.current = []
       setDbRecords([])
       setApprovers([])
       resetCheck()
@@ -437,7 +440,7 @@ export default function DmlOrder() {
     const records = await loadDatabases(parsed.map((item) => item.instance_id))
     const allowed =
       parsed.length > 1
-        ? commonDatabaseNames(records, parsed.map((item) => item.instance_id))
+        ? commonDatabaseNames(records, parsed)
         : records.map((row) => String(row.db_name || '').trim()).filter(Boolean)
     const dbNames = collapseDbNames(parsed.length, formRef.current.db_names, allowed)
     patchForm({
@@ -445,15 +448,32 @@ export default function DmlOrder() {
       db_name: dbNames[0] || '',
       assigned_to: '',
     })
-    await loadApprovers(keys, dbNames)
+    await loadApprovers(keys, dbNames, records)
+  }
+
+  function keepCommonDatabase(records: any[], sources: { instance_id: string; domain: string }[]) {
+    if (sources.length <= 1) return formRef.current.db_names
+    const current = sourcesFromKeys(formRef.current.data_source_ids)
+    const sourceKeyOf = (item: { instance_id: string; domain: string }) => `${item.instance_id}\n${item.domain}`
+    const currentKeys = new Set(current.map(sourceKeyOf))
+    const stillSelected =
+      current.length === sources.length && sources.every((item) => currentKeys.has(sourceKeyOf(item)))
+    if (!stillSelected) return formRef.current.db_names
+    const next = collapseDbNames(sources.length, formRef.current.db_names, commonDatabaseNames(records, sources))
+    const cur = formRef.current.db_names || []
+    const same = next.length === cur.length && next.every((name, index) => name === cur[index])
+    if (!same) {
+      patchForm({ db_names: next, db_name: next[0] || '', assigned_to: '' })
+      resetCheck()
+    }
+    return next
   }
 
   async function onDatabaseChange(value: string | string[]) {
     const dbNames = asStringList(value)
-    const kept = formRef.current.data_source_ids.length > 1 ? dbNames.slice(0, 1) : dbNames
-    patchForm({ db_names: kept, db_name: kept[0] || '', assigned_to: '' })
+    patchForm({ db_names: dbNames, db_name: dbNames[0] || '', assigned_to: '' })
     resetCheck()
-    await loadApprovers(formRef.current.data_source_ids, kept)
+    await loadApprovers(formRef.current.data_source_ids, dbNames)
   }
 
   function selectMatchedDataSources() {
@@ -501,9 +521,11 @@ export default function DmlOrder() {
         }),
       )
       const records = lists.flat()
+      dbRecordsRef.current = records
       setDbRecords(records)
       return records
     } catch (e: any) {
+      dbRecordsRef.current = []
       setDbRecords([])
       message.error(e.response?.data?.message || '加载逻辑库失败')
       return [] as any[]
@@ -512,8 +534,8 @@ export default function DmlOrder() {
     }
   }
 
-  async function loadApprovers(keys: string[], dbNames: string[]) {
-    const pairs = approverPairs(sourcesFromKeys(keys), dbNames)
+  async function loadApprovers(keys: string[], dbNames: string[], records?: any[]) {
+    const pairs = approverPairs(records ?? dbRecordsRef.current, sourcesFromKeys(keys), dbNames)
     if (!pairs.length) {
       setApprovers([])
       return
@@ -546,13 +568,16 @@ export default function DmlOrder() {
   function pickPrimary() {
     const f = formRef.current
     const sources = sourcesFromKeys(f.data_source_ids)
-    const first = sources[0]
-    const dbName = f.db_names[0] || ''
+    const targets = dmlExecutionTargets(dbRecordsRef.current, sources, f.db_names)
+    const firstTarget = targets[0]
+    const first = firstTarget || sources[0]
+    const dbName = firstTarget?.db_name || f.db_names[0] || ''
+    const instanceID = first?.instance_id || ''
     const hit =
-      dbRecords.find((row) => row.instance_id === first?.instance_id && row.db_name === dbName) ||
-      dbRecords.find((row) => row.db_name === dbName)
+      dbRecordsRef.current.find((row) => row.instance_id === instanceID && row.db_name === dbName) ||
+      dbRecordsRef.current.find((row) => row.db_name === dbName)
     return {
-      instance_id: first?.instance_id || '',
+      instance_id: instanceID,
       domain: first?.domain || '',
       database_id: hit?.id || '',
       db_name: dbName,
@@ -574,13 +599,12 @@ export default function DmlOrder() {
       message.warning('检测前请先选择环境、实例类型、数据源（域名）与数据库')
       return
     }
-    if (sources.length > 1 && dbNames.length > 1) {
-      message.warning('多个数据源时只能选择一个库')
-      return
-    }
-    if (sources.length > 1 && !dbNameOptions.some((opt) => opt.value === dbNames[0])) {
-      message.warning('所选数据源没有共同的库')
-      return
+    if (sources.length > 1) {
+      const problem = dmlSelectionProblem(dbRecordsRef.current, sources, dbNames)
+      if (problem) {
+        message.warning(problem)
+        return
+      }
     }
     const fp = checkFp
     setCheckLoading(true)
@@ -649,10 +673,13 @@ export default function DmlOrder() {
       antdForm.setFieldsValue({
         ...next,
         data_source_ids: next.data_source_ids,
-        db_names: next.data_source_ids.length > 1 ? next.db_name || undefined : next.db_names,
+        db_names: next.db_names,
       })
       if (next.data_source_ids.length) {
-        void loadDatabases(sourcesFromKeys(next.data_source_ids).map((item) => item.instance_id))
+        const sources = sourcesFromKeys(next.data_source_ids)
+        void loadDatabases(sources.map((item) => item.instance_id)).then((records) => {
+          keepCommonDatabase(records, sources)
+        })
       }
     },
     enabled: true,
@@ -739,7 +766,7 @@ export default function DmlOrder() {
     antdForm.setFieldsValue({
       ...next,
       data_source_ids: next.data_source_ids,
-      db_names: next.data_source_ids.length > 1 ? next.db_name || undefined : next.db_names,
+      db_names: next.db_names,
     })
     if (prefill) sessionStorage.removeItem(PREFILL_KEY)
     return true
@@ -817,9 +844,10 @@ export default function DmlOrder() {
           assigned_to: kept.length ? cur.assigned_to : '',
         })
       }
-      const ids = sourcesFromKeys(formRef.current.data_source_ids).map((item) => item.instance_id)
-      await loadDatabases(ids)
-      await loadApprovers(formRef.current.data_source_ids, formRef.current.db_names)
+      const sources = sourcesFromKeys(formRef.current.data_source_ids)
+      const records = await loadDatabases(sources.map((item) => item.instance_id))
+      const dbNames = keepCommonDatabase(records, sources)
+      await loadApprovers(formRef.current.data_source_ids, dbNames, records)
     })()
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
@@ -828,7 +856,7 @@ export default function DmlOrder() {
       antdForm.setFieldsValue({
       ...form,
       data_source_ids: form.data_source_ids,
-      db_names: form.data_source_ids.length > 1 ? form.db_name || undefined : form.db_names,
+      db_names: form.db_names,
     })
   }, [form, antdForm])
 
@@ -954,57 +982,48 @@ export default function DmlOrder() {
 
             <Form.Item label="数据库" name="db_names" rules={[{ required: true, message: '请选择数据库' }]}>
               <Select
-                mode={multiSource ? undefined : 'multiple'}
-                showSearch={multiSource}
+                mode="multiple"
+                showSearch={false}
                 allowClear
-                className={multiSource ? undefined : 'ds-select'}
+                className="ds-select"
                 disabled={!form.data_source_ids.length}
                 loading={dbLoading}
                 placeholder={dbPlaceholder}
                 style={{ width: '100%' }}
-                optionFilterProp="search"
-                maxTagCount={multiSource || dbDropdownOpen ? undefined : 2}
+                maxTagCount={dbDropdownOpen ? undefined : 2}
                 onDropdownVisibleChange={(open) => {
                   setDbDropdownOpen(open)
                   if (!open) setDbSearch('')
                 }}
-                value={multiSource ? form.db_name || undefined : form.db_names}
+                value={form.db_names}
                 onChange={(v) => void onDatabaseChange(v || [])}
-                popupClassName={multiSource ? undefined : 'ds-select-dropdown'}
-                menuItemSelectedIcon={multiSource ? undefined : null}
-                dropdownRender={
-                  multiSource
-                    ? undefined
-                    : (menu) => (
-                        <MatchDropdown
-                          menu={menu}
-                          keyword={dbSearch}
-                          placeholder="输入关键字过滤库名"
-                          inputRef={dbFilterInputRef}
-                          onKeyword={setDbSearch}
-                          checked={dbMatchState.checked}
-                          indeterminate={dbMatchState.indeterminate}
-                          disabled={!form.data_source_ids.length || matchedDbOptions.length === 0}
-                          onToggleAll={(checked) => (checked ? selectMatchedDatabases() : deselectMatchedDatabases())}
-                          onInvert={invertMatchedDatabases}
-                        />
-                      )
-                }
-                options={(multiSource ? dbNameOptions : matchedDbOptions).map((d) => ({
+                popupClassName="ds-select-dropdown"
+                menuItemSelectedIcon={null}
+                dropdownRender={(menu) => (
+                  <MatchDropdown
+                    menu={menu}
+                    keyword={dbSearch}
+                    placeholder="输入关键字过滤库名"
+                    inputRef={dbFilterInputRef}
+                    onKeyword={setDbSearch}
+                    checked={dbMatchState.checked}
+                    indeterminate={dbMatchState.indeterminate}
+                    disabled={!form.data_source_ids.length || matchedDbOptions.length === 0}
+                    onToggleAll={(checked) => (checked ? selectMatchedDatabases() : deselectMatchedDatabases())}
+                    onInvert={invertMatchedDatabases}
+                  />
+                )}
+                options={matchedDbOptions.map((d) => ({
                   value: d.value,
                   label: d.label,
                   search: d.value,
                 }))}
-                optionRender={
-                  multiSource
-                    ? undefined
-                    : (opt) => (
-                        <div className="ds-opt">
-                          <Checkbox className="ds-opt-check" checked={selectedDbNames.has(String(opt.value ?? ''))} />
-                          <span className="ds-opt-main">{opt.label}</span>
-                        </div>
-                      )
-                }
+                optionRender={(opt) => (
+                  <div className="ds-opt">
+                    <Checkbox className="ds-opt-check" checked={selectedDbNames.has(String(opt.value ?? ''))} />
+                    <span className="ds-opt-main">{opt.label}</span>
+                  </div>
+                )}
               />
             </Form.Item>
 

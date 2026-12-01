@@ -138,6 +138,43 @@
 .approve-result { display: flex; justify-content: space-between; align-items: center; }
 .remark-text { margin-top: 8px; color: #4b5563; font-size: 13px; white-space: pre-wrap; }
 .exec-body { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.exec-running {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 8px;
+  width: 100%;
+  min-width: 0;
+}
+.exec-running .ant-progress {
+  margin: 0;
+}
+.exec-stop {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 8px;
+  min-width: 0;
+}
+.exec-stop .ant-checkbox-group {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.exec-stop .ant-checkbox-wrapper {
+  margin-inline-start: 0;
+  align-items: flex-start;
+}
+.exec-stop .ant-checkbox-label {
+  white-space: normal;
+  word-break: break-all;
+}
+.exec-stop-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
 .download-body { background: linear-gradient(90deg, #fffbeb, #fff); }
 .download-row { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
 .download-hint { margin-top: 8px; color: #a16207; font-size: 12px; }

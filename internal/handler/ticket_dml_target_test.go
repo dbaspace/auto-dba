@@ -44,9 +44,29 @@ func TestDMLSelectionMultiSourceAndMultiDB(t *testing.T) {
 		t.Fatalf("two databases on one instance: %d", got)
 	}
 
-	_, _, msg = dmlSelection(`{"data_sources":[{"instance_id":"a","domain":"d"},{"instance_id":"b","domain":"e"}],"db_names":["db1","db2"]}`, "a", "d", "db1")
-	if msg != "多个数据源时只能选择一个库" {
-		t.Fatalf("msg=%s", msg)
+	both := `{"data_sources":[{"instance_id":"a","domain":"d"},{"instance_id":"b","domain":"e"}],"db_names":["db1","db2"]}`
+	sources, dbs, msg = dmlSelection(both, "a", "d", "db1")
+	targets = dmlTargetsOf(sources, dbs)
+	if msg != "" || len(targets) != 4 || targets[0].DBName != "db1" || targets[1].DBName != "db2" || targets[2].InstanceID != "b" || targets[3].DBName != "db2" {
+		t.Fatalf("each address runs every database in order: %+v msg=%s", targets, msg)
+	}
+	if got := dmlSerialDepth(both, "a", "db1"); got != 2 {
+		t.Fatalf("depth follows databases, not instances: %d", got)
+	}
+
+	same := `{"data_sources":[{"instance_id":"a","domain":"pg.sea"},{"instance_id":"a","domain":"pg.bj"}],"db_names":["db1","db2"]}`
+	sources, dbs, msg = dmlSelection(same, "a", "pg.sea", "db1")
+	targets = dmlTargetsOf(sources, dbs)
+	if msg != "" || len(targets) != 4 || targets[0].Domain != "pg.sea" || targets[2].Domain != "pg.bj" {
+		t.Fatalf("same instance keeps both addresses: %+v msg=%s", targets, msg)
+	}
+	jobs := make([]ddlExecJob, len(targets))
+	for i, target := range targets {
+		jobs[i] = ddlExecJob{id: target.InstanceID, domain: target.Domain, dbName: target.DBName}
+	}
+	groups := ddlJobsByInstance(jobs)
+	if len(groups) != 1 || len(groups[0]) != 4 || groups[0][2].domain != "pg.bj" {
+		t.Fatalf("same instance stays one serial queue: %+v", groups)
 	}
 }
 
@@ -201,13 +221,59 @@ func TestDMLExecutionShapeAndRetry(t *testing.T) {
 	}
 }
 
+func TestDMLTargetsFollowRegistration(t *testing.T) {
+	sources := []ddlCheckSource{{InstanceID: "bill01", Domain: "pg.bill01"}, {InstanceID: "bill02", Domain: "pg.bill02"}}
+	rows := []store.Database{
+		{InstanceID: "bill01", DBName: "db_0", Domains: []string{"pg.bill01"}},
+		{InstanceID: "bill01", DBName: "db_1", Domains: []string{"pg.bill01"}},
+		{InstanceID: "bill02", DBName: "db_9", Tags: []string{"domain=pg.bill02"}},
+		{InstanceID: "bill01", DBName: "db_unbound"},
+	}
+	targets, msg := dmlTargetsFromBindings(sources, []string{"db_9", "db_0", "db_1"}, rows)
+	if msg != "" || len(targets) != 3 || targets[0].DBName != "db_0" || targets[1].DBName != "db_1" || targets[2].InstanceID != "bill02" {
+		t.Fatalf("each address keeps its own databases in selection order: %+v %s", targets, msg)
+	}
+	if _, msg = dmlTargetsFromBindings(sources, []string{"db_0"}, rows); msg != "pg.bill02 没有选中任何已登记的库" {
+		t.Fatalf("empty address: %s", msg)
+	}
+	if _, msg = dmlTargetsFromBindings(sources, []string{"db_missing"}, rows); msg != "库 db_missing 没有登记在所选数据源上" {
+		t.Fatalf("missing registration: %s", msg)
+	}
+	if _, msg = dmlTargetsFromBindings(sources, []string{"db_unbound"}, rows); !strings.Contains(msg, "没有登记") {
+		t.Fatalf("unbound database must not run on every address: %s", msg)
+	}
+
+	stamped := stampDMLTargets(`{"data_sources":[{"instance_id":"bill01","domain":"pg.bill01"}],"db_names":["db_9","db_0","db_1"],"targets":[{"instance_id":"forged","db_name":"db_x"}]}`, targets)
+	saved := dmlSavedTargets(stamped)
+	if len(saved) != 3 || saved[0].InstanceID != "bill01" || dmlSerialDepth(stamped, "bill01", "db_0") != 2 {
+		t.Fatalf("saved targets replace a client list and depth follows the longer instance: %+v", saved)
+	}
+	stripped := stripDMLTargets(stamped)
+	if len(dmlSavedTargets(stripped)) != 0 {
+		t.Fatal("submit resolves again instead of trusting the stored list")
+	}
+
+	h := &TicketHandler{}
+	dmlBindingsForCheck = func([]ddlCheckSource) ([]store.Database, error) { return rows, nil }
+	defer func() { dmlBindingsForCheck = nil }()
+	resolved, msg := h.resolveDMLTargets(sources, []string{"db_0", "db_9"})
+	if msg != "" || len(resolved) != 2 || resolved[0].DBName != "db_0" || resolved[1].DBName != "db_9" {
+		t.Fatalf("check uses registration, not the full product: %+v %s", resolved, msg)
+	}
+	one, msg := h.resolveDMLTargets([]ddlCheckSource{{InstanceID: "bill01", Domain: "pg.bill01"}}, []string{"db_unbound", "db_0"})
+	if msg != "" || len(one) != 2 || one[0].DBName != "db_unbound" {
+		t.Fatalf("one address still runs every selected database: %+v %s", one, msg)
+	}
+}
+
 func TestDMLApproverUnion(t *testing.T) {
 	sources, dbs, msg := dmlSelection(`{"data_sources":[{"instance_id":"a","domain":"pg.a"},{"instance_id":"b","domain":"pg.b"}],"db_names":["db1","db2"]}`, "a", "pg.a", "db1")
-	if msg == "" {
-		t.Fatal("both dimensions are rejected before approver lookup")
+	targets := dmlTargetsOf(sources, dbs)
+	if msg != "" || len(targets) != 4 {
+		t.Fatalf("approvers cover every instance and database: %+v msg=%s", targets, msg)
 	}
 	sources, dbs, msg = dmlSelection(`{"data_sources":[{"instance_id":"a","domain":"pg.a"},{"instance_id":"b","domain":"pg.b"}],"db_names":["db_order"]}`, "a", "pg.a", "db_order")
-	targets := dmlTargetsOf(sources, dbs)
+	targets = dmlTargetsOf(sources, dbs)
 	lists := [][]string{{"wanlexiang"}, {"other"}}
 	if len(targets) != len(lists) {
 		t.Fatalf("one list per target: %d %d", len(targets), len(lists))

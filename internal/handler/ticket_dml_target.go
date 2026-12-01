@@ -17,14 +17,17 @@ import (
 // dmlPingForCheck 仅测试注入。生产为 nil，改为打开目标库。
 var dmlPingForCheck func(instanceID, dbName, dialDomain string) error
 
+// dmlBindingsForCheck 仅测试注入。生产为 nil，改为读取已登记库。
+var dmlBindingsForCheck func(sources []ddlCheckSource) ([]store.Database, error)
+
 type dmlTarget struct {
-	InstanceID string
-	Domain     string
-	DBName     string
+	InstanceID string `json:"instance_id"`
+	Domain     string `json:"domain"`
+	DBName     string `json:"db_name"`
 }
 
 // dmlSelection 从 need_rollback 取出数据源和库名。没有列表时回退到主实例和主库。
-// 多个数据源和多个库不能同时出现。
+// 同一实例上的多个地址都保留，执行时再按实例串行。
 func dmlSelection(needRollback, fallbackID, fallbackDomain, fallbackDB string) (sources []ddlCheckSource, dbs []string, msg string) {
 	var extra struct {
 		Domain      string           `json:"domain"`
@@ -34,7 +37,7 @@ func dmlSelection(needRollback, fallbackID, fallbackDomain, fallbackDB string) (
 	if raw := strings.TrimSpace(needRollback); raw != "" {
 		_ = json.Unmarshal([]byte(raw), &extra)
 	}
-	sources = uniqueDDLSources(extra.DataSources)
+	sources = uniqueDMLSources(extra.DataSources)
 	if len(sources) == 0 {
 		id := strings.TrimSpace(fallbackID)
 		if id != "" {
@@ -54,10 +57,29 @@ func dmlSelection(needRollback, fallbackID, fallbackDomain, fallbackDB string) (
 	if len(sources) == 0 || len(dbs) == 0 {
 		return nil, nil, "请选择数据源和数据库"
 	}
-	if len(sources) > 1 && len(dbs) > 1 {
-		return nil, nil, "多个数据源时只能选择一个库"
-	}
 	return sources, dbs, ""
+}
+
+// uniqueDMLSources 按实例加地址去重。同一实例的第二个地址不能丢掉。
+func uniqueDMLSources(sources []ddlCheckSource) []ddlCheckSource {
+	seen := map[string]struct{}{}
+	var out []ddlCheckSource
+	for _, src := range sources {
+		id := strings.TrimSpace(src.InstanceID)
+		domain := strings.TrimSpace(src.Domain)
+		if id == "" {
+			continue
+		}
+		key := id + "\n" + strings.ToLower(domain)
+		if _, ok := seen[key]; ok {
+			continue
+		}
+		seen[key] = struct{}{}
+		src.InstanceID = id
+		src.Domain = domain
+		out = append(out, src)
+	}
+	return out
 }
 
 func dmlTargetsOf(sources []ddlCheckSource, dbs []string) []dmlTarget {
@@ -65,16 +87,30 @@ func dmlTargetsOf(sources []ddlCheckSource, dbs []string) []dmlTarget {
 		return nil
 	}
 	var out []dmlTarget
-	if len(sources) > 1 {
-		db := dbs[0]
-		for _, src := range sources {
+	for _, src := range sources {
+		for _, db := range dbs {
 			out = append(out, dmlTarget{InstanceID: src.InstanceID, Domain: src.Domain, DBName: db})
 		}
-		return out
 	}
-	src := sources[0]
-	for _, db := range dbs {
-		out = append(out, dmlTarget{InstanceID: src.InstanceID, Domain: src.Domain, DBName: db})
+	return out
+}
+
+func dmlSavedTargets(needRollback string) []dmlTarget {
+	var extra struct {
+		Targets []dmlTarget `json:"targets"`
+	}
+	if raw := strings.TrimSpace(needRollback); raw != "" {
+		_ = json.Unmarshal([]byte(raw), &extra)
+	}
+	var out []dmlTarget
+	for _, target := range extra.Targets {
+		target.InstanceID = strings.TrimSpace(target.InstanceID)
+		target.Domain = strings.TrimSpace(target.Domain)
+		target.DBName = strings.TrimSpace(target.DBName)
+		if target.InstanceID == "" || target.DBName == "" {
+			continue
+		}
+		out = append(out, target)
 	}
 	return out
 }
@@ -83,11 +119,202 @@ func dmlTargetsFromIssue(it *store.Issue) ([]dmlTarget, string) {
 	if it == nil {
 		return nil, "工单不存在"
 	}
+	if saved := dmlSavedTargets(it.NeedRollback); len(saved) > 0 {
+		return saved, ""
+	}
 	sources, dbs, msg := dmlSelection(it.NeedRollback, it.InstanceID, it.Domain, it.DBName)
 	if msg != "" {
 		return nil, msg
 	}
 	return dmlTargetsOf(sources, dbs), ""
+}
+
+func (h *TicketHandler) dmlTargetsForIssue(it *store.Issue) ([]dmlTarget, string) {
+	if it == nil {
+		return nil, "工单不存在"
+	}
+	if saved := dmlSavedTargets(it.NeedRollback); len(saved) > 0 {
+		return saved, ""
+	}
+	sources, dbs, msg := dmlSelection(it.NeedRollback, it.InstanceID, it.Domain, it.DBName)
+	if msg != "" {
+		return nil, msg
+	}
+	return h.resolveDMLTargets(sources, dbs)
+}
+
+func (h *TicketHandler) dmlBindings(sources []ddlCheckSource) (rows []store.Database, known bool, err error) {
+	if dmlBindingsForCheck != nil {
+		rows, err = dmlBindingsForCheck(sources)
+		return rows, true, err
+	}
+	if h == nil || h.Store == nil {
+		return nil, false, nil
+	}
+	seen := map[string]struct{}{}
+	for _, src := range sources {
+		id := strings.TrimSpace(src.InstanceID)
+		if id == "" {
+			continue
+		}
+		if _, ok := seen[id]; ok {
+			continue
+		}
+		seen[id] = struct{}{}
+		list, listErr := h.Store.ListDatabases(id, "")
+		if listErr != nil {
+			return nil, true, listErr
+		}
+		rows = append(rows, list...)
+	}
+	return rows, true, nil
+}
+
+func dmlDatabaseHasDomain(db *store.Database, domain string) bool {
+	want := strings.ToLower(strings.TrimSpace(domain))
+	if want == "" || db == nil {
+		return false
+	}
+	for _, item := range db.Domains {
+		if strings.ToLower(strings.TrimSpace(item)) == want {
+			return true
+		}
+	}
+	for _, raw := range db.Tags {
+		text := strings.TrimSpace(raw)
+		index := strings.Index(text, "=")
+		if index <= 0 || !strings.EqualFold(strings.TrimSpace(text[:index]), "domain") {
+			continue
+		}
+		if strings.ToLower(strings.TrimSpace(text[index+1:])) == want {
+			return true
+		}
+	}
+	return false
+}
+
+func dmlSourceHasDatabase(rows []store.Database, source ddlCheckSource, dbName string) bool {
+	for i := range rows {
+		row := &rows[i]
+		if strings.TrimSpace(row.InstanceID) != source.InstanceID || strings.TrimSpace(row.DBName) != dbName {
+			continue
+		}
+		if dmlDatabaseHasDomain(row, source.Domain) {
+			return true
+		}
+	}
+	return false
+}
+
+func dmlTargetsFromBindings(sources []ddlCheckSource, dbs []string, rows []store.Database) ([]dmlTarget, string) {
+	var out []dmlTarget
+	for _, src := range sources {
+		for _, db := range dbs {
+			if !dmlSourceHasDatabase(rows, src, db) {
+				continue
+			}
+			out = append(out, dmlTarget{InstanceID: src.InstanceID, Domain: src.Domain, DBName: db})
+		}
+	}
+	for _, db := range dbs {
+		found := false
+		for _, target := range out {
+			if target.DBName == db {
+				found = true
+				break
+			}
+		}
+		if !found {
+			return nil, fmt.Sprintf("库 %s 没有登记在所选数据源上", db)
+		}
+	}
+	for _, src := range sources {
+		found := false
+		for _, target := range out {
+			if target.InstanceID == src.InstanceID && strings.EqualFold(target.Domain, src.Domain) {
+				found = true
+				break
+			}
+		}
+		if !found {
+			label := strings.TrimSpace(src.Domain)
+			if label == "" {
+				label = src.InstanceID
+			}
+			return nil, fmt.Sprintf("%s 没有选中任何已登记的库", label)
+		}
+	}
+	return out, ""
+}
+
+func (h *TicketHandler) resolveDMLTargets(sources []ddlCheckSource, dbs []string) ([]dmlTarget, string) {
+	if len(sources) == 0 || len(dbs) == 0 {
+		return nil, "请选择数据源和数据库"
+	}
+	if len(sources) == 1 {
+		return dmlTargetsOf(sources, dbs), ""
+	}
+	rows, known, err := h.dmlBindings(sources)
+	if err != nil {
+		return nil, err.Error()
+	}
+	if !known {
+		return dmlTargetsOf(sources, dbs), ""
+	}
+	return dmlTargetsFromBindings(sources, dbs, rows)
+}
+
+func stripDMLTargets(needRollback string) string {
+	extra := map[string]any{}
+	raw := strings.TrimSpace(needRollback)
+	if raw == "" {
+		return needRollback
+	}
+	if err := json.Unmarshal([]byte(raw), &extra); err != nil {
+		return needRollback
+	}
+	delete(extra, "targets")
+	body, err := json.Marshal(extra)
+	if err != nil {
+		return needRollback
+	}
+	return string(body)
+}
+
+func stampDMLTargets(needRollback string, targets []dmlTarget) string {
+	extra := map[string]any{}
+	if raw := strings.TrimSpace(needRollback); raw != "" {
+		_ = json.Unmarshal([]byte(raw), &extra)
+	}
+	list := make([]map[string]string, 0, len(targets))
+	for _, target := range targets {
+		list = append(list, map[string]string{
+			"instance_id": target.InstanceID,
+			"domain":      target.Domain,
+			"db_name":     target.DBName,
+		})
+	}
+	extra["targets"] = list
+	if len(targets) > 0 {
+		extra["domain"] = targets[0].Domain
+	}
+	body, err := json.Marshal(extra)
+	if err != nil {
+		return needRollback
+	}
+	return string(body)
+}
+
+func dmlSerialDepthOf(targets []dmlTarget) int {
+	counts := map[string]int{}
+	max := 1
+	for _, target := range targets {
+		counts[target.InstanceID]++
+		if counts[target.InstanceID] > max {
+			max = counts[target.InstanceID]
+		}
+	}
+	return max
 }
 
 func dmlCheckReqFromSubmit(req ticketSubmitReq) ticketCheckReq {
@@ -104,13 +331,13 @@ func dmlCheckReqFromSubmit(req ticketSubmitReq) ticketCheckReq {
 	}
 }
 
-// dmlSerialDepth 同一实例上要串行的库数。多个实例各一个库时深度是 1。
+// dmlSerialDepth 同一实例队列上的目标数。已保存目标按实例取最长队列；旧工单仍按库名个数。
 func dmlSerialDepth(needRollback, fallbackID, fallbackDB string) int {
-	sources, dbs, msg := dmlSelection(needRollback, fallbackID, "", fallbackDB)
-	if msg != "" || len(sources) != 1 {
-		return 1
+	if saved := dmlSavedTargets(needRollback); len(saved) > 0 {
+		return dmlSerialDepthOf(saved)
 	}
-	if len(dbs) < 1 {
+	_, dbs, msg := dmlSelection(needRollback, fallbackID, "", fallbackDB)
+	if msg != "" || len(dbs) < 1 {
 		return 1
 	}
 	return len(dbs)
@@ -129,16 +356,13 @@ func (h *TicketHandler) reviewerCoversTargets(reviewer string, targets []dmlTarg
 }
 
 func (h *TicketHandler) checkDMLRequest(req ticketCheckReq) sqlcheck.Result {
-	sources := uniqueDDLSources(req.DataSources)
+	sources := uniqueDMLSources(req.DataSources)
 	if len(sources) == 0 && strings.TrimSpace(req.InstanceID) != "" {
 		sources = []ddlCheckSource{{InstanceID: strings.TrimSpace(req.InstanceID), Domain: strings.TrimSpace(req.Domain)}}
 	}
 	dbs := uniqueTrimmedIDs(req.DBNames)
 	if len(dbs) == 0 && strings.TrimSpace(req.DBName) != "" {
 		dbs = []string{strings.TrimSpace(req.DBName)}
-	}
-	if len(sources) > 1 && len(dbs) > 1 {
-		return dmlCheckReject("多个数据源时只能选择一个库", req.SQLContent)
 	}
 	if len(sources) <= 1 && len(dbs) <= 1 {
 		id, domain, db := req.InstanceID, req.Domain, req.DBName
@@ -154,7 +378,13 @@ func (h *TicketHandler) checkDMLRequest(req ticketCheckReq) sqlcheck.Result {
 	if len(sources) == 0 || len(dbs) == 0 {
 		return dmlCheckReject("请选择数据源和数据库", req.SQLContent)
 	}
-	targets := dmlTargetsOf(sources, dbs)
+	targets, msg := h.resolveDMLTargets(sources, dbs)
+	if msg != "" {
+		return dmlCheckReject(msg, req.SQLContent)
+	}
+	if len(targets) == 0 {
+		return dmlCheckReject("请选择数据源和数据库", req.SQLContent)
+	}
 	first := targets[0]
 	base := h.checkTicketSQL(req.SQLContent, store.IssueTypeDML, req.DBType, first.InstanceID, first.DBName, true, first.Domain)
 	extras := h.confirmDMLTargets(req.SQLContent, req.DBType, base, targets)

@@ -11,6 +11,7 @@ import { normalizeExecHost } from './ddlExecGroups'
 import { ddlProgressView } from './execProgress'
 import DnsChangeDiff, { payloadRows } from '../dns/DnsChangeDiff'
 import { countNonEmptyLines, lineVsStatementHint, shouldHintLineVsStatement } from './sqlStatementCount'
+import { dmlDetailDatabaseText, type DmlStoredTarget } from '../../utils/dmlTargets'
 import { envCodeForSource } from '../../utils/ticketEnv'
 import { permissionLabel } from '../../utils/dbPermissions'
 import { decodeCdcExtra } from '../ops/cdc'
@@ -335,6 +336,20 @@ function parseDDLApplyExtra(raw: string) {
   }
 }
 
+function dmlStoredTargets(raw: string): DmlStoredTarget[] {
+  try {
+    const parsed = JSON.parse(raw || '{}')
+    if (!Array.isArray(parsed?.targets)) return []
+    return parsed.targets.map((target: any) => ({
+      instance_id: String(target?.instance_id || '').trim(),
+      domain: String(target?.domain || '').trim(),
+      db_name: String(target?.db_name || '').trim(),
+    }))
+  } catch {
+    return []
+  }
+}
+
 function dmlDbNames(raw: string, fallback: string): string[] {
   const names: string[] = []
   try {
@@ -511,6 +526,7 @@ export default function TicketDetail() {
       const port = Number(inst?.port || 0)
       const extra = parseDDLApplyExtra(it.need_rollback)
       const dbNames = dmlDbNames(it.need_rollback, it.db_name)
+      const dbText = dmlDetailDatabaseText(dmlStoredTargets(it.need_rollback), dbNames) || it.db_name || '-'
       const fields: ApplyField[] = [
         { key: 'reason', label: '原因', value: it.description || '-' },
         { key: 'env', label: '环境', value: dbEnv || '-' },
@@ -534,7 +550,7 @@ export default function TicketDetail() {
         })
       }
       fields.push(
-        { key: 'db', label: '数据库', kind: 'db-tag', value: dbNames.join('、') || it.db_name || '-' },
+        { key: 'db', label: '数据库', kind: 'db-tag', value: dbText },
         { key: 'sql', label: '执行SQL', kind: 'sql', value: it.sql_content || '' },
         {
           key: 'schedule',
@@ -1957,6 +1973,41 @@ export default function TicketDetail() {
                           </Button>
                         ) : null}
                       </>
+                    ) : item.status === 'running' && multiDDLStop ? (
+                      <div className="exec-running">
+                        <div className="exec-wait">{ddlProgress?.title || '正在后台执行，请勿重复点击'}</div>
+                        {ddlProgress ? (
+                          <Progress
+                            percent={ddlProgress.percent}
+                            status="active"
+                            showInfo={!ddlProgress.indeterminate}
+                          />
+                        ) : null}
+                        {ddlProgress?.sub ? <div className="user-sub">{ddlProgress.sub}</div> : <div className="user-sub">页面将自动刷新执行结果</div>}
+                        {canStop ? (
+                          <div className="exec-stop">
+                            <Checkbox.Group
+                              value={stopInstanceIDs}
+                              options={ddlStopChoices}
+                              onChange={(values) => setStopInstanceIDs(values.map((v) => String(v)))}
+                            />
+                            <div className="exec-stop-row">
+                              <Button
+                                danger
+                                size="small"
+                                loading={acting}
+                                disabled={stopInstanceIDs.length === 0}
+                                onClick={() => act('stop')}
+                              >
+                                终止执行
+                              </Button>
+                              {stopInstanceIDs.length === 0 ? (
+                                <span className="user-sub">勾选要终止的实例</span>
+                              ) : null}
+                            </div>
+                          </div>
+                        ) : null}
+                      </div>
                     ) : item.status === 'running' ? (
                       <>
                         <div className="exec-wait">{ddlProgress?.title || '正在后台执行，请勿重复点击'}</div>
@@ -1970,25 +2021,9 @@ export default function TicketDetail() {
                         ) : null}
                         {ddlProgress?.sub ? <div className="user-sub">{ddlProgress.sub}</div> : <div className="user-sub">页面将自动刷新执行结果</div>}
                         {canStop ? (
-                          <>
-                            {multiDDLStop ? (
-                              <Checkbox.Group
-                                value={stopInstanceIDs}
-                                options={ddlStopChoices}
-                                onChange={(values) => setStopInstanceIDs(values.map((v) => String(v)))}
-                                style={{ display: 'flex', flexDirection: 'column', gap: 4, margin: '8px 0' }}
-                              />
-                            ) : null}
-                            <Button
-                              danger
-                              size="small"
-                              loading={acting}
-                              disabled={multiDDLStop && stopInstanceIDs.length === 0}
-                              onClick={() => act('stop')}
-                            >
-                              终止执行
-                            </Button>
-                          </>
+                          <Button danger size="small" loading={acting} onClick={() => act('stop')}>
+                            终止执行
+                          </Button>
                         ) : null}
                       </>
                     ) : item.status === 'stopped' ? (
