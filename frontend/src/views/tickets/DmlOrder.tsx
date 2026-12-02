@@ -18,7 +18,8 @@ import type { ColumnsType } from 'antd/es/table'
 import dayjs, { Dayjs } from 'dayjs'
 import api from '../../api/request'
 import { dbLabel } from '../../utils/db'
-import { keywordIncludes, sourceMatchesKeyword, sourceSearchText } from '../../utils/keywordMatch'
+import { domainMatchesKeyword, keywordIncludes } from '../../utils/keywordMatch'
+import SourceOptionList from './SourceOptionList'
 import { deselectMatchedKeys, invertMatchedKeys, matchedCheckState, selectMatchedKeys } from '../../utils/matchedSelection'
 import {
   approverPairs,
@@ -320,7 +321,7 @@ export default function DmlOrder() {
 
   const matchedDataSources = useMemo(() => {
     if (!dsSearch.trim()) return dataSourceOptions
-    return dataSourceOptions.filter((source) => sourceMatchesKeyword(source, dsSearch))
+    return dataSourceOptions.filter((source) => domainMatchesKeyword(source, dsSearch))
   }, [dataSourceOptions, dsSearch])
 
   const matchedDbOptions = useMemo(() => {
@@ -489,6 +490,11 @@ export default function DmlOrder() {
   function invertMatchedDataSources() {
     const keys = matchedDataSources.map((source) => source.key)
     void onDataSourcesChange(invertMatchedKeys(formRef.current.data_source_ids || [], keys))
+  }
+
+  function toggleDataSource(key: string) {
+    const cur = formRef.current.data_source_ids || []
+    void onDataSourcesChange(cur.includes(key) ? cur.filter((id) => id !== key) : [...cur, key])
   }
 
   function selectMatchedDatabases() {
@@ -739,8 +745,8 @@ export default function DmlOrder() {
       message.success(data.data?.ticket_no ? `提交成功，工单号 ${data.data.ticket_no}` : '提交成功')
       clearOnSubmitSuccess()
       goTicketListAndClose(dispatch, navigate, location, menus)
-    } catch (e: any) {
-      message.error(e.response?.data?.message || '提交失败')
+    } catch {
+      // 请求拦截器已经提示过这一次响应
     } finally {
       setSubmitting(false)
     }
@@ -951,11 +957,11 @@ export default function DmlOrder() {
                 onChange={(v) => void onDataSourcesChange(v || [])}
                 popupClassName="ds-select-dropdown"
                 menuItemSelectedIcon={null}
-                dropdownRender={(menu) => (
+                dropdownRender={() => (
                   <MatchDropdown
-                    menu={menu}
+                    menu={<SourceOptionList sources={matchedDataSources} selected={selectedDsKeys} onToggle={toggleDataSource} />}
                     keyword={dsSearch}
-                    placeholder="输入关键字过滤域名或实例名"
+                    placeholder="输入关键字过滤域名"
                     inputRef={dsFilterInputRef}
                     onKeyword={setDsSearch}
                     checked={dsMatchState.checked}
@@ -965,18 +971,10 @@ export default function DmlOrder() {
                     onInvert={invertMatchedDataSources}
                   />
                 )}
-                options={matchedDataSources.map((i) => ({
+                options={dataSourceOptions.map((i) => ({
                   value: i.key,
                   label: sourcePrimaryLabel(i),
-                  optlabel: sourcePrimaryLabel(i),
-                  search: sourceSearchText(i),
                 }))}
-                optionRender={(opt) => (
-                  <div className="ds-opt">
-                    <Checkbox className="ds-opt-check" checked={selectedDsKeys.has(String(opt.value ?? ''))} />
-                    <span className="ds-opt-main">{(opt.data as any).optlabel}</span>
-                  </div>
-                )}
               />
             </Form.Item>
 

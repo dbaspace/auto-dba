@@ -278,3 +278,135 @@ func TestCanActOnTarget_InstanceGrantExpandsDatabases(t *testing.T) {
 		t.Fatalf("instance grant should expand db: ok=%v deny=%v msg=%s err=%v", ok, deny, msg, err)
 	}
 }
+
+func TestCanActOnTarget_OwnedDomainAllowsForeignDatabase(t *testing.T) {
+	dsn := testingDSN(t)
+	if dsn == "" {
+		t.Skip("set AUTO_DBA_TEST_DSN or config dsn")
+	}
+	db, err := store.Open("postgres", dsn)
+	if err != nil {
+		if strings.Contains(err.Error(), "must be owner") {
+			t.Skip(err.Error())
+		}
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { db.Close() })
+
+	suf := strings.ReplaceAll(time.Now().Format("150405.000"), ".", "") + uuid.NewString()[:6]
+	now := time.Now().UTC().Format(time.RFC3339)
+	fromID := "tenant-caf-from-" + suf
+	viewerTenID := "tenant-caf-view-" + suf
+	for _, row := range []struct{ id, code, name string }{
+		{fromID, "ff" + suf[:10], "订单账单" + suf[:4]},
+		{viewerTenID, "fv" + suf[:10], "默认租户" + suf[:4]},
+	} {
+		if _, err := db.Exec(`INSERT INTO tbl_tenants(id, code, name, status, created_at, updated_at) VALUES(?,?,?,?,?,?)
+			ON CONFLICT (id) DO NOTHING`, row.id, row.code, row.name, store.TenantStatusActive, now, now); err != nil {
+			t.Fatal(err)
+		}
+	}
+	inst := &store.Instance{
+		TenantID: fromID, Name: "beijing-bill-" + suf[:4], DomainName: "pg.bill-" + suf + ".local",
+		Port: 5432, DBType: "postgres", Host: "127.0.0.1", IDC: "default",
+	}
+	if err := db.CreateInstance(inst); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.SyncAccessDomainsFromInstance(inst); err != nil {
+		t.Fatal(err)
+	}
+	ad, err := db.GetAccessDomainByDomainType(inst.DomainName, "postgres")
+	if err != nil || ad == nil {
+		t.Fatalf("access domain: %v %#v", err, ad)
+	}
+	if err := db.AssignAccessDomainTenant(ad.ID, viewerTenID); err != nil {
+		t.Fatal(err)
+	}
+	rec := &store.Database{TenantID: fromID, InstanceID: inst.ID, DBName: "db_order_master_" + suf[:4], Visibility: "global"}
+	if err := db.CreateDatabase(rec); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_, _ = db.Exec(`DELETE FROM tbl_access_domains WHERE id=?`, ad.ID)
+		_, _ = db.Exec(`DELETE FROM tbl_databases WHERE id=?`, rec.ID)
+		_, _ = db.Exec(`DELETE FROM tbl_instances WHERE id=?`, inst.ID)
+		_, _ = db.Exec(`DELETE FROM tbl_tenants WHERE id IN (?,?)`, fromID, viewerTenID)
+	})
+
+	h := &TicketHandler{Store: db}
+	ok, _, msg, err := h.canActOnTarget(viewerTenID, inst.ID, rec.DBName, "viewer-"+suf)
+	if err != nil || !ok {
+		t.Fatalf("owned domain should allow foreign db: ok=%v msg=%s err=%v", ok, msg, err)
+	}
+	ok, _, msg, err = h.canActOnTarget(fromID, inst.ID, rec.DBName, "owner-"+suf)
+	if err != nil || !ok {
+		t.Fatalf("owner tenant should still submit: ok=%v msg=%s err=%v", ok, msg, err)
+	}
+}
+
+func TestCanActOnTarget_ForeignDatabaseNamesOwner(t *testing.T) {
+	dsn := testingDSN(t)
+	if dsn == "" {
+		t.Skip("set AUTO_DBA_TEST_DSN or config dsn")
+	}
+	db, err := store.Open("postgres", dsn)
+	if err != nil {
+		if strings.Contains(err.Error(), "must be owner") {
+			t.Skip(err.Error())
+		}
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { db.Close() })
+
+	suf := strings.ReplaceAll(time.Now().Format("150405.000"), ".", "") + uuid.NewString()[:6]
+	now := time.Now().UTC().Format(time.RFC3339)
+	fromID := "tenant-cfn-from-" + suf
+	viewerTenID := "tenant-cfn-view-" + suf
+	ownerName := "订单账单" + suf[:4]
+	for _, row := range []struct{ id, code, name string }{
+		{fromID, "nf" + suf[:10], ownerName},
+		{viewerTenID, "nv" + suf[:10], "默认租户" + suf[:4]},
+	} {
+		if _, err := db.Exec(`INSERT INTO tbl_tenants(id, code, name, status, created_at, updated_at) VALUES(?,?,?,?,?,?)
+			ON CONFLICT (id) DO NOTHING`, row.id, row.code, row.name, store.TenantStatusActive, now, now); err != nil {
+			t.Fatal(err)
+		}
+	}
+	inst := &store.Instance{
+		TenantID: fromID, Name: "beijing-bill-" + suf[:4], DomainName: "pg.bill-" + suf + ".local",
+		Port: 5432, DBType: "postgres", Host: "127.0.0.1", IDC: "default",
+	}
+	if err := db.CreateInstance(inst); err != nil {
+		t.Fatal(err)
+	}
+	foreign := &store.Database{TenantID: fromID, InstanceID: inst.ID, DBName: "db_foreign_" + suf[:4], Visibility: "global"}
+	own := &store.Database{TenantID: viewerTenID, InstanceID: inst.ID, DBName: "db_own_" + suf[:4], Visibility: "global"}
+	if err := db.CreateDatabase(foreign); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.CreateDatabase(own); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_, _ = db.Exec(`DELETE FROM tbl_databases WHERE id IN (?,?)`, foreign.ID, own.ID)
+		_, _ = db.Exec(`DELETE FROM tbl_instances WHERE id=?`, inst.ID)
+		_, _ = db.Exec(`DELETE FROM tbl_tenants WHERE id IN (?,?)`, fromID, viewerTenID)
+	})
+
+	h := &TicketHandler{Store: db}
+	ok, _, msg, err := h.canActOnTarget(viewerTenID, inst.ID, foreign.DBName, "viewer-"+suf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ok || strings.Contains(msg, "库未登记") || !strings.Contains(msg, "已登记在租户") || !strings.Contains(msg, ownerName) {
+		t.Fatalf("want owner tenant deny, ok=%v msg=%s", ok, msg)
+	}
+	ok, _, msg, err = h.canActOnTarget(viewerTenID, inst.ID, "missing_"+suf[:4], "viewer-"+suf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ok || !strings.Contains(msg, "库未登记") || !strings.Contains(msg, "missing_"+suf[:4]) {
+		t.Fatalf("missing row should stay 库未登记, ok=%v msg=%s", ok, msg)
+	}
+}

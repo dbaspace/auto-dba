@@ -156,11 +156,46 @@ func (h *TicketHandler) canActOnTarget(tenantID, instanceID, dbName, userID stri
 				return false, targetActAllow, "", verr
 			}
 			if !via {
-				return false, targetActDenyDBNotRegistered, "库未登记，请先在「配置 → 已登记库」中登记 " + dbName, nil
+				return false, targetActDenyDBNotRegistered, h.foreignDatabaseDeny(dbEnt), nil
 			}
 		}
 	}
 	return true, targetActAllow, "", nil
+}
+
+// foreignDatabaseDeny 行已经登记，但当前租户既没有库授权，也没有通过域名或实例授权看到它。
+func (h *TicketHandler) foreignDatabaseDeny(db *store.Database) string {
+	name := ""
+	owner := ""
+	if db != nil {
+		name = strings.TrimSpace(db.DBName)
+		owner = h.databaseTenantLabel(db.TenantID)
+	}
+	if name == "" {
+		name = "该库"
+	}
+	if owner == "" {
+		owner = "其它租户"
+	}
+	return "库 " + name + " 已登记在租户「" + owner + "」，当前租户未获授权"
+}
+
+func (h *TicketHandler) databaseTenantLabel(tenantID string) string {
+	tenantID = strings.TrimSpace(tenantID)
+	if tenantID == "" || h == nil || h.Store == nil {
+		return tenantID
+	}
+	t, err := h.Store.GetTenant(tenantID)
+	if err != nil || t == nil {
+		return tenantID
+	}
+	if name := strings.TrimSpace(t.Name); name != "" {
+		return name
+	}
+	if code := strings.TrimSpace(t.Code); code != "" {
+		return code
+	}
+	return tenantID
 }
 
 // instanceReachableForTicket 与 resolveInstanceInTenant 对齐：自有库宿主机 / instance 授权 / 域名可达 / 被授库父实例。
@@ -453,7 +488,7 @@ func (h *TicketHandler) CheckSQL(c *gin.Context) {
 		return
 	}
 	if strings.EqualFold(strings.TrimSpace(req.Type), store.IssueTypeDML) {
-		c.JSON(http.StatusOK, h.checkDMLRequest(req))
+		c.JSON(http.StatusOK, h.checkDMLRequestFor(req, middleware.TenantID(c), middleware.UserID(c)))
 		return
 	}
 	skipSchema := skipDDLSchemaCheck(req.ShardDB, req.ShardTable)
@@ -802,6 +837,7 @@ func (h *TicketHandler) Submit(c *gin.Context) {
 			c.JSON(http.StatusBadRequest, gin.H{"message": msg})
 			return
 		}
+		var denies []string
 		for _, target := range targets {
 			ok, _, deny, err := h.canActOnTarget(middleware.TenantID(c), target.InstanceID, target.DBName, middleware.UserID(c))
 			if err != nil {
@@ -809,13 +845,12 @@ func (h *TicketHandler) Submit(c *gin.Context) {
 				return
 			}
 			if !ok {
-				text := deny
-				if len(targets) > 1 {
-					text = h.decorateTargetDeny(target.InstanceID, deny)
-				}
-				c.JSON(http.StatusBadRequest, gin.H{"message": text})
-				return
+				denies = append(denies, h.decorateDMLTargetDeny(target, deny))
 			}
+		}
+		if len(denies) > 0 {
+			c.JSON(http.StatusBadRequest, gin.H{"message": strings.Join(denies, "；")})
+			return
 		}
 	} else {
 		ok, _, msg, err := h.canActOnTarget(middleware.TenantID(c), req.InstanceID, req.DBName, middleware.UserID(c))
@@ -852,7 +887,12 @@ func (h *TicketHandler) Submit(c *gin.Context) {
 	skipSchema := req.Type == store.IssueTypeDDL && ddlShardSkipSchema(req.NeedRollback)
 	var res sqlcheck.Result
 	if req.Type == store.IssueTypeDML {
-		res = h.checkDMLRequest(dmlCheckReqFromSubmit(req))
+		checkReq := dmlCheckReqFromSubmit(req)
+		if dmlCheckIsMulti(checkReq) {
+			res = h.checkDMLStatic(checkReq)
+		} else {
+			res = h.checkDMLRequestFor(checkReq, middleware.TenantID(c), middleware.UserID(c))
+		}
 	} else {
 		res = h.checkTicketSQL(req.SQLContent, req.Type, req.DBType, req.InstanceID, req.DBName, skipSchema, req.Domain)
 	}
@@ -2171,6 +2211,30 @@ func uniqueTrimmedIDs(ids []string) []string {
 		out = append(out, id)
 	}
 	return out
+}
+
+func (h *TicketHandler) decorateDMLTargetDeny(target dmlTarget, msg string) string {
+	msg = strings.TrimSpace(msg)
+	if msg == "" {
+		msg = "目标校验失败"
+	}
+	name := strings.TrimSpace(target.InstanceID)
+	if h != nil && h.Store != nil {
+		if inst, err := h.Store.GetInstance(target.InstanceID); err == nil && inst != nil && strings.TrimSpace(inst.Name) != "" {
+			name = strings.TrimSpace(inst.Name)
+		}
+	}
+	var extra []string
+	if name != "" {
+		extra = append(extra, "实例 "+name)
+	}
+	if domain := strings.TrimSpace(target.Domain); domain != "" {
+		extra = append(extra, "域名 "+domain)
+	}
+	if len(extra) == 0 {
+		return msg
+	}
+	return msg + "（" + strings.Join(extra, "，") + "）"
 }
 
 func (h *TicketHandler) decorateTargetDeny(instanceID, msg string) string {

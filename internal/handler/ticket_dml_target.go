@@ -355,15 +355,30 @@ func (h *TicketHandler) reviewerCoversTargets(reviewer string, targets []dmlTarg
 	return reviewerAllowedByUnion(reviewer, lists)
 }
 
-func (h *TicketHandler) checkDMLRequest(req ticketCheckReq) sqlcheck.Result {
-	sources := uniqueDMLSources(req.DataSources)
+func dmlCheckSourcesAndDBs(req ticketCheckReq) (sources []ddlCheckSource, dbs []string) {
+	sources = uniqueDMLSources(req.DataSources)
 	if len(sources) == 0 && strings.TrimSpace(req.InstanceID) != "" {
 		sources = []ddlCheckSource{{InstanceID: strings.TrimSpace(req.InstanceID), Domain: strings.TrimSpace(req.Domain)}}
 	}
-	dbs := uniqueTrimmedIDs(req.DBNames)
+	dbs = uniqueTrimmedIDs(req.DBNames)
 	if len(dbs) == 0 && strings.TrimSpace(req.DBName) != "" {
 		dbs = []string{strings.TrimSpace(req.DBName)}
 	}
+	return sources, dbs
+}
+
+// dmlCheckIsMulti 多个地址或多个库。这种提交不再逐库连线。
+func dmlCheckIsMulti(req ticketCheckReq) bool {
+	sources, dbs := dmlCheckSourcesAndDBs(req)
+	return len(sources) > 1 || len(dbs) > 1
+}
+
+func (h *TicketHandler) checkDMLRequest(req ticketCheckReq) sqlcheck.Result {
+	return h.checkDMLRequestFor(req, "", "")
+}
+
+func (h *TicketHandler) checkDMLRequestFor(req ticketCheckReq, tenantID, userID string) sqlcheck.Result {
+	sources, dbs := dmlCheckSourcesAndDBs(req)
 	if len(sources) <= 1 && len(dbs) <= 1 {
 		id, domain, db := req.InstanceID, req.Domain, req.DBName
 		if len(sources) == 1 {
@@ -372,6 +387,9 @@ func (h *TicketHandler) checkDMLRequest(req ticketCheckReq) sqlcheck.Result {
 		}
 		if len(dbs) == 1 {
 			db = dbs[0]
+		}
+		if rows := h.dmlRegistrationRows(tenantID, userID, []dmlTarget{{InstanceID: id, Domain: domain, DBName: db}}, req.SQLContent); len(rows) > 0 {
+			return dmlRowsResult(rows)
 		}
 		return h.checkTicketSQL(req.SQLContent, req.Type, req.DBType, id, db, false, domain)
 	}
@@ -385,6 +403,9 @@ func (h *TicketHandler) checkDMLRequest(req ticketCheckReq) sqlcheck.Result {
 	if len(targets) == 0 {
 		return dmlCheckReject("请选择数据源和数据库", req.SQLContent)
 	}
+	if rows := h.dmlRegistrationRows(tenantID, userID, targets, req.SQLContent); len(rows) > 0 {
+		return dmlRowsResult(rows)
+	}
 	first := targets[0]
 	base := h.checkTicketSQL(req.SQLContent, store.IssueTypeDML, req.DBType, first.InstanceID, first.DBName, true, first.Domain)
 	extras := h.confirmDMLTargets(req.SQLContent, req.DBType, base, targets)
@@ -397,6 +418,52 @@ func (h *TicketHandler) checkDMLRequest(req ticketCheckReq) sqlcheck.Result {
 		base.Errors = append(base.Errors, map[string]any{"message": row.Message, "sql": row.SQL})
 	}
 	return base
+}
+
+// checkDMLStatic 多目标提交只做一次静态规则，不 ping，也不逐库 EXPLAIN。
+func (h *TicketHandler) checkDMLStatic(req ticketCheckReq) sqlcheck.Result {
+	sources, dbs := dmlCheckSourcesAndDBs(req)
+	id, domain, db := req.InstanceID, req.Domain, req.DBName
+	if len(sources) > 0 {
+		id = sources[0].InstanceID
+		domain = sources[0].Domain
+	}
+	if len(dbs) > 0 {
+		db = dbs[0]
+	}
+	return h.checkTicketSQL(req.SQLContent, store.IssueTypeDML, req.DBType, id, db, true, domain)
+}
+
+func (h *TicketHandler) dmlRegistrationRows(tenantID, userID string, targets []dmlTarget, sqlText string) []sqlcheck.StatementRow {
+	if strings.TrimSpace(tenantID) == "" || h == nil || h.Store == nil || len(targets) == 0 {
+		return nil
+	}
+	var rows []sqlcheck.StatementRow
+	for _, target := range targets {
+		if strings.TrimSpace(target.InstanceID) == "" || strings.TrimSpace(target.DBName) == "" {
+			continue
+		}
+		ok, _, msg, err := h.canActOnTarget(tenantID, target.InstanceID, target.DBName, userID)
+		if err != nil {
+			rows = append(rows, sqlcheck.StatementRow{Stage: "database", ErrorLevel: "ERROR", Message: err.Error(), SQL: sqlText})
+			continue
+		}
+		if ok {
+			continue
+		}
+		rows = append(rows, sqlcheck.StatementRow{
+			Stage: "database", ErrorLevel: "ERROR", Message: h.decorateDMLTargetDeny(target, msg), SQL: sqlText,
+		})
+	}
+	return rows
+}
+
+func dmlRowsResult(rows []sqlcheck.StatementRow) sqlcheck.Result {
+	res := sqlcheck.Result{OK: false, Statements: rows}
+	for _, row := range rows {
+		res.Errors = append(res.Errors, map[string]any{"message": row.Message, "sql": row.SQL})
+	}
+	return res
 }
 
 func dmlCheckReject(msg, sqlText string) sqlcheck.Result {

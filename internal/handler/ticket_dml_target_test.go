@@ -183,6 +183,58 @@ func TestDMLSingleCheckDoesNotFanOut(t *testing.T) {
 	}
 }
 
+func TestDecorateDMLTargetDenyIncludesInstanceAndDomain(t *testing.T) {
+	h := &TicketHandler{}
+	one := h.decorateDMLTargetDeny(dmlTarget{
+		InstanceID: "inst-1", Domain: "pg.bill01.bj.restosuite.cn", DBName: "db_order_master_1",
+	}, "库未登记，请先在「配置 → 已登记库」中登记 db_order_master_1")
+	if !strings.Contains(one, "实例 inst-1") || !strings.Contains(one, "域名 pg.bill01.bj.restosuite.cn") || !strings.Contains(one, "db_order_master_1") {
+		t.Fatal(one)
+	}
+	joined := strings.Join([]string{one, h.decorateDMLTargetDeny(dmlTarget{InstanceID: "inst-2", Domain: "pg.bill02", DBName: "db_order_master_9"}, "库 db_order_master_9 已登记在租户「订单/账单」，当前租户未获授权")}, "；")
+	if !strings.Contains(joined, "inst-2") || !strings.Contains(joined, "pg.bill02") || strings.Count(joined, "；") != 1 {
+		t.Fatal(joined)
+	}
+}
+
+func TestDMLSubmitMultiSkipsRemoteConfirm(t *testing.T) {
+	reviewRulesForCheck = func(string) []sqlcheck.Rule {
+		return []sqlcheck.Rule{{Name: "noop", Value: "1"}}
+	}
+	defer func() {
+		reviewRulesForCheck = nil
+		dmlPingForCheck = nil
+		dmlTableProbeForCheck = nil
+	}()
+	dmlPingForCheck = func(string, string, string) error {
+		t.Fatal("multi submit must not ping each database")
+		return nil
+	}
+	dmlTableProbeForCheck = func(string, string, string, string, string) ([]ticketexec.ExplainHit, error) {
+		t.Fatal("multi submit must not explain each database")
+		return nil, nil
+	}
+	h := &TicketHandler{}
+	req := ticketCheckReq{
+		SQLContent:  "UPDATE t SET c=1 WHERE id=1;",
+		Type:        store.IssueTypeDML,
+		DBType:      "postgres",
+		DataSources: []ddlCheckSource{{InstanceID: "a", Domain: "pg.a"}, {InstanceID: "b", Domain: "pg.b"}},
+		DBNames:     []string{"db_order", "db_pay"},
+	}
+	if !dmlCheckIsMulti(req) {
+		t.Fatal("two addresses and two databases is a multi check")
+	}
+	res := h.checkDMLStatic(req)
+	if !res.OK {
+		t.Fatalf("static check should pass: %+v", res.Statements)
+	}
+	single := ticketCheckReq{InstanceID: "a", Domain: "pg.a", DBName: "db_order"}
+	if dmlCheckIsMulti(single) {
+		t.Fatal("one address and one database stays on the full check")
+	}
+}
+
 func TestDMLExecutionShapeAndRetry(t *testing.T) {
 	parallel := ddlJobsByInstance([]ddlExecJob{{id: "a", dbName: "db_order"}, {id: "b", dbName: "db_order"}})
 	if len(parallel) != 2 {

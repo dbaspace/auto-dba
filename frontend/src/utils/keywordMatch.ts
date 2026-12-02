@@ -15,3 +15,9 @@ export function sourceMatchesKeyword(source: { domain?: string; name?: string },
   if (!keyword.trim()) return true
   return keywordIncludes(source.domain || '', keyword) || keywordIncludes(source.name || '', keyword)
 }
+
+// domainMatchesKeyword 只匹配下拉里展示出来的域名。实例名不参与。
+export function domainMatchesKeyword(source: { domain?: string }, keyword: string): boolean {
+  if (!keyword.trim()) return true
+  return keywordIncludes(source.domain || '', keyword)
+}

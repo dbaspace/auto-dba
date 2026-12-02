@@ -23,7 +23,8 @@ import type { ColumnsType } from 'antd/es/table'
 import dayjs, { Dayjs } from 'dayjs'
 import api from '../../api/request'
 import { dbLabel } from '../../utils/db'
-import { sourceMatchesKeyword, sourceSearchText } from '../../utils/keywordMatch'
+import { domainMatchesKeyword } from '../../utils/keywordMatch'
+import SourceOptionList from './SourceOptionList'
 import { formatSqlContent } from '../../utils/formatSql'
 import {
   filterDbsByDomain,
@@ -203,7 +204,7 @@ export default function DdlOrder() {
 
   const matchedDataSources = useMemo(() => {
     if (!dsSearch.trim()) return dataSourceOptions
-    return dataSourceOptions.filter((s) => sourceMatchesKeyword(s, dsSearch))
+    return dataSourceOptions.filter((s) => domainMatchesKeyword(s, dsSearch))
   }, [dataSourceOptions, dsSearch])
 
   const selectedDsKeys = useMemo(() => new Set(form.data_source_ids || []), [form.data_source_ids])
@@ -349,6 +350,12 @@ export default function DdlOrder() {
       else next.add(k)
     }
     void onDataSourcesChange([...next])
+  }
+
+  function toggleDataSource(key: string) {
+    const cur = formRef.current.data_source_ids || []
+    if (cur.includes(key)) void onDataSourcesChange(cur.filter((id) => id !== key))
+    else void onDataSourcesChange([...cur, key])
   }
 
   async function onDatabaseChange(v: string) {
@@ -879,7 +886,7 @@ export default function DdlOrder() {
                 onChange={(v) => onDataSourcesChange(v as string[])}
                 popupClassName="ds-select-dropdown"
                 menuItemSelectedIcon={null}
-                dropdownRender={(menu) => (
+                dropdownRender={() => (
                   <div className="ds-select-dropdown-panel">
                     <div
                       className="ds-select-dropdown-filter"
@@ -894,7 +901,7 @@ export default function DdlOrder() {
                         ref={dsFilterInputRef}
                         allowClear
                         value={dsSearch}
-                        placeholder="输入关键字过滤域名或实例名"
+                        placeholder="输入关键字过滤域名"
                         onChange={(e) => setDsSearch(e.target.value)}
                         onMouseDown={(e) => e.stopPropagation()}
                         onClick={(e) => e.stopPropagation()}
@@ -927,24 +934,13 @@ export default function DdlOrder() {
                         反选
                       </Button>
                     </div>
-                    {menu}
+                    <SourceOptionList sources={matchedDataSources} selected={selectedDsKeys} onToggle={toggleDataSource} />
                   </div>
                 )}
-                options={matchedDataSources.map((s) => ({
+                options={dataSourceOptions.map((s) => ({
                   value: s.key,
                   label: sourcePrimaryLabel(s),
-                  optlabel: sourcePrimaryLabel(s),
-                  search: sourceSearchText(s),
                 }))}
-                optionRender={(opt) => {
-                  const value = String(opt.value ?? '')
-                  return (
-                    <div className="ds-opt">
-                      <Checkbox className="ds-opt-check" checked={selectedDsKeys.has(value)} />
-                      <span className="ds-opt-main">{(opt.data as any).optlabel}</span>
-                    </div>
-                  )
-                }}
               />
             </Form.Item>
 

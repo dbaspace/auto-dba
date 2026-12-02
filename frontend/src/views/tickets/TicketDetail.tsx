@@ -293,6 +293,27 @@ function DmlSourceInfo({ value }: { value: any }) {
   )
 }
 
+function DatabaseTextBlock({ value }: { value: string }) {
+  const text = String(value || '-')
+  const groups = text.split('；').map((part) => part.trim()).filter(Boolean)
+  const long = groups.length > 1 || text.length > 120
+  const [open, setOpen] = useState(false)
+  const shown = !long || open ? text : groups.length > 1 ? groups[0] : `${text.slice(0, 120)}…`
+  const rest = groups.length > 1 ? groups.length - 1 : 0
+  return (
+    <div>
+      <Tag color="blue" style={{ whiteSpace: 'normal', height: 'auto' }}>{shown}</Tag>
+      {long ? (
+        <div>
+          <Button type="link" size="small" style={{ padding: 0, height: 'auto' }} onClick={() => setOpen((v) => !v)}>
+            {open ? '收起' : rest > 0 ? `展开其余 ${rest} 个` : '展开'}
+          </Button>
+        </div>
+      ) : null}
+    </div>
+  )
+}
+
 function DDLSourceList({ sources }: { sources: string[] }) {
   const [open, setOpen] = useState(false)
   const fold = sources.length > 2
@@ -2141,7 +2162,7 @@ export default function TicketDetail() {
                   {f.kind === 'type-tag' ? (
                     <Tag color="processing">{f.value}</Tag>
                   ) : f.kind === 'db-tag' ? (
-                    <Tag color="blue">{f.value}</Tag>
+                    <DatabaseTextBlock value={String(f.value || '')} />
                   ) : f.kind === 'sql' ? (
                     <div>
                       {sqlStatementCount > 0 ? (
