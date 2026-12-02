@@ -60,27 +60,29 @@ type ticketCheckReq struct {
 }
 
 type ticketSubmitReq struct {
-	InstanceID    string   `json:"instance_id"`
-	Domain        string   `json:"domain"`
-	DBName        string   `json:"db_name"`
-	DatabaseID    string   `json:"database_id"`
-	Type          string   `json:"type"`
-	SQLContent    string   `json:"sql_content"`
-	Description   string   `json:"description"`
-	DBType        string   `json:"db_type"`
-	Username      string   `json:"username"`    // DCL 目标账号
-	Permissions   []string `json:"permissions"` // DCL: r/c/u/d
-	AssignedTo    string   `json:"assigned_to"`
-	AssignedToA   string   `json:"AssignedTo"`
-	Reviewer      string   `json:"reviewer"`
-	Approver      string   `json:"approver"`
-	NeedRollback  string   `json:"need_rollback"`
-	ScheduledAt   string   `json:"scheduled_at"`
-	NeedSensitive bool     `json:"need_sensitive_data"`
-	EncryptExport bool     `json:"encrypt_export"`
-	DBAAssigned   string   `json:"dba_assigned_to"`
-	SecAssigned   string   `json:"security_assigned_to"`
-	RowCount      int      `json:"row_count"`
+	InstanceID        string   `json:"instance_id"`
+	Domain            string   `json:"domain"`
+	DBName            string   `json:"db_name"`
+	DatabaseID        string   `json:"database_id"`
+	Type              string   `json:"type"`
+	SQLContent        string   `json:"sql_content"`
+	Description       string   `json:"description"`
+	DBType            string   `json:"db_type"`
+	Username          string   `json:"username"`    // DCL 目标账号
+	Permissions       []string `json:"permissions"` // DCL: r/c/u/d
+	AssignedTo        string   `json:"assigned_to"`
+	AssignedToA       string   `json:"AssignedTo"`
+	Reviewer          string   `json:"reviewer"`
+	Approver          string   `json:"approver"`
+	NeedRollback      string   `json:"need_rollback"`
+	ScheduledAt       string   `json:"scheduled_at"`
+	NeedSensitive     bool     `json:"need_sensitive_data"`
+	EncryptExport     bool     `json:"encrypt_export"`
+	DBAAssigned       string   `json:"dba_assigned_to"`
+	SecAssigned       string   `json:"security_assigned_to"`
+	RowCount          int      `json:"row_count"`
+	ApprovalAssignees []string `json:"approval_assignees"`
+	SensitiveColumns  []string `json:"sensitive_columns"`
 }
 
 func (r ticketSubmitReq) reviewer() string {
@@ -316,10 +318,12 @@ func (h *TicketHandler) ListDBTypes(c *gin.Context) {
 }
 
 func (h *TicketHandler) GetTargets(c *gin.Context) {
-	list, err := h.Store.ListInstancesInTenant(effectiveListTenantID(h.Store, c), c.Query("db_type"), c.Query("q"))
-	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"message": err.Error()})
+	list, err := h.Store.ListInstancesPageContext(c.Request.Context(), effectiveListTenantID(h.Store, c), c.Query("db_type"), c.Query("q"))
+	if writeListErr(c, err) {
 		return
+	}
+	for i := range list {
+		redactInstance(&list[i])
 	}
 	c.JSON(http.StatusOK, gin.H{"data": list})
 }
@@ -394,6 +398,35 @@ func (h *TicketHandler) GetTargetApprovers(c *gin.Context) {
 	}
 	instID := strings.TrimSpace(c.Query("instance_id"))
 	dbName := strings.TrimSpace(c.Query("db_name"))
+	issueType := strings.ToLower(strings.TrimSpace(c.Query("issue_type")))
+	if store.IssueTypeUsesApproverTemplate(issueType) {
+		preview, err := h.previewApproverFlow(instID, dbName, issueType)
+		if err != nil {
+			c.JSON(http.StatusInternalServerError, gin.H{"message": err.Error()})
+			return
+		}
+		if preview != nil && preview.TemplateID != "" {
+			type item struct {
+				Type string `json:"type"`
+				Name string `json:"name"`
+			}
+			out := make([]item, 0)
+			if len(preview.Stages) > 0 {
+				for _, name := range preview.Stages[0].Approvers {
+					out = append(out, item{Type: "user", Name: name})
+				}
+			}
+			c.JSON(http.StatusOK, gin.H{
+				"data":               out,
+				"resource_tenant_id": preview.ResourceTid,
+				"template_id":        preview.TemplateID,
+				"template_name":      preview.TemplateName,
+				"stages":             preview.Stages,
+				"message":            preview.Message,
+			})
+			return
+		}
+	}
 	list := h.resolveApprovers(instID, dbName)
 	configured := len(list) > 0
 	resourceTid := h.resourceTenantIDForTarget(instID, dbName)
@@ -498,6 +531,10 @@ func (h *TicketHandler) CheckSQL(c *gin.Context) {
 		sources = []ddlCheckSource{{InstanceID: req.InstanceID, Domain: req.Domain}}
 	}
 	res = h.confirmStarRocksDDLTables(res, req.Type, req.DBType, req.SQLContent, req.DBName, req.InstanceID, skipSchema, sources)
+	res = h.confirmPostgresDDLTables(c.Request.Context(), res, req.Type, req.DBType, req.SQLContent, req.DBName, req.InstanceID, skipSchema, sources)
+	if c.Request.Context().Err() != nil {
+		return
+	}
 	c.JSON(http.StatusOK, res)
 }
 
@@ -867,22 +904,56 @@ func (h *TicketHandler) Submit(c *gin.Context) {
 	if resourceTid == "" {
 		resourceTid = middleware.TenantID(c)
 	}
-	reviewer, err := resolveTenantAssignee(h.Store, resourceTid, req.reviewer())
-	if err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"message": err.Error()})
-		return
-	}
-	if req.Type == store.IssueTypeDML {
-		targets, _ := h.dmlTargetsForIssue(&store.Issue{
-			IssueType: req.Type, InstanceID: req.InstanceID, Domain: req.Domain, DBName: req.DBName, NeedRollback: req.NeedRollback,
-		})
-		if msg := h.reviewerCoversTargets(reviewer, targets); msg != "" {
+	var reviewer string
+	var approvalFlow string
+	if store.IssueTypeUsesApproverTemplate(req.Type) {
+		targets, msg := h.approverTargetsFromSubmit(req)
+		if msg != "" {
 			c.JSON(http.StatusBadRequest, gin.H{"message": msg})
 			return
 		}
-	} else if msg := h.reviewerCoversInstances(reviewer, req.DBName, submitInstanceIDs(req), req.NeedRollback); msg != "" {
-		c.JSON(http.StatusBadRequest, gin.H{"message": msg})
-		return
+		picks := req.ApprovalAssignees
+		if len(picks) == 0 && strings.TrimSpace(req.reviewer()) != "" {
+			picks = []string{req.reviewer()}
+		}
+		var extra *dqlStageExtra
+		if req.Type == store.IssueTypeDQL {
+			extra = &dqlStageExtra{Over: req.RowCount > dqlPlainApprovalRows, Plain: req.NeedSensitive && !req.EncryptExport}
+		}
+		flow, msg := h.buildSubmitApprovalFlow(req.Type, targets, picks, extra)
+		if msg != "" {
+			c.JSON(http.StatusBadRequest, gin.H{"message": msg})
+			return
+		}
+		if flow != nil {
+			raw, err := store.EncodeApprovalFlow(flow)
+			if err != nil {
+				c.JSON(http.StatusInternalServerError, gin.H{"message": err.Error()})
+				return
+			}
+			reviewer = flow.Stages[0].Assignee
+			approvalFlow = raw
+		}
+	}
+	if approvalFlow == "" {
+		var err error
+		reviewer, err = resolveTenantAssignee(h.Store, resourceTid, req.reviewer())
+		if err != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"message": err.Error()})
+			return
+		}
+		if req.Type == store.IssueTypeDML {
+			targets, _ := h.dmlTargetsForIssue(&store.Issue{
+				IssueType: req.Type, InstanceID: req.InstanceID, Domain: req.Domain, DBName: req.DBName, NeedRollback: req.NeedRollback,
+			})
+			if msg := h.reviewerCoversTargets(reviewer, targets); msg != "" {
+				c.JSON(http.StatusBadRequest, gin.H{"message": msg})
+				return
+			}
+		} else if msg := h.reviewerCoversInstances(reviewer, req.DBName, submitInstanceIDs(req), req.NeedRollback); msg != "" {
+			c.JSON(http.StatusBadRequest, gin.H{"message": msg})
+			return
+		}
 	}
 	skipSchema := req.Type == store.IssueTypeDDL && ddlShardSkipSchema(req.NeedRollback)
 	var res sqlcheck.Result
@@ -897,6 +968,10 @@ func (h *TicketHandler) Submit(c *gin.Context) {
 		res = h.checkTicketSQL(req.SQLContent, req.Type, req.DBType, req.InstanceID, req.DBName, skipSchema, req.Domain)
 	}
 	res = h.confirmStarRocksDDLTables(res, req.Type, req.DBType, req.SQLContent, req.DBName, req.InstanceID, skipSchema, ddlSourcesFromRollback(req.NeedRollback, req.InstanceID, req.Domain))
+	res = h.confirmPostgresDDLTables(c.Request.Context(), res, req.Type, req.DBType, req.SQLContent, req.DBName, req.InstanceID, skipSchema, ddlSourcesFromRollback(req.NeedRollback, req.InstanceID, req.Domain))
+	if c.Request.Context().Err() != nil {
+		return
+	}
 	if !res.OK {
 		c.JSON(http.StatusBadRequest, gin.H{"message": "SQL 校验未通过", "details": res})
 		return
@@ -982,6 +1057,7 @@ func (h *TicketHandler) Submit(c *gin.Context) {
 		Status:       store.StatusPending,
 		Submitter:    username,
 		AssignedTo:   reviewer,
+		ApprovalFlow: approvalFlow,
 		NeedRollback: req.NeedRollback,
 		ScheduledAt:  req.ScheduledAt,
 	}
@@ -1027,7 +1103,22 @@ func (h *TicketHandler) prepareDQLSubmit(c *gin.Context, req *ticketSubmitReq) e
 	req.DatabaseID = rec.ID
 	req.InstanceID = rec.InstanceID
 	req.DBName = rec.DBName
-	hit := h.dqlExportHitsSensitive(c, rec, req.SQLContent)
+	if h.databaseHasApproverTemplate(rec.InstanceID, rec.DBName, store.IssueTypeDQL) {
+		hit, cols := h.dqlExportHitsSensitive(c, rec, req.SQLContent)
+		req.SensitiveColumns = cols
+		req.RowCount = limit
+		req.DBAAssigned = ""
+		req.SecAssigned = ""
+		if hit && req.EncryptExport {
+			req.NeedSensitive = false
+		} else if hit {
+			req.NeedSensitive = true
+			req.EncryptExport = false
+		}
+		return nil
+	}
+	hit, cols := h.dqlExportHitsSensitive(c, rec, req.SQLContent)
+	req.SensitiveColumns = cols
 	encrypt, needSensitive, err := decideDQLSensitiveExport(limit, hit, req.EncryptExport, req.DBAAssigned, req.SecAssigned)
 	if err != nil {
 		return err
@@ -1049,17 +1140,17 @@ func (h *TicketHandler) prepareDQLSubmit(c *gin.Context, req *ticketSubmitReq) e
 
 // dqlExportHitsSensitive 用脱敏配置判断本次导出是否会带出敏感列。
 // select * 会先查表字段；查不到时按命中处理。
-func (h *TicketHandler) dqlExportHitsSensitive(c *gin.Context, rec *store.Database, sql string) bool {
+func (h *TicketHandler) dqlExportHitsSensitive(c *gin.Context, rec *store.Database, sql string) (bool, []string) {
 	if h == nil || h.Store == nil {
-		return false
+		return false, nil
 	}
 	raw, err := h.Store.GetGlobalArg(ArgQueryDataMaskColumns)
 	if err != nil || strings.TrimSpace(raw) == "" {
-		return false
+		return false, nil
 	}
 	cfg := loadQueryMask(raw)
 	if !cfg.Enabled || len(cfg.Columns) == 0 {
-		return false
+		return false, nil
 	}
 	names, uncertain := colmask.MatchExport(sql, nil, cfg.Columns)
 	if uncertain {
@@ -1067,7 +1158,10 @@ func (h *TicketHandler) dqlExportHitsSensitive(c *gin.Context, rec *store.Databa
 			names, uncertain = colmask.MatchExport(sql, cols, cfg.Columns)
 		}
 	}
-	return uncertain || len(names) > 0
+	if uncertain {
+		return true, nil
+	}
+	return len(names) > 0, names
 }
 
 func (h *TicketHandler) dqlExportColumnNames(c *gin.Context, rec *store.Database, sql string) (cols []string, ok bool) {
@@ -1294,8 +1388,42 @@ func (h *TicketHandler) Approve(c *gin.Context) {
 		return
 	}
 	h.recordProxyApproval(c, it, user, "approved")
-	// DQL 多级审批：指定审批人 → DBA → 安全，全部通过后才 approved
-	if it.IssueType == store.IssueTypeDQL {
+	if flow := store.ParseApprovalFlow(it.ApprovalFlow); flow != nil {
+		advanced, passed, nextTitle, nextAssignee, aerr := advanceApprovalFlow(flow, user)
+		if aerr != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"message": aerr.Error()})
+			return
+		}
+		raw, encErr := store.EncodeApprovalFlow(flow)
+		if encErr != nil {
+			c.JSON(http.StatusInternalServerError, gin.H{"message": encErr.Error()})
+			return
+		}
+		it.ApprovalFlow = raw
+		line := approvalFlowHistoryLine(passed + "已通过 by=" + user)
+		if advanced {
+			it.AssignedTo = nextAssignee
+			line = approvalFlowHistoryLine(fmt.Sprintf("%s已通过 by=%s next=%s(%s)", passed, user, nextTitle, nextAssignee))
+			hist := store.AppendAssigneeTransferHistory(it.AssigneeTransferHistory, line)
+			if err := h.Store.UpdateIssueApprovalFlow(it.ID, it.AssignedTo, hist, it.ApprovalFlow); err != nil {
+				c.JSON(http.StatusInternalServerError, gin.H{"message": err.Error()})
+				return
+			}
+			it.AssigneeTransferHistory = hist
+			NotifyIssueStageAdvancedAsync(h.Store, h.Secret, it, passed, nextTitle)
+			c.JSON(http.StatusOK, gin.H{
+				"data":    it,
+				"message": fmt.Sprintf("%s已通过，等待%s（%s）", passed, nextTitle, nextAssignee),
+			})
+			return
+		}
+		hist := store.AppendAssigneeTransferHistory(it.AssigneeTransferHistory, line)
+		if err := h.Store.UpdateIssueApprovalFlow(it.ID, it.AssignedTo, hist, it.ApprovalFlow); err != nil {
+			c.JSON(http.StatusInternalServerError, gin.H{"message": err.Error()})
+			return
+		}
+		it.AssigneeTransferHistory = hist
+	} else if it.IssueType == store.IssueTypeDQL {
 		exBefore, _ := parseDQLApprovalExtra(it.NeedRollback)
 		if exBefore != nil {
 			exBefore.normalizePhase(it.AssignedTo, it.Status)
@@ -1418,7 +1546,22 @@ func (h *TicketHandler) Reject(c *gin.Context) {
 		return
 	}
 	h.recordProxyApproval(c, it, user, "rejected")
-	if it.IssueType == store.IssueTypeDQL {
+	if flow := store.ParseApprovalFlow(it.ApprovalFlow); flow != nil {
+		title := markApprovalFlowRejected(flow, user)
+		raw, encErr := store.EncodeApprovalFlow(flow)
+		if encErr != nil {
+			c.JSON(http.StatusInternalServerError, gin.H{"message": encErr.Error()})
+			return
+		}
+		it.ApprovalFlow = raw
+		line := approvalFlowHistoryLine("驳回 " + title + " by=" + user)
+		hist := store.AppendAssigneeTransferHistory(it.AssigneeTransferHistory, line)
+		if err := h.Store.UpdateIssueApprovalFlow(it.ID, it.AssignedTo, hist, it.ApprovalFlow); err != nil {
+			c.JSON(http.StatusInternalServerError, gin.H{"message": err.Error()})
+			return
+		}
+		it.AssigneeTransferHistory = hist
+	} else if it.IssueType == store.IssueTypeDQL {
 		if err := markDQLRejected(it, user); err != nil {
 			c.JSON(http.StatusBadRequest, gin.H{"message": err.Error()})
 			return
@@ -1434,6 +1577,9 @@ func (h *TicketHandler) Reject(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, gin.H{"message": err.Error()})
 		return
 	}
+	it.Status = store.StatusRejected
+	it.RejectReason = req.Reason
+	NotifyIssueRejectedAsync(h.Store, h.Secret, it, rejectedNoticeStage(it), req.Reason)
 	_ = h.syncArchiveAfterIssue(it, store.StatusRejected)
 	_ = h.syncFlashbackAfterIssue(c.Request.Context(), it, store.StatusRejected)
 	_ = h.syncCDCAfterIssue(it, store.StatusRejected)
@@ -1477,6 +1623,15 @@ func (h *TicketHandler) TransferAssignee(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"message": errMsg})
 		return
 	}
+	if flow := store.ParseApprovalFlow(it.ApprovalFlow); flow != nil {
+		_, _ = flowTransfer(flow, newAssignee)
+		raw, encErr := store.EncodeApprovalFlow(flow)
+		if encErr != nil {
+			c.JSON(http.StatusInternalServerError, gin.H{"message": encErr.Error()})
+			return
+		}
+		it.ApprovalFlow = raw
+	}
 	hist := store.AppendAssigneeTransferHistory(
 		it.AssigneeTransferHistory,
 		store.FormatAssigneeTransferLine(it.AssignedTo, newAssignee, user),
@@ -1486,7 +1641,12 @@ func (h *TicketHandler) TransferAssignee(c *gin.Context) {
 		return
 	}
 	it.AssignedTo = newAssignee
-	if it.IssueType == store.IssueTypeDQL && strings.TrimSpace(it.NeedRollback) != "" {
+	if strings.TrimSpace(it.ApprovalFlow) != "" {
+		if err := h.Store.UpdateIssueApprovalFlow(it.ID, newAssignee, hist, it.ApprovalFlow); err != nil {
+			c.JSON(http.StatusInternalServerError, gin.H{"message": err.Error()})
+			return
+		}
+	} else if it.IssueType == store.IssueTypeDQL && strings.TrimSpace(it.NeedRollback) != "" {
 		if err := h.Store.UpdateIssueAssigneeAndRollback(it.ID, newAssignee, hist, it.NeedRollback); err != nil {
 			c.JSON(http.StatusInternalServerError, gin.H{"message": err.Error()})
 			return
@@ -1507,6 +1667,22 @@ func (h *TicketHandler) validateTransferAssignee(it *store.Issue, newAssignee st
 	}
 	if strings.EqualFold(strings.TrimSpace(it.Submitter), newAssignee) {
 		return "不能将审核人转给提交人本人"
+	}
+	if flow := store.ParseApprovalFlow(it.ApprovalFlow); flow != nil {
+		needMember, msg := flowTransfer(flow, newAssignee)
+		if msg != "" {
+			return msg
+		}
+		if needMember {
+			tid := strings.TrimSpace(it.TenantID)
+			if tid == "" {
+				tid = store.DefaultTenantID
+			}
+			if err := requireTenantMemberUsernames(h.Store, tid, []string{newAssignee}); err != nil {
+				return err.Error()
+			}
+		}
+		return ""
 	}
 	if it.IssueType == store.IssueTypeDQL {
 		if msg := h.validateDQLPhaseTransfer(it, newAssignee); msg != "" {
@@ -2616,7 +2792,10 @@ func (h *TicketHandler) actorCanApproveIssue(c *gin.Context, it *store.Issue) bo
 	if it.IssueType == store.IssueTypeDQL {
 		phase := store.DQLReviewPhase(it.NeedRollback, it.AssignedTo, it.Status)
 		if phase == "dba" || phase == "security" {
-			return h.Store.UserCanReviewDQLPhase(it, user)
+			if h.Store.UserCanReviewDQLPhase(it, user) {
+				return true
+			}
+			return priv || h.Store.IsGlobalApprover(user)
 		}
 	}
 	return h.Store.CanApproveIssue(it, user, priv)

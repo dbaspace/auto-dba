@@ -247,9 +247,17 @@ func (d *DB) Exec(query string, args ...any) (sql.Result, error) {
 }
 
 func (d *DB) Query(query string, args ...any) (*sql.Rows, error) {
+	return d.QueryContext(context.Background(), query, args...)
+}
+
+// QueryContext 在 ctx 取消时停止查询并归还连接。列表接口用它跟浏览器断开对齐。
+func (d *DB) QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	d.mu.RLock()
 	defer d.mu.RUnlock()
-	return d.db.Query(d.rewrite(query), args...)
+	return d.db.QueryContext(ctx, d.rewrite(query), args...)
 }
 
 // WithConn 借出一条连接，用完关闭。advisory lock 必须跟会话走，不能还回连接池。
@@ -303,9 +311,16 @@ func (d *DB) TryAdvisoryLock(ctx context.Context, key string) (func(), bool, err
 }
 
 func (d *DB) QueryRow(query string, args ...any) *sql.Row {
+	return d.QueryRowContext(context.Background(), query, args...)
+}
+
+func (d *DB) QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	d.mu.RLock()
 	defer d.mu.RUnlock()
-	return d.db.QueryRow(d.rewrite(query), args...)
+	return d.db.QueryRowContext(ctx, d.rewrite(query), args...)
 }
 
 func (d *DB) rewrite(q string) string {

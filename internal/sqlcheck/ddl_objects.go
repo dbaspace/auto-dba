@@ -217,11 +217,12 @@ func readIdent(s string) (ident, rest string, ok bool) {
 	if s == "" {
 		return "", s, false
 	}
-	if s[0] == '`' {
+	if s[0] == '`' || s[0] == '"' {
+		quote := s[0]
 		end := 1
 		for end < len(s) {
-			if s[end] == '`' {
-				if end+1 < len(s) && s[end+1] == '`' {
+			if s[end] == quote {
+				if end+1 < len(s) && s[end+1] == quote {
 					end += 2
 					continue
 				}
@@ -252,5 +253,125 @@ func unquoteIdent(s string) string {
 		s = s[1 : len(s)-1]
 		s = strings.ReplaceAll(s, "``", "`")
 	}
+	if len(s) >= 2 && s[0] == '"' && s[len(s)-1] == '"' {
+		s = s[1 : len(s)-1]
+		s = strings.ReplaceAll(s, `""`, `"`)
+	}
 	return strings.TrimSpace(s)
+}
+
+// PostgresDDLObjects 取出 PostgreSQL DDL 里要确认已经存在的表。
+// public.tbl 的 public 是 schema，不拿来和所选库名比较。
+// CREATE TABLE 不要求已存在；同一脚本里先建出的表，后面的语句也不算缺。
+func PostgresDDLObjects(sql string) []DDLObject {
+	created := map[string]struct{}{}
+	seen := map[string]struct{}{}
+	var tables []DDLObject
+	for _, stmt := range SplitSQL(sql) {
+		if statementIsCreateTable(stmt) {
+			if schema, table, ok := parseCreateTableName(stmt); ok {
+				created[objectKey(schemaOrPublic(schema), table, "")] = struct{}{}
+			}
+			continue
+		}
+		for _, obj := range postgresStatementObjects(stmt) {
+			if obj.Table == "" {
+				continue
+			}
+			obj.Schema = schemaOrPublic(obj.Schema)
+			key := objectKey(obj.Schema, obj.Table, "")
+			if _, ok := created[key]; ok {
+				continue
+			}
+			if _, ok := seen[key]; ok {
+				continue
+			}
+			seen[key] = struct{}{}
+			tables = append(tables, obj)
+		}
+	}
+	return tables
+}
+
+func schemaOrPublic(schema string) string {
+	schema = strings.TrimSpace(schema)
+	if schema == "" {
+		return "public"
+	}
+	return schema
+}
+
+func postgresStatementObjects(stmt string) []DDLObject {
+	if schema, table, ok := parseAlterTableName(stmt); ok {
+		return []DDLObject{{Schema: schema, Table: table}}
+	}
+	if objs, ok := parseDropTables(stmt); ok {
+		return objs
+	}
+	if schema, table, ok := parseTruncateTable(stmt); ok {
+		return []DDLObject{{Schema: schema, Table: table}}
+	}
+	if schema, table, ok := parseCommentRelation(stmt); ok {
+		return []DDLObject{{Schema: schema, Table: table}}
+	}
+	if schema, table, ok := parseTriggerTable(stmt); ok {
+		return []DDLObject{{Schema: schema, Table: table}}
+	}
+	return nil
+}
+
+func parseCommentRelation(stmt string) (schema, table string, ok bool) {
+	rest, ok := skipWords(stmt, "comment", "on")
+	if !ok {
+		return "", "", false
+	}
+	kind, rest, ok := readIdent(rest)
+	if !ok {
+		return "", "", false
+	}
+	switch strings.ToLower(kind) {
+	case "column":
+		schema, table, rest, ok = readQualifiedRest(rest)
+		if !ok {
+			return "", "", false
+		}
+		rest = strings.TrimSpace(rest)
+		if !strings.HasPrefix(rest, ".") {
+			return "", "", false
+		}
+		return schema, table, table != ""
+	case "table":
+		rest, _ = skipWords(rest, "only")
+		return readQualified(rest)
+	default:
+		return "", "", false
+	}
+}
+
+func parseTriggerTable(stmt string) (schema, table string, ok bool) {
+	rest, ok := skipWords(stmt, "create")
+	if !ok {
+		return "", "", false
+	}
+	rest, _ = skipWords(rest, "or", "replace")
+	rest, _ = skipWords(rest, "constraint")
+	rest, ok = skipWords(rest, "trigger")
+	if !ok {
+		return "", "", false
+	}
+	_, rest, ok = readIdent(rest)
+	if !ok {
+		return "", "", false
+	}
+	for strings.TrimSpace(rest) != "" {
+		if next, yes := skipWords(rest, "on"); yes {
+			return readQualified(next)
+		}
+		_, next, yes := readIdent(rest)
+		if !yes {
+			break
+		}
+		rest = next
+	}
+	return "", "", false
 }

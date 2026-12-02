@@ -1,6 +1,7 @@
 package handler
 
 import (
+	"context"
 	"errors"
 	"net/http"
 	"strings"
@@ -38,34 +39,38 @@ func (h *AccessDomainHandler) enrichTenants(list []store.AccessDomain) {
 	}
 }
 
-func (h *AccessDomainHandler) enrichInstanceNames(list []store.AccessDomain) {
-	instCache := map[string]*store.Instance{}
+func (h *AccessDomainHandler) enrichInstanceNames(ctx context.Context, list []store.AccessDomain) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	ids := make([]string, 0, len(list))
 	for i := range list {
-		iid := list[i].InstanceID
-		if iid == "" {
+		if id := strings.TrimSpace(list[i].InstanceID); id != "" {
+			ids = append(ids, id)
+		}
+	}
+	found, err := h.Store.ListInstanceLabelsContext(ctx, ids)
+	if err != nil {
+		return
+	}
+	for i := range list {
+		brief, ok := found[strings.TrimSpace(list[i].InstanceID)]
+		if !ok {
 			continue
 		}
-		inst := instCache[iid]
-		if inst == nil {
-			inst, _ = h.Store.GetInstance(iid)
-			if inst != nil {
-				instCache[iid] = inst
-			}
-		}
-		if inst != nil {
-			list[i].InstanceName = inst.Name
-			list[i].Port = inst.Port
-		}
+		list[i].InstanceName = brief.Name
+		list[i].Port = brief.Port
 	}
 }
 
-func (h *AccessDomainHandler) enrichList(list []store.AccessDomain) {
+func (h *AccessDomainHandler) enrichList(ctx context.Context, list []store.AccessDomain) {
 	h.enrichTenants(list)
-	h.enrichInstanceNames(list)
+	h.enrichInstanceNames(ctx, list)
 }
 
 // List GET /access-domains?db_type=&env_code=&q=
 func (h *AccessDomainHandler) List(c *gin.Context) {
+	ctx := c.Request.Context()
 	tid := middleware.TenantID(c)
 	dbType := c.Query("db_type")
 	envCode := c.Query("env_code")
@@ -73,18 +78,16 @@ func (h *AccessDomainHandler) List(c *gin.Context) {
 	var list []store.AccessDomain
 	var err error
 	if platformAdminAuditing(h.Store, c) {
-		list, err = h.Store.ListAccessDomains(dbType, envCode, q)
+		list, err = h.Store.ListAccessDomainsContext(ctx, dbType, envCode, q)
 	} else {
-		list, err = h.Store.ListAccessDomainsInTenant(tid, dbType, envCode, q)
+		list, err = h.Store.ListAccessDomainsInTenantContext(ctx, tid, dbType, envCode, q)
 	}
-	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"message": err.Error()})
+	if writeListErr(c, err) {
 		return
 	}
 	if !platformAdminAuditing(h.Store, c) {
-		extra, gerr := h.Store.ListGrantedAccessDomains(tid, middleware.UserID(c), dbType, envCode, q)
-		if gerr != nil {
-			c.JSON(http.StatusInternalServerError, gin.H{"message": gerr.Error()})
+		extra, gerr := h.Store.ListGrantedAccessDomainsContext(ctx, tid, middleware.UserID(c), dbType, envCode, q)
+		if writeListErr(c, gerr) {
 			return
 		}
 		seen := map[string]struct{}{}
@@ -98,7 +101,7 @@ func (h *AccessDomainHandler) List(c *gin.Context) {
 			list = append(list, it)
 		}
 	}
-	h.enrichList(list)
+	h.enrichList(ctx, list)
 	c.JSON(http.StatusOK, gin.H{"data": list, "audit_scope": platformAdminAuditing(h.Store, c)})
 }
 
@@ -150,7 +153,7 @@ func (h *AccessDomainHandler) UpdateApprovers(c *gin.Context) {
 	it, _ := h.Store.GetAccessDomain(id)
 	if it != nil {
 		list := []store.AccessDomain{*it}
-		h.enrichList(list)
+		h.enrichList(c.Request.Context(), list)
 		c.JSON(http.StatusOK, gin.H{"data": list[0], "ok": true})
 		return
 	}
@@ -265,7 +268,7 @@ func (h *AccessDomainHandler) AssignTenant(c *gin.Context) {
 	it, _ := h.Store.GetAccessDomain(id)
 	if it != nil {
 		list := []store.AccessDomain{*it}
-		h.enrichList(list)
+		h.enrichList(c.Request.Context(), list)
 		c.JSON(http.StatusOK, gin.H{"data": list[0], "ok": true})
 		return
 	}

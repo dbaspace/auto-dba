@@ -22,6 +22,8 @@ import api from '../../api/request'
 import Auth from '../../components/Auth'
 import { Perm } from '../../hooks/usePermission'
 import { dbLabel } from '../../utils/db'
+import ApprovalFlowFields from '../tickets/ApprovalFlowFields'
+import { flowAssigneesReady, keptStageAssignees, mergeApproverHits, type FlowStage } from '../../utils/approvalFlow'
 import './flashback.css'
 
 const PREFILL_KEY = 'auto-dba-dml-prefill'
@@ -152,6 +154,10 @@ export default function Flashback() {
   const [listLoading, setListLoading] = useState(false)
   const [prechecking, setPrechecking] = useState(false)
   const [creating, setCreating] = useState(false)
+  const [flowStages, setFlowStages] = useState<FlowStage[]>([])
+  const [flowName, setFlowName] = useState('')
+  const [stageAssignees, setStageAssignees] = useState<string[]>([])
+  const [flowMessage, setFlowMessage] = useState('')
   const [precheck, setPrecheck] = useState<any>(null)
   const [keyword, setKeyword] = useState('')
   const [histStatus, setHistStatus] = useState('')
@@ -207,6 +213,33 @@ export default function Flashback() {
     () => databases.filter((d) => !d.instance_id || d.instance_id === form.instance_id),
     [databases, form.instance_id],
   )
+  useEffect(() => {
+    const id = form.instance_id
+    const db = form.db_name
+    if (!id || !db) {
+      setFlowStages([])
+      setFlowMessage('')
+      return
+    }
+    let cancelled = false
+    api.get('/tickets/target-approvers', {
+      params: { instance_id: id, db_name: db, issue_type: 'flashback' },
+      silent: true,
+    }).then(({ data }) => {
+      if (cancelled) return
+      const merged = mergeApproverHits([data])
+      setFlowStages(merged.active && !merged.mismatch ? merged.stages : [])
+      setFlowName(merged.templateName)
+      setFlowMessage(merged.message || merged.mismatch)
+      setStageAssignees((prev) => keptStageAssignees(prev, merged.stages))
+    }).catch(() => {
+      if (!cancelled) setFlowStages([])
+    })
+    return () => {
+      cancelled = true
+    }
+  }, [form.instance_id, form.db_name])
+
   const reviewerOptions = useMemo(() => {
     const set = new Set<string>()
     for (const a of currentInst?.approvers || []) if (a) set.add(a)
@@ -355,9 +388,10 @@ export default function Flashback() {
       sql_type: (f.sql_types || []).join(','),
       sql_types: f.sql_types,
       output_kind: f.output_kind,
-      reviewer: f.reviewer,
-      approver: f.reviewer,
-      assigned_to: f.reviewer,
+      reviewer: flowStages.length ? stageAssignees[0] || '' : f.reviewer,
+      approver: flowStages.length ? stageAssignees[0] || '' : f.reviewer,
+      assigned_to: flowStages.length ? stageAssignees[0] || '' : f.reviewer,
+      approval_assignees: flowStages.length ? stageAssignees : undefined,
       start_file: f.start_file,
       start_pos: Number(f.start_pos || 0),
       stop_file: f.stop_file,
@@ -446,8 +480,8 @@ export default function Flashback() {
       message.warning('请设置起始时间')
       return
     }
-    if (!f.reviewer) {
-      message.warning('请选择审核人')
+    if (flowStages.length ? !flowAssigneesReady(flowStages, stageAssignees) : !f.reviewer) {
+      message.warning(flowMessage || '请选择审核人')
       return
     }
     setPrechecking(true)
@@ -467,16 +501,16 @@ export default function Flashback() {
   }
 
   function goConfirm() {
-    if (!formRef.current.reviewer) {
-      message.warning('请先选择审核人')
+    if (flowStages.length ? !flowAssigneesReady(flowStages, stageAssignees) : !formRef.current.reviewer) {
+      message.warning(flowMessage || '请先选择审核人')
       return
     }
     setWizardStep(3)
   }
 
   async function create() {
-    if (!formRef.current.reviewer) {
-      message.warning('请先选择审核人')
+    if (flowStages.length ? !flowAssigneesReady(flowStages, stageAssignees) : !formRef.current.reviewer) {
+      message.warning(flowMessage || '请先选择审核人')
       return
     }
     setCreating(true)
@@ -1139,6 +1173,18 @@ ALTER TABLE schema.table REPLICA IDENTITY DEFAULT;`}</pre>
                       ))}
                     </div>
                   </Form.Item>
+                  {flowStages.length ? (
+                    <Form.Item label="审批流程" required extra={flowMessage || undefined}>
+                      <ApprovalFlowFields
+                        stages={flowStages}
+                        templateName={flowName}
+                        assignees={stageAssignees}
+                        onChange={(index, value) =>
+                          setStageAssignees((list) => list.map((item, i) => (i === index ? value : item)))
+                        }
+                      />
+                    </Form.Item>
+                  ) : (
                   <Form.Item label="审核人" required>
                     <Select
                       mode="tags"
@@ -1151,6 +1197,7 @@ ALTER TABLE schema.table REPLICA IDENTITY DEFAULT;`}</pre>
                       options={reviewerOptions.map((a) => ({ label: a, value: a }))}
                     />
                   </Form.Item>
+                  )}
                   <Collapse
                     items={[
                       {
@@ -1247,7 +1294,7 @@ ALTER TABLE schema.table REPLICA IDENTITY DEFAULT;`}</pre>
               <div className="actions">
                 <Button onClick={() => setWizardStep(2)}>返回预检查</Button>
                 <Auth urn={Perm.flashback.edit}>
-                  <Button type="primary" loading={creating} disabled={!form.reviewer} onClick={create}>
+                  <Button type="primary" loading={creating} disabled={flowStages.length ? !flowAssigneesReady(flowStages, stageAssignees) : !form.reviewer} onClick={create}>
                     提交审批
                   </Button>
                 </Auth>

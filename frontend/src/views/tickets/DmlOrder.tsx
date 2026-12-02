@@ -20,6 +20,8 @@ import api from '../../api/request'
 import { dbLabel } from '../../utils/db'
 import { domainMatchesKeyword, keywordIncludes } from '../../utils/keywordMatch'
 import SourceOptionList from './SourceOptionList'
+import ApprovalFlowFields from './ApprovalFlowFields'
+import { flowAssigneesReady, keptStageAssignees, mergeApproverHits, type FlowStage } from '../../utils/approvalFlow'
 import { deselectMatchedKeys, invertMatchedKeys, matchedCheckState, selectMatchedKeys } from '../../utils/matchedSelection'
 import {
   approverPairs,
@@ -259,6 +261,10 @@ export default function DmlOrder() {
   const [dbRecords, setDbRecords] = useState<any[]>([])
   const dbRecordsRef = useRef<any[]>([])
   const [approvers, setApprovers] = useState<string[]>([])
+  const [flowStages, setFlowStages] = useState<FlowStage[]>([])
+  const [flowName, setFlowName] = useState('')
+  const [stageAssignees, setStageAssignees] = useState<string[]>([])
+  const [flowMismatch, setFlowMismatch] = useState('')
   const [checkRows, setCheckRows] = useState<CheckRow[]>([])
   const [statementCount, setStatementCount] = useState(0)
   const [lastCheckFp, setLastCheckFp] = useState<string | null>(null)
@@ -364,14 +370,18 @@ export default function DmlOrder() {
 
   const checkHasError = checkRows.some((r) => String(r.error_level || '').toUpperCase() === 'ERROR')
   const fingerprintMatches = lastCheckFp != null && lastCheckFp === checkFp
-  const submitAllowed = fingerprintMatches && !checkHasError
+  const flowBlocked =
+    Boolean(flowMismatch) || (flowStages.length > 0 && !flowAssigneesReady(flowStages, stageAssignees))
+  const submitAllowed = fingerprintMatches && !checkHasError && !flowBlocked
 
   const submitDisabledReason = useMemo(() => {
+    if (flowMismatch) return flowMismatch
+    if (flowStages.length > 0 && !flowAssigneesReady(flowStages, stageAssignees)) return '请为每一级选择审核人'
     if (lastCheckFp == null) return '请先点击「SQL检测」'
     if (!fingerprintMatches) return 'SQL 或表单与上次检测不一致，请重新检测后再提交'
     if (checkHasError) return 'SQL 检测存在错误，请修复后再提交'
     return ''
-  }, [lastCheckFp, fingerprintMatches, checkHasError])
+  }, [lastCheckFp, fingerprintMatches, checkHasError, flowMismatch, flowStages, stageAssignees])
 
   const dsPlaceholder = !form.env
     ? '请先选择环境'
@@ -544,21 +554,31 @@ export default function DmlOrder() {
     const pairs = approverPairs(records ?? dbRecordsRef.current, sourcesFromKeys(keys), dbNames)
     if (!pairs.length) {
       setApprovers([])
+      setFlowStages([])
+      setFlowMismatch('')
       return
     }
     setReviewerLoading(true)
     try {
-      const lists = await Promise.all(
+      const hits = await Promise.all(
         pairs.map(async (pair) => {
           const { data } = await api.get('/tickets/target-approvers', {
-            params: { instance_id: pair.instance_id, db_name: pair.db_name },
+            params: { instance_id: pair.instance_id, db_name: pair.db_name, issue_type: 'dml' },
           })
           const names = (data.data || []).map((item: any) => item.name || item).filter(Boolean) as string[]
           const hint = String(data.message || '').trim()
-          if (!names.length && hint && pairs.length === 1) message.warning(hint)
-          return names
+          if (!names.length && hint && pairs.length === 1 && !data.template_id) message.warning(hint)
+          return { names, raw: data }
         }),
       )
+      const merged = mergeApproverHits(hits.map((item) => item.raw))
+      setFlowMismatch(merged.mismatch)
+      setFlowStages(merged.active && !merged.mismatch ? merged.stages : [])
+      setFlowName(merged.templateName)
+      setStageAssignees((prev) => keptStageAssignees(prev, merged.stages))
+      if (merged.mismatch) message.warning(merged.mismatch)
+      else if (merged.message) message.warning(merged.message)
+      const lists = hits.map((item) => item.names)
       const uniq = unionApproverNames(lists)
       setApprovers(uniq)
       const cur = formRef.current
@@ -732,7 +752,8 @@ export default function DmlOrder() {
         db_name: rec.db_name,
         sql_content: sql,
         description: f.description,
-        assigned_to: f.assigned_to,
+        assigned_to: flowStages.length ? stageAssignees[0] || '' : f.assigned_to,
+        approval_assignees: flowStages.length ? stageAssignees : undefined,
         scheduled_at: f.scheduled_at || '',
         need_rollback: JSON.stringify({
           env: f.env,
@@ -1025,6 +1046,20 @@ export default function DmlOrder() {
               />
             </Form.Item>
 
+            {flowStages.length ? (
+              <Form.Item label="审批流程">
+                <ApprovalFlowFields
+                  stages={flowStages}
+                  templateName={flowName}
+                  assignees={stageAssignees}
+                  loading={reviewerLoading}
+                  disabled={!form.db_names.length || !form.data_source_ids.length}
+                  onChange={(index, value) =>
+                    setStageAssignees((list) => list.map((item, i) => (i === index ? value : item)))
+                  }
+                />
+              </Form.Item>
+            ) : (
             <Form.Item
               label={
                 <span>
@@ -1037,7 +1072,7 @@ export default function DmlOrder() {
                 allowClear
                 disabled={!form.db_names.length || !form.data_source_ids.length}
                 loading={reviewerLoading}
-                placeholder={reviewerPlaceholder}
+                placeholder={flowMismatch || reviewerPlaceholder}
                 style={{ width: '100%' }}
                 optionFilterProp="label"
                 value={form.assigned_to || undefined}
@@ -1045,6 +1080,7 @@ export default function DmlOrder() {
                 options={approvers.map((a) => ({ value: a, label: a }))}
               />
             </Form.Item>
+            )}
 
             <Form.Item label="描述" name="description" rules={[{ required: true, message: '请输入描述' }]}>
               <Input

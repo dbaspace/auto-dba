@@ -82,51 +82,55 @@ type Environment struct {
 }
 
 type Instance struct {
-	ID              string   `json:"id"`
-	TenantID        string   `json:"tenant_id,omitempty"`
-	TenantName      string   `json:"tenant_name,omitempty"`
-	Name            string   `json:"name"`
-	DomainName      string   `json:"domain_name"`
-	Domains         []string `json:"domains"`
-	Port            int      `json:"port"`
-	DBType          string   `json:"db_type"`
-	IDC             string   `json:"idc"`
-	RegionID        string   `json:"region_id,omitempty"`
-	EnvID           string   `json:"env_id,omitempty"`
-	Host            string   `json:"host"`
-	Username        string   `json:"username,omitempty"`
-	Password        string   `json:"password,omitempty"`
-	PasswordSet     bool     `json:"password_set,omitempty"`
-	Approvers       []string `json:"approvers"`
-	Tags            []string `json:"tags"`
-	CloudVendor     string   `json:"cloud_vendor,omitempty"`
-	CloudInstanceID string   `json:"cloud_instance_id,omitempty"`
-	CloudRegion     string   `json:"cloud_region,omitempty"`
-	CloudAccountID  string   `json:"cloud_account_id,omitempty"`
-	Visibility      string   `json:"visibility,omitempty"`
-	AccessUsers     []string `json:"access_users,omitempty"`
-	RoleIDs         []string `json:"role_ids,omitempty"`
-	Description     string   `json:"description,omitempty"`
-	CreatedAt       string   `json:"created_at"`
-	UpdatedAt       string   `json:"updated_at"`
+	ID                     string            `json:"id"`
+	TenantID               string            `json:"tenant_id,omitempty"`
+	TenantName             string            `json:"tenant_name,omitempty"`
+	Name                   string            `json:"name"`
+	DomainName             string            `json:"domain_name"`
+	Domains                []string          `json:"domains"`
+	Port                   int               `json:"port"`
+	DBType                 string            `json:"db_type"`
+	IDC                    string            `json:"idc"`
+	RegionID               string            `json:"region_id,omitempty"`
+	EnvID                  string            `json:"env_id,omitempty"`
+	Host                   string            `json:"host"`
+	Username               string            `json:"username,omitempty"`
+	Password               string            `json:"password,omitempty"`
+	PasswordSet            bool              `json:"password_set,omitempty"`
+	Approvers              []string          `json:"approvers"`
+	ApproverTemplateID     string            `json:"approver_template_id,omitempty"`
+	ApproverTemplateByType map[string]string `json:"approver_template_by_type,omitempty"`
+	Tags                   []string          `json:"tags"`
+	CloudVendor            string            `json:"cloud_vendor,omitempty"`
+	CloudInstanceID        string            `json:"cloud_instance_id,omitempty"`
+	CloudRegion            string            `json:"cloud_region,omitempty"`
+	CloudAccountID         string            `json:"cloud_account_id,omitempty"`
+	Visibility             string            `json:"visibility,omitempty"`
+	AccessUsers            []string          `json:"access_users,omitempty"`
+	RoleIDs                []string          `json:"role_ids,omitempty"`
+	Description            string            `json:"description,omitempty"`
+	CreatedAt              string            `json:"created_at"`
+	UpdatedAt              string            `json:"updated_at"`
 }
 
 type Database struct {
-	ID              string   `json:"id"`
-	TenantID        string   `json:"tenant_id,omitempty"`
-	TenantName      string   `json:"tenant_name,omitempty"`
-	InstanceID      string   `json:"instance_id"`
-	InstanceName    string   `json:"instance_name,omitempty"`
-	DBName          string   `json:"db_name"`
-	Domains         []string `json:"domains"`
-	Approvers       []string `json:"approvers"`
-	Visibility      string   `json:"visibility"`
-	AccessUsers     []string `json:"access_users"`
-	RoleIDs         []string `json:"role_ids"`
-	Tags            []string `json:"tags"`
-	QueryTimeoutSec int      `json:"query_timeout_sec"`
-	CreatedAt       string   `json:"created_at"`
-	UpdatedAt       string   `json:"updated_at"`
+	ID                     string            `json:"id"`
+	TenantID               string            `json:"tenant_id,omitempty"`
+	TenantName             string            `json:"tenant_name,omitempty"`
+	InstanceID             string            `json:"instance_id"`
+	InstanceName           string            `json:"instance_name,omitempty"`
+	DBName                 string            `json:"db_name"`
+	Domains                []string          `json:"domains"`
+	Approvers              []string          `json:"approvers"`
+	ApproverTemplateID     string            `json:"approver_template_id,omitempty"`
+	ApproverTemplateByType map[string]string `json:"approver_template_by_type,omitempty"`
+	Visibility             string            `json:"visibility"`
+	AccessUsers            []string          `json:"access_users"`
+	RoleIDs                []string          `json:"role_ids"`
+	Tags                   []string          `json:"tags"`
+	QueryTimeoutSec        int               `json:"query_timeout_sec"`
+	CreatedAt              string            `json:"created_at"`
+	UpdatedAt              string            `json:"updated_at"`
 }
 
 type GlobalArg struct {
@@ -168,6 +172,7 @@ type Issue struct {
 	Status       string `json:"status"`
 	Submitter    string `json:"submitter_name"`
 	AssignedTo   string `json:"assigned_to"`
+	ApprovalFlow string `json:"approval_flow,omitempty"`
 	RejectReason string `json:"reject_reason,omitempty"`
 	NeedRollback string `json:"need_rollback,omitempty"`
 	// AssigneeTransferHistory JSON 字符串数组，如 ["a->b by=a at=..."]

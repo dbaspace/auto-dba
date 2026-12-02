@@ -86,6 +86,22 @@ ALTER ROUTINE LOAD FOR rl_job PROPERTIES ("desired_concurrent_number"="3");`
 	}
 }
 
+func TestPostgresDDLObjectsSchemaIsNotDatabase(t *testing.T) {
+	sql := `
+ALTER TABLE public.tbl_order_save_fail_0 ADD COLUMN IF NOT EXISTS insert_time timestamptz;
+COMMENT ON COLUMN public.tbl_order_save_fail_0.insert_time IS '记录插入时间';
+CREATE OR REPLACE TRIGGER trg_tbl_order_save_fail_0_update_time
+BEFORE UPDATE ON public.tbl_order_save_fail_0
+FOR EACH ROW EXECUTE FUNCTION set_update_time();
+CREATE TABLE public.tbl_new (id int);
+ALTER TABLE public.tbl_new ADD COLUMN a int;
+`
+	tables := PostgresDDLObjects(sql)
+	if len(tables) != 1 || tables[0].Schema != "public" || tables[0].Table != "tbl_order_save_fail_0" {
+		t.Fatalf("tables %+v", tables)
+	}
+}
+
 func TestStopRoutineLoadOnlyStarRocks(t *testing.T) {
 	sql := "stop routine load for rl_ods_tbl_member_program; create routine load rl_ods_tbl_member_program on ods_tbl_member_program COLUMNS(id);"
 	sr := CheckTicketWithRules(sql, "ddl", "starrocks", nil)

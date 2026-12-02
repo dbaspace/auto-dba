@@ -18,6 +18,7 @@ import {
 import type { InputRef } from 'antd/es/input'
 import api, { abortAuthReissue, beginAuthReissue, finishAuthReissue, getAuthEpoch } from '../../api/request'
 import Auth from '../../components/Auth'
+import { ApproverTemplateFields, type ApproverTemplateOption } from './ApproverTemplateBinds'
 import { Perm, usePermission } from '../../hooks/usePermission'
 import { useAppDispatch } from '../../store'
 import { setUser } from '../../store/authSlice'
@@ -58,6 +59,8 @@ type Tenant = {
   description?: string
   admin_names?: string[]
   admin_user_ids?: string[]
+  approver_template_id?: string
+  approver_template_by_type?: Record<string, string>
 }
 
 function isSystemTenant(t: Tenant) {
@@ -94,6 +97,9 @@ export default function Tenants() {
   const [grantSelectedKeys, setGrantSelectedKeys] = useState<React.Key[]>([])
   const [createOpen, setCreateOpen] = useState(false)
   const [editOpen, setEditOpen] = useState(false)
+  const [tenantTemplateId, setTenantTemplateId] = useState('')
+  const [tenantTemplateByType, setTenantTemplateByType] = useState<Record<string, string>>({})
+  const [tenantTemplates, setTenantTemplates] = useState<ApproverTemplateOption[]>([])
   const [memberOpen, setMemberOpen] = useState(false)
   const [grantOpen, setGrantOpen] = useState(false)
   const [auditOpen, setAuditOpen] = useState(false)
@@ -268,13 +274,31 @@ export default function Tenants() {
       description: t.description,
       admin_user_ids: t.admin_user_ids || [],
     })
+    setTenantTemplateId(t.approver_template_id || '')
+    setTenantTemplateByType(t.approver_template_by_type || {})
     setEditOpen(true)
+    try {
+      const { data } = await api.get('/approver-templates', { params: { tenant_id: t.id }, silent: true })
+      const list = Array.isArray(data?.data) ? data.data : []
+      setTenantTemplates(list.map((item: { id?: string; name?: string; issue_type?: string }) => ({
+        id: String(item.id || ''),
+        name: String(item.name || ''),
+        issue_type: String(item.issue_type || ''),
+      })).filter((item: { id: string }) => item.id))
+    } catch {
+      setTenantTemplates([])
+    }
   }
 
   async function onEdit() {
     if (!current) return
     const v = await editForm.validateFields()
     await api.put(`/tenants/${current.id}`, v)
+    await api.put(`/tenants/${current.id}/approver-template`, {
+      template_id: tenantTemplateId,
+      by_type: tenantTemplateByType,
+      write_by_type: true,
+    })
     message.success('已更新')
     setEditOpen(false)
     load()
@@ -836,6 +860,18 @@ export default function Tenants() {
                 value: u.id,
                 label: u.display_name ? `${u.username}（${u.display_name}）` : u.username,
               }))}
+            />
+          </Form.Item>
+          <Form.Item label="审核人模版">
+            <ApproverTemplateFields
+              templates={tenantTemplates}
+              legacyId={tenantTemplateId}
+              byType={tenantTemplateByType}
+              onChange={({ legacyId, byType }) => {
+                setTenantTemplateId(legacyId)
+                setTenantTemplateByType(byType)
+              }}
+              hint="未单独绑某一类模版的库，这一类工单仍先由该库审核人审，再走实例或租户上这一类或未分类模版。"
             />
           </Form.Item>
         </Form>

@@ -164,14 +164,15 @@ const (
 	URNTenantsImpersonate = "um.action.tenants.impersonate"
 	URNSidebarTenants     = "um.sidebar.tenants"
 
-	URNSidebarConfigDomains = "um.sidebar.config-domains"
-	URNSidebarSQLExecutors  = "um.sidebar.config-sql-executors"
-	URNSidebarSystemNotice  = "um.sidebar.config-system-notice"
-	URNSystemNoticeEdit     = "um.action.system-notice.edit"
-	URNDomainsSync          = "um.action.domains.sync"
-	URNDomainsAssign        = "um.action.domains.assign"
-	URNDomainsEdit          = "um.action.domains.edit"
-	URNDomainsDelete        = "um.action.domains.delete"
+	URNSidebarConfigDomains     = "um.sidebar.config-domains"
+	URNSidebarApproverTemplates = "um.sidebar.config-approver-templates"
+	URNSidebarSQLExecutors      = "um.sidebar.config-sql-executors"
+	URNSidebarSystemNotice      = "um.sidebar.config-system-notice"
+	URNSystemNoticeEdit         = "um.action.system-notice.edit"
+	URNDomainsSync              = "um.action.domains.sync"
+	URNDomainsAssign            = "um.action.domains.assign"
+	URNDomainsEdit              = "um.action.domains.edit"
+	URNDomainsDelete            = "um.action.domains.delete"
 
 	// K8s 管理
 	URNSidebarK8sClusters   = "um.sidebar.k8s-clusters"

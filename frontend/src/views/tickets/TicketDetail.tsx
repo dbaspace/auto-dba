@@ -6,6 +6,7 @@ import api from '../../api/request'
 import { useAppDispatch, useAppSelector } from '../../store'
 import { closeTab, openTab, tabKey } from '../../store/tabsSlice'
 import CollapsibleSqlBlock from '../../components/CollapsibleSqlBlock'
+import DqlDataPreview from './DqlDataPreview'
 import DdlExecImpact from './DdlExecImpact'
 import { normalizeExecHost } from './ddlExecGroups'
 import { ddlProgressView } from './execProgress'
@@ -19,6 +20,36 @@ import type { AccessDomainRow } from '../../utils/instanceSource'
 import './TicketDetail.css'
 
 const SQL_TYPES = new Set(['ddl', 'dml'])
+
+function parseTicketFlow(raw: unknown): {
+  current: number
+  rejected_title?: string
+  rejected_by?: string
+  stages: { title: string; approvers: string[]; assignee: string; approved_by: string }[]
+} | null {
+  if (!raw || typeof raw !== 'string') return null
+  try {
+    const flow = JSON.parse(raw)
+    if (!flow || !Array.isArray(flow.stages) || !flow.stages.length) return null
+    return flow
+  } catch {
+    return null
+  }
+}
+
+function DqlFlowNotice({ extra }: { extra: any }) {
+  if (!extra) return null
+  const cols = Array.isArray(extra.sensitive_columns) ? extra.sensitive_columns.filter(Boolean) : []
+  const lines: string[] = []
+  if (extra.encrypt_export) {
+    lines.push(cols.length ? `敏感列将导出为 ***：${cols.join('、')}` : '敏感列将导出为 ***')
+  } else if (extra.need_sensitive_data) {
+    lines.push(cols.length ? `本次导出包含敏感列，未开启加密，将明文导出：${cols.join('、')}` : '敏感列明文导出')
+  }
+  if (Number(extra.row_count) > 500) lines.push('导出超过 500 行')
+  if (!lines.length) return null
+  return <div className="timeout-hint">{lines.join('。')}</div>
+}
 
 interface KafkaTicketParams {
   action?: string
@@ -1245,6 +1276,17 @@ export default function TicketDetail() {
     setTransferLoading(true)
     setTransferOpen(true)
     try {
+      const snapshot = parseTicketFlow(item.approval_flow)
+      if (snapshot) {
+        const stage = snapshot.stages[Number(snapshot.current || 0)] || snapshot.stages[0]
+        const names = Array.isArray(stage?.approvers) ? stage.approvers : []
+        const excluded = new Set([
+          String(item.assigned_to || '').toLowerCase(),
+          String(item.submitter_name || '').toLowerCase(),
+        ])
+        setApproverOptions(names.filter((name) => !excluded.has(String(name).toLowerCase())).map((name) => ({ value: name, label: name })))
+        return
+      }
       const res = item.issue_type === 'dql' && (dqlPhase === 'dba' || dqlPhase === 'security')
         ? await api.get('/config/dql-approvers')
         : item.issue_type === 'createdb'
@@ -1413,7 +1455,7 @@ export default function TicketDetail() {
           currentComment = value || ''
           setComment(currentComment)
         }
-        await api.put(`/tickets/${it.id}/reject`, { reason: currentComment })
+        await api.put(`/tickets/${it.id}/reject`, { reason: currentComment }, { silent: true })
         if (it.issue_type === 'cdc_sync') {
           message.success('操作成功')
           setComment('')
@@ -1421,10 +1463,10 @@ export default function TicketDetail() {
           return
         }
       } else if (kind === 'approve') {
-        const { data } = await api.put(`/tickets/${it.id}/approve`)
+        const { data } = await api.put(`/tickets/${it.id}/approve`, {}, { silent: true })
         if (data?.message) okMsg = String(data.message)
         if (it.issue_type === 'cdc_sync') {
-          const { data: fresh } = await api.get('/tickets/' + it.id)
+          const { data: fresh } = await api.get('/tickets/' + it.id, { silent: true })
           const st = String(fresh?.data?.status || '')
           if (st && st !== 'pending') {
             message.success(okMsg)
@@ -1438,9 +1480,9 @@ export default function TicketDetail() {
         if (!ok) {
           return
         }
-        await api.put(`/tickets/${it.id}/cancel`)
+        await api.put(`/tickets/${it.id}/cancel`, {}, { silent: true })
       } else if (kind === 'execute') {
-        await api.post(`/tickets/${it.id}/execute`)
+        await api.post(`/tickets/${it.id}/execute`, {}, { silent: true })
       } else if (kind === 'reopen') {
         okMsg = '已退回待审批'
         await new Promise<void>((resolve, reject) => {
@@ -1453,7 +1495,7 @@ export default function TicketDetail() {
             onCancel: () => reject('cancel'),
           })
         })
-        await api.put(`/tickets/${it.id}/reopen`)
+        await api.put(`/tickets/${it.id}/reopen`, {}, { silent: true })
       } else if (kind === 'stop') {
         let sourceIDs: string[] = []
         try {
@@ -1486,6 +1528,7 @@ export default function TicketDetail() {
         const { data } = await api.post(
           `/tickets/${it.id}/stop`,
           multi ? { instance_ids: picked } : {},
+          { silent: true },
         )
         if (data?.message) okMsg = String(data.message)
       }
@@ -1724,13 +1767,35 @@ export default function TicketDetail() {
             </div>
 
             <div className="meta-label">执行流程</div>
-            {(dqlApprovalSteps.length > 0 ? dqlApprovalSteps : [{
-              key: 'assignee',
-              title: '指定人员审批',
-              user: String(item.assigned_to || ''),
-              approvedBy: '',
-            }]).map((step) => {
-              const state = isDQL ? dqlStepState(step.key) : (
+            {item.issue_type === 'dql' && item.approval_flow ? (
+              <DqlFlowNotice extra={dqlExtra} />
+            ) : null}
+            {(() => {
+              const snapshot = parseTicketFlow(item.approval_flow)
+              const steps = snapshot
+                ? snapshot.stages.map((stage, index) => ({
+                    key: 'flow-' + index,
+                    title: stage.title || '审批',
+                    user: stage.assignee || '',
+                    approvedBy: stage.approved_by || '',
+                    rejectedBy: snapshot.rejected_title === stage.title ? snapshot.rejected_by || '' : '',
+                    index,
+                  }))
+                : (dqlApprovalSteps.length > 0
+                    ? dqlApprovalSteps.map((step, index) => ({ ...step, rejectedBy: '', index }))
+                    : [{
+                    key: 'assignee',
+                    title: '指定人员审批',
+                    user: String(item.assigned_to || ''),
+                    approvedBy: '',
+                    rejectedBy: '',
+                    index: 0,
+                  }])
+              return steps.map((step) => {
+              const current = snapshot ? Number(snapshot.current || 0) : 0
+              const state = snapshot
+                ? (step.rejectedBy ? 'danger' : item.status === 'approved' || step.index < current || step.approvedBy ? 'done' : step.index === current && item.status === 'pending' ? 'active' : 'wait')
+                : isDQL ? dqlStepState(step.key) : (
                 item.status === 'pending' ? 'active' : item.status === 'rejected' || item.status === 'canceled' ? 'danger' : 'done'
               )
               const cardClass =
@@ -1821,7 +1886,7 @@ export default function TicketDetail() {
                   </div>
                 </div>
               )
-            })}
+            })})()}
 
             {showExecCard && (
               <div className={`flow-card ${execCardClass}`}>
@@ -2174,6 +2239,7 @@ export default function TicketDetail() {
                         </div>
                       ) : null}
                       <CollapsibleSqlBlock value={f.value} />
+                      {isDQL && item?.id ? <DqlDataPreview ticketId={String(item.id)} /> : null}
                     </div>
                   ) : f.kind === 'dns-diff' ? (
                     <DnsChangeDiff rows={payloadRows(f.value).rows} />

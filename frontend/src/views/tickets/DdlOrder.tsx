@@ -25,6 +25,8 @@ import api from '../../api/request'
 import { dbLabel } from '../../utils/db'
 import { domainMatchesKeyword } from '../../utils/keywordMatch'
 import SourceOptionList from './SourceOptionList'
+import ApprovalFlowFields from './ApprovalFlowFields'
+import { flowAssigneesReady, keptStageAssignees, mergeApproverHits, type FlowStage } from '../../utils/approvalFlow'
 import { formatSqlContent } from '../../utils/formatSql'
 import {
   filterDbsByDomain,
@@ -169,6 +171,10 @@ export default function DdlOrder() {
   const [dbTypes, setDbTypes] = useState<DbType[]>(DEFAULT_DB_TYPES)
   const [dbRecords, setDbRecords] = useState<any[]>([])
   const [approvers, setApprovers] = useState<string[]>([])
+  const [flowStages, setFlowStages] = useState<FlowStage[]>([])
+  const [flowName, setFlowName] = useState('')
+  const [stageAssignees, setStageAssignees] = useState<string[]>([])
+  const [flowMismatch, setFlowMismatch] = useState('')
   const [checkRows, setCheckRows] = useState<CheckRow[]>([])
   const [statementCount, setStatementCount] = useState(0)
   const [lastCheckFp, setLastCheckFp] = useState<string | null>(null)
@@ -271,16 +277,22 @@ export default function DdlOrder() {
 
   const checkHasError = checkRows.some((r) => String(r.error_level || '').toUpperCase() === 'ERROR')
   const fingerprintMatches = lastCheckFp != null && lastCheckFp === checkFp
-  const submitBlockedByApprover = Boolean(approverHint) && approvers.length === 0
+  const submitBlockedByApprover =
+    Boolean(flowMismatch) ||
+    (flowStages.length > 0
+      ? !flowAssigneesReady(flowStages, stageAssignees)
+      : Boolean(approverHint) && approvers.length === 0)
   const submitAllowed = fingerprintMatches && !checkHasError && !submitBlockedByApprover
 
   const submitDisabledReason = useMemo(() => {
+    if (flowMismatch) return flowMismatch
+    if (flowStages.length > 0 && !flowAssigneesReady(flowStages, stageAssignees)) return '请为每一级选择审核人'
     if (submitBlockedByApprover) return '所选数据源没有可用审核人，无法提交'
     if (lastCheckFp == null) return '请先点击「SQL检测」'
     if (!fingerprintMatches) return 'SQL 或表单与上次检测不一致，请重新检测后再提交'
     if (checkHasError) return 'SQL 检测存在错误，请修复后再提交'
     return ''
-  }, [submitBlockedByApprover, lastCheckFp, fingerprintMatches, checkHasError])
+  }, [submitBlockedByApprover, lastCheckFp, fingerprintMatches, checkHasError, flowMismatch, flowStages, stageAssignees])
 
   const dsPlaceholder = !form.env
     ? '请先选择环境'
@@ -413,6 +425,8 @@ export default function DdlOrder() {
     if (!instIds.length || !dbName) {
       setApprovers([])
       setApproverHint('')
+      setFlowStages([])
+      setFlowMismatch('')
       return
     }
     const f = formRef.current
@@ -428,17 +442,26 @@ export default function DdlOrder() {
           // 分库多实例：各实例用本机登记库名查审核人，避免共用逻辑库名导致回退成实例 admin
           const lookupDb = resolveDbNameForApprover(id, dbName, records, shardOpts)
           const { data } = await api.get('/tickets/target-approvers', {
-            params: { instance_id: id, db_name: lookupDb },
+            params: { instance_id: id, db_name: lookupDb, issue_type: 'ddl' },
           })
           const names = (data.data || []).map((a: any) => a.name || a).filter(Boolean) as string[]
           const hint = String(data.message || '').trim()
-          return { id, names, hint }
+          return { id, names, hint, raw: data }
         }),
       )
+      const merged = mergeApproverHits(results.map((item) => item.raw))
+      setFlowMismatch(merged.mismatch)
+      setFlowStages(merged.active && !merged.mismatch ? merged.stages : [])
+      setFlowName(merged.templateName)
+      setStageAssignees((prev) => keptStageAssignees(prev, merged.stages))
       const lists = results.map((r) => r.names)
       const out = unionApproverNames(lists)
       setApprovers(out)
-      if (instIds.length > 1) {
+      if (merged.mismatch) {
+        setApproverHint(merged.mismatch)
+      } else if (merged.active) {
+        setApproverHint(merged.message)
+      } else if (instIds.length > 1) {
         const lines = results.map((r) => {
           const dom = keys.map((k) => parseSourceKey(k)).find((p) => p?.instance_id === r.id)?.domain || r.id
           const names = r.names.length ? r.names.join('、') : r.hint || '未配置审核人'
@@ -699,7 +722,8 @@ export default function DdlOrder() {
           domain: rec.domain,
           sql_content: sql,
           description: f.description,
-          assigned_to: f.assigned_to,
+          assigned_to: flowStages.length ? stageAssignees[0] || '' : f.assigned_to,
+          approval_assignees: flowStages.length ? stageAssignees : undefined,
           scheduled_at: f.scheduled_at || '',
           need_rollback: JSON.stringify(extra),
         },
@@ -1044,6 +1068,20 @@ export default function DdlOrder() {
               </>
             )}
 
+            {flowStages.length ? (
+              <Form.Item label="审批流程">
+                <ApprovalFlowFields
+                  stages={flowStages}
+                  templateName={flowName}
+                  assignees={stageAssignees}
+                  loading={reviewerLoading}
+                  disabled={!form.db_name || !form.data_source_ids.length}
+                  onChange={(index, value) =>
+                    setStageAssignees((list) => list.map((item, i) => (i === index ? value : item)))
+                  }
+                />
+              </Form.Item>
+            ) : (
             <Form.Item
               label={
                 <span>
@@ -1056,7 +1094,7 @@ export default function DdlOrder() {
                 allowClear
                 disabled={!form.db_name || !form.data_source_ids.length}
                 loading={reviewerLoading}
-                placeholder={reviewerPlaceholder}
+                placeholder={flowMismatch || reviewerPlaceholder}
                 style={{ width: '100%' }}
                 optionFilterProp="label"
                 value={form.assigned_to || undefined}
@@ -1064,6 +1102,7 @@ export default function DdlOrder() {
                 options={approvers.map((a) => ({ value: a, label: a }))}
               />
             </Form.Item>
+            )}
 
             <Form.Item label="描述" name="description" rules={[{ required: true, message: '请输入描述' }]}>
               <Input

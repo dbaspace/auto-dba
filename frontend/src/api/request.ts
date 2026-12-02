@@ -256,4 +256,30 @@ export async function streamNdjson(
   }
 }
 
+const catalogInflight = new Map<string, Promise<unknown>>()
+
+function catalogInflightKey(url: string, config?: AxiosRequestConfig): string | null {
+  const path = String(url || '').split('?')[0]
+  const shared =
+    path === '/instances' ||
+    path === '/databases' ||
+    path === '/access-domains' ||
+    /^\/tickets\/instances\/[^/]+\/databases$/.test(path)
+  if (!shared) return null
+  return path + '\n' + JSON.stringify(config?.params || {})
+}
+
+const rawGet = client.get.bind(client)
+client.get = ((url: string, config?: AxiosRequestConfig) => {
+  const key = catalogInflightKey(url, config)
+  if (!key) return rawGet(url, config)
+  const hit = catalogInflight.get(key)
+  if (hit) return hit
+  const pending = rawGet(url, config).finally(() => {
+    if (catalogInflight.get(key) === pending) catalogInflight.delete(key)
+  })
+  catalogInflight.set(key, pending)
+  return pending
+}) as typeof client.get
+
 export default client

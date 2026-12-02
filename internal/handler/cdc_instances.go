@@ -37,7 +37,8 @@ func (h *CDCHandler) ListInstances(c *gin.Context) {
 	tid := effectiveListTenantID(h.Store, c)
 	dbType := c.Query("db_type")
 	q := c.Query("q")
-	list, err := h.Store.ListInstancesInTenant(tid, dbType, q)
+	ctx := c.Request.Context()
+	list, err := h.Store.ListInstancesPageContext(ctx, tid, dbType, q)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"message": err.Error()})
 		return
@@ -52,11 +53,14 @@ func (h *CDCHandler) ListInstances(c *gin.Context) {
 			c.JSON(http.StatusInternalServerError, gin.H{"message": gerr.Error()})
 			return
 		}
-		list, err = appendInstancesByIDs(h.Store, list, ids, dbType, q)
+		list, err = appendInstancesByIDsPage(ctx, h.Store, list, ids, dbType, q)
 		if err != nil {
 			c.JSON(http.StatusInternalServerError, gin.H{"message": err.Error()})
 			return
 		}
+	}
+	for i := range list {
+		redactInstance(&list[i])
 	}
 	views, err := h.decorateCDCInstances(tid, middleware.UserID(c), strings.TrimSpace(c.Query("env")), list)
 	if err != nil {

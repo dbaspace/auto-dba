@@ -10,6 +10,8 @@ import DbTypeIcon from '../../components/DbTypeIcon'
 import { useAppSelector } from '../../store'
 import { splitTypeTabsByDataCount } from '../../utils/typeTabs'
 import { filterNamesByMembers } from '../../utils/tenantMembers'
+import { ApproverTemplateFields, templateOptionLabel, type ApproverTemplateOption } from './ApproverTemplateBinds'
+import { APPROVER_TEMPLATE_TYPES } from '../../utils/approvalFlow'
 import './Databases.css'
 
 interface TypeOption {
@@ -54,6 +56,8 @@ interface DatabaseRow {
   access_users?: string[]
   role_ids?: string[]
   approvers?: string[]
+  approver_template_id?: string
+  approver_template_by_type?: Record<string, string>
   query_timeout_sec?: number
 }
 
@@ -137,7 +141,7 @@ function resolveRowDomains(row: DatabaseRow, inst?: InstanceRow): string[] {
 
 const COLUMN_STORAGE_KEY = 'auto-dba-databases-visible-columns'
 const COLUMN_REV_KEY = 'auto-dba-databases-column-rev'
-const COLUMN_REV = '2'
+const COLUMN_REV = '3'
 const FIXED_COLUMNS = new Set(['db_name', 'actions'])
 const COLUMN_OPTIONS: { key: string; label: string; auditOnly?: boolean }[] = [
   { key: 'env', label: '环境' },
@@ -150,7 +154,8 @@ const COLUMN_OPTIONS: { key: string; label: string; auditOnly?: boolean }[] = [
   { key: 'access_users', label: '可访问用户' },
   { key: 'role_ids', label: '绑定角色' },
   { key: 'instance', label: '实例' },
-  { key: 'approvers', label: '审批人' },
+  { key: 'approvers', label: '库审批人' },
+  { key: 'approver_template', label: '审核人模版' },
   { key: 'actions', label: '操作' },
 ]
 const DEFAULT_COLUMNS = COLUMN_OPTIONS.map((c) => c.key)
@@ -168,6 +173,11 @@ function loadVisibleColumns(): string[] {
         next.splice(at >= 0 ? at + 1 : next.length, 0, 'query_timeout')
         localStorage.setItem(COLUMN_STORAGE_KEY, JSON.stringify(next))
       }
+      if (rev !== COLUMN_REV && !next.includes('approver_template')) {
+        const at = next.indexOf('approvers')
+        next.splice(at >= 0 ? at : next.length, 0, 'approver_template')
+        localStorage.setItem(COLUMN_STORAGE_KEY, JSON.stringify(next))
+      }
       if (rev !== COLUMN_REV) localStorage.setItem(COLUMN_REV_KEY, COLUMN_REV)
       return next
     }
@@ -180,6 +190,39 @@ function loadVisibleColumns(): string[] {
     /* ignore */
   }
   return DEFAULT_COLUMNS
+}
+
+type DatabasesBoot = {
+  instances: InstanceRow[]
+  args: { key?: string; value?: string }[]
+  envs: { code?: string; name?: string }[]
+  databases: DatabaseRow[]
+}
+
+let databasesBootInflight: Promise<DatabasesBoot> | null = null
+
+function fetchDatabasesBoot() {
+  return Promise.all([
+    api.get('/instances'),
+    api.get('/global-args'),
+    api.get('/environments').catch(() => ({ data: { data: [] } })),
+    api.get('/databases'),
+  ]).then(([instRes, argRes, envRes, dbRes]) => ({
+    instances: (instRes.data.data || []) as InstanceRow[],
+    args: (argRes.data.data || []) as { key?: string; value?: string }[],
+    envs: (envRes.data.data || []) as { code?: string; name?: string }[],
+    databases: (dbRes.data.data || []) as DatabaseRow[],
+  }))
+}
+
+// StrictMode 会装载两次。进行中的首屏请求复用同一次，避免 /instances 和 /databases 各打两遍。
+function loadDatabasesBootOnce() {
+  if (!databasesBootInflight) {
+    databasesBootInflight = fetchDatabasesBoot().finally(() => {
+      databasesBootInflight = null
+    })
+  }
+  return databasesBootInflight
 }
 
 export default function Databases() {
@@ -200,6 +243,11 @@ export default function Databases() {
   const [envCatalog, setEnvCatalog] = useState<{ code: string; name: string }[]>([])
   const [visible, setVisible] = useState(false)
   const [form, setForm] = useState<DatabaseRow>({})
+  const [templateOptions, setTemplateOptions] = useState<ApproverTemplateOption[]>([])
+  const [batchTplType, setBatchTplType] = useState('')
+  const [batchTplOpen, setBatchTplOpen] = useState(false)
+  const [batchTplId, setBatchTplId] = useState('')
+  const [batchTplSaving, setBatchTplSaving] = useState(false)
   const [liveDbs, setLiveDbs] = useState<LiveDb[]>([])
   const [dbLoading, setDbLoading] = useState(false)
   const [liveHint, setLiveHint] = useState('')
@@ -402,6 +450,10 @@ export default function Databases() {
   }, [activeType, dbNameQ, approverQ, domainFilter, envFilter, tenantFilter])
 
   useEffect(() => {
+    void loadTemplates(currentTenantId)
+  }, [currentTenantId])
+
+  useEffect(() => {
     const maxPage = Math.max(1, Math.ceil(filteredRows.length / pageSize) || 1)
     if (page > maxPage) setPage(maxPage)
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -431,22 +483,20 @@ export default function Databases() {
     applyAclOptions(data.data || {})
   }
 
-  async function loadInitial() {
-    const [instRes, argRes, envRes, dbRes] = await Promise.all([
-      api.get('/instances'),
-      api.get('/global-args'),
-      api.get('/environments').catch(() => ({ data: { data: [] } })),
-      api.get('/databases'),
-    ])
-    setInstances(instRes.data.data || [])
+  function applyBoot(boot: DatabasesBoot) {
+    setInstances(boot.instances || [])
     setEnvCatalog(
-      (envRes.data.data || [])
-        .map((e: any) => ({ code: String(e.code || '').trim(), name: String(e.name || e.code || '').trim() }))
-        .filter((e: { code: string }) => e.code),
+      (boot.envs || [])
+        .map((e) => ({ code: String(e.code || '').trim(), name: String(e.name || e.code || '').trim() }))
+        .filter((e) => e.code),
     )
-    const raw = (argRes.data.data || []).find((a: any) => a.key === 'ticket_instance_types')?.value || ''
+    const raw = (boot.args || []).find((a) => a.key === 'ticket_instance_types')?.value || ''
     setTypeOptions(parseInstanceTypes(raw))
-    applyRows(dbRes.data.data || [])
+    applyRows(boot.databases || [])
+  }
+
+  async function loadInitial() {
+    applyBoot(await fetchDatabasesBoot())
   }
 
   async function load(): Promise<DatabaseRow[]> {
@@ -553,6 +603,7 @@ export default function Databases() {
       if (dropped.length) {
         message.warning(`已忽略非本租户成员：${dropped.join('、')}（保存后从名单去掉；设置其它人会追加到现有合法审核人）`)
       }
+      void loadTemplates(tid)
       setForm({
         ...emptyMeta(),
         ...row,
@@ -608,6 +659,11 @@ export default function Databases() {
     try {
       if (form.id) {
         await api.put('/databases/' + form.id, { ...form, ...meta })
+        await api.put('/databases/' + form.id + '/approver-template', {
+          template_id: form.approver_template_id || '',
+          by_type: form.approver_template_by_type || {},
+          write_by_type: true,
+        })
         message.success('已保存')
       } else {
         const dbNames = (form.db_names || []).map((s) => String(s).trim()).filter(Boolean)
@@ -716,6 +772,25 @@ export default function Databases() {
     }
   }
 
+  async function loadTemplates(tenantId?: string) {
+    const tid = String(tenantId || currentTenantId || '').trim()
+    if (!tid) {
+      setTemplateOptions([])
+      return
+    }
+    try {
+      const { data } = await api.get('/approver-templates', { params: { tenant_id: tid }, silent: true })
+      const list = Array.isArray(data?.data) ? data.data : []
+      setTemplateOptions(list.map((item: { id?: string; name?: string; issue_type?: string }) => ({
+        id: String(item.id || ''),
+        name: String(item.name || item.id || ''),
+        issue_type: String(item.issue_type || ''),
+      })).filter((item: { id: string }) => item.id))
+    } catch {
+      setTemplateOptions([])
+    }
+  }
+
   function rowTenantId(row: DatabaseRow) {
     const inst = instances.find((i) => i.id === row.instance_id)
     const rowTid = String(row.tenant_id || '').trim()
@@ -731,6 +806,38 @@ export default function Databases() {
     const key = (l: string[]) => [...l].sort().join('\u0000')
     const first = key(lists[0])
     return lists.every((l) => key(l) === first) ? [...lists[0]] : []
+  }
+
+  async function openBatchTemplate() {
+    const list = resolveSelectedRows()
+    if (!list?.length) return
+    const tids = new Set(list.map(rowTenantId))
+    if (tids.size !== 1) {
+      message.warning('请选择同一租户下的库')
+      return
+    }
+    await loadTemplates([...tids][0])
+    setBatchTplId('')
+    setBatchTplType('')
+    setBatchTplOpen(true)
+  }
+
+  async function saveBatchTemplate() {
+    const list = resolveSelectedRows()
+    if (!list?.length) return
+    setBatchTplSaving(true)
+    try {
+      await api.post('/databases/batch-approver-template', {
+        ids: list.map((row) => row.id),
+        template_id: batchTplId,
+        issue_type: batchTplId ? '' : batchTplType,
+      })
+      message.success(batchTplId ? '已设置审核人模版' : '已解除该类型的审核人模版')
+      setBatchTplOpen(false)
+      await load()
+    } finally {
+      setBatchTplSaving(false)
+    }
   }
 
   async function openBatch(mode: 'approvers' | 'access' | 'revoke-approvers') {
@@ -1136,12 +1243,22 @@ export default function Databases() {
   }
 
   useEffect(() => {
-    loadInitial().finally(() => setInitLoading(false))
+    let live = true
+    loadDatabasesBootOnce()
+      .then((boot) => {
+        if (live) applyBoot(boot)
+      })
+      .finally(() => {
+        if (live) setInitLoading(false)
+      })
     if (impersonating) {
       api
         .get('/tenants')
         .then(({ data }) => setTenants((data.data || []).filter((t: { status?: string }) => t.status !== 'disabled')))
         .catch(() => setTenants([]))
+    }
+    return () => {
+      live = false
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
@@ -1249,6 +1366,9 @@ export default function Databases() {
             <>
               <Button disabled={!selectedKeys.length} onClick={() => openBatch('approvers')}>
                 批量设置审核人{selectedKeys.length ? `（${selectedKeys.length}）` : ''}
+              </Button>
+              <Button disabled={!selectedKeys.length} onClick={() => void openBatchTemplate()}>
+                批量设置审核人模版{selectedKeys.length ? `（${selectedKeys.length}）` : ''}
               </Button>
               <Button disabled={!selectedKeys.length} onClick={() => openBatch('revoke-approvers')}>
                 批量撤销审核人{selectedKeys.length ? `（${selectedKeys.length}）` : ''}
@@ -1464,8 +1584,19 @@ export default function Databases() {
               render: (_, row) => instanceName(row.instance_id, row.instance_name),
             },
             {
+              key: 'approver_template',
+              title: '审核人模版',
+              width: 140,
+              ellipsis: true,
+              render: (_, row) => {
+                const ids = [row.approver_template_id, ...Object.values(row.approver_template_by_type || {})].filter(Boolean) as string[]
+                const names = [...new Set(ids)].map((id) => templateOptions.find((item) => item.id === id)?.name || '已绑定')
+                return names.length ? names.join('、') : '—'
+              },
+            },
+            {
               key: 'approvers',
-              title: '审批人',
+              title: '库审批人',
               width: 120,
               ellipsis: true,
               render: (_, row) => (row.approvers || []).join(','),
@@ -1812,23 +1943,65 @@ export default function Databases() {
             </>
           )}
           <div className="fi">
-            <label>审批人</label>
-            <Select
-              mode="multiple"
-              value={form.approvers || []}
-              showSearch
-              maxTagCount="responsive"
-              placeholder="仅限本库所属租户成员（授权用户≠审批人）"
-              style={{ width: '100%' }}
-              optionFilterProp="label"
-              options={userOptions.map((u) => ({ value: u, label: u }))}
-              onChange={(v) => setForm((f) => ({ ...f, approvers: v }))}
-            />
-            <div style={{ marginTop: 4, color: '#6b7280', fontSize: 12 }}>
-              工单审核人取自此处配置；跨租授权不会自动写入审批人。
+            <label>审核人模版</label>
+            <div className="fi-body">
+              <ApproverTemplateFields
+                templates={templateOptions}
+                legacyId={form.approver_template_id}
+                byType={form.approver_template_by_type}
+                onChange={({ legacyId, byType }) => setForm((f) => ({ ...f, approver_template_id: legacyId, approver_template_by_type: byType }))}
+                hint="某一类没单独绑定时，沿用这里的未分类模版；都没有则使用实例或租户上的同类模版。"
+              />
+            </div>
+          </div>
+          <div className="fi">
+            <label>库审批人</label>
+            <div className="fi-body">
+              <Select
+                mode="multiple"
+                value={form.approvers || []}
+                showSearch
+                maxTagCount="responsive"
+                placeholder="仅限本库所属租户成员（授权用户≠审批人）"
+                style={{ width: '100%' }}
+                optionFilterProp="label"
+                options={userOptions.map((u) => ({ value: u, label: u }))}
+                onChange={(v) => setForm((f) => ({ ...f, approvers: v }))}
+              />
+              <div className="type-hint">
+                绑定模版后，这里的人是第一级「库审批」，不能跳过。未绑模版时，工单仍直接使用这里或实例上的审批人。
+              </div>
             </div>
           </div>
         </div>
+      </Modal>
+      <Modal
+        title="批量设置审核人模版"
+        open={batchTplOpen}
+        confirmLoading={batchTplSaving}
+        onCancel={() => setBatchTplOpen(false)}
+        onOk={() => void saveBatchTemplate()}
+        okText={batchTplId ? '绑定' : '解除绑定'}
+      >
+        <Select
+          allowClear
+          showSearch
+          value={batchTplId || undefined}
+          placeholder="留空表示解除某一类绑定"
+          style={{ width: '100%', marginBottom: 8 }}
+          optionFilterProp="label"
+          options={templateOptions.map((item) => ({ value: item.id, label: templateOptionLabel(item) }))}
+          onChange={(value) => setBatchTplId(value || '')}
+        />
+        {batchTplId ? null : (
+          <Select
+            style={{ width: '100%' }}
+            placeholder="选择要解除的类型"
+            value={batchTplType}
+            options={[{ value: '', label: '未分类绑定' }, ...APPROVER_TEMPLATE_TYPES.map((item) => ({ value: item.value, label: item.label }))]}
+            onChange={(value) => setBatchTplType(value)}
+          />
+        )}
       </Modal>
     </div>
   )

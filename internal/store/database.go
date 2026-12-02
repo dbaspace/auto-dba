@@ -1,6 +1,7 @@
 package store
 
 import (
+	"context"
 	"database/sql"
 	"errors"
 	"strings"
@@ -14,7 +15,7 @@ const (
 	MaxDatabaseQueryTimeoutSec     = 120
 )
 
-const databaseCols = `id, COALESCE(tenant_id,''), instance_id, db_name, approvers, visibility, access_users, role_ids, tags, domains, query_timeout_sec, created_at, updated_at`
+const databaseCols = `id, COALESCE(tenant_id,''), instance_id, db_name, approvers, visibility, access_users, role_ids, tags, domains, query_timeout_sec, created_at, updated_at, COALESCE(approver_template_id,''), COALESCE(approver_template_by_type,'')`
 const databaseInsertCols = `id, instance_id, db_name, approvers, visibility, access_users, role_ids, tags, domains, query_timeout_sec, created_at, updated_at`
 
 // EffectiveQueryTimeout 未填或小于等于 0 时按 5 秒，超过 120 秒按 120 秒。
@@ -58,13 +59,21 @@ func normalizeDatabase(it *Database) {
 func scanDatabase(scanner interface {
 	Scan(dest ...any) error
 }) (*Database, error) {
+	it, _, err := scanDatabaseParts(scanner)
+	return it, err
+}
+
+func scanDatabaseParts(scanner interface {
+	Scan(dest ...any) error
+}) (*Database, string, error) {
 	var it Database
-	var approvers, visibility, accessUsers, roleIDs, tags, domains sql.NullString
+	var approvers, visibility, accessUsers, roleIDs, tags, domains, byType sql.NullString
 	if err := scanner.Scan(
-		&it.ID, &it.TenantID, &it.InstanceID, &it.DBName, &approvers, &visibility, &accessUsers, &roleIDs, &tags, &domains, &it.QueryTimeoutSec, &it.CreatedAt, &it.UpdatedAt,
+		&it.ID, &it.TenantID, &it.InstanceID, &it.DBName, &approvers, &visibility, &accessUsers, &roleIDs, &tags, &domains, &it.QueryTimeoutSec, &it.CreatedAt, &it.UpdatedAt, &it.ApproverTemplateID, &byType,
 	); err != nil {
-		return nil, err
+		return nil, "", err
 	}
+	rawTenant := strings.TrimSpace(it.TenantID)
 	if it.TenantID == "" {
 		it.TenantID = DefaultTenantID
 	}
@@ -73,18 +82,42 @@ func scanDatabase(scanner interface {
 	it.RoleIDs = decodeStringSlice(roleIDs.String)
 	it.Tags = decodeStringSlice(tags.String)
 	it.Domains = decodeStringSlice(domains.String)
+	it.ApproverTemplateByType = ParseApproverTemplateByType(byType.String)
 	it.Visibility = strings.TrimSpace(visibility.String)
 	if it.Visibility == "" {
 		it.Visibility = "global"
 	}
-	return &it, nil
+	return &it, rawTenant, nil
+}
+
+// ResolveListedDatabaseTenant 与 EffectiveDatabaseTenantID 的成功路径一致。
+// haveRaw 为 false 表示没读到原始列（查询失败），此时改用实例租户，再退回扫描值。
+func ResolveListedDatabaseTenant(raw string, haveRaw bool, instanceTenant, scanned, fallback string) string {
+	if haveRaw && strings.TrimSpace(raw) != "" {
+		return strings.TrimSpace(raw)
+	}
+	if s := strings.TrimSpace(instanceTenant); s != "" {
+		return s
+	}
+	if s := strings.TrimSpace(scanned); s != "" {
+		return s
+	}
+	return strings.TrimSpace(fallback)
 }
 
 func (d *DB) ListDatabases(instanceID, q string) ([]Database, error) {
-	return d.ListDatabasesInTenant("", instanceID, q)
+	return d.ListDatabasesContext(context.Background(), instanceID, q)
+}
+
+func (d *DB) ListDatabasesContext(ctx context.Context, instanceID, q string) ([]Database, error) {
+	return d.ListDatabasesInTenantContext(ctx, "", instanceID, q)
 }
 
 func (d *DB) ListDatabasesInTenant(tenantID, instanceID, q string) ([]Database, error) {
+	return d.ListDatabasesInTenantContext(context.Background(), tenantID, instanceID, q)
+}
+
+func (d *DB) ListDatabasesInTenantContext(ctx context.Context, tenantID, instanceID, q string) ([]Database, error) {
 	query := `SELECT ` + databaseCols + ` FROM tbl_databases WHERE 1=1`
 	var args []any
 	query, args = appendTenantFilter(query, args, tenantID)
@@ -98,7 +131,7 @@ func (d *DB) ListDatabasesInTenant(tenantID, instanceID, q string) ([]Database, 
 		args = append(args, like, like, like)
 	}
 	query += ` ORDER BY db_name`
-	rows, err := d.Query(query, args...)
+	rows, err := d.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -112,6 +145,39 @@ func (d *DB) ListDatabasesInTenant(tenantID, instanceID, q string) ([]Database, 
 		out = append(out, *it)
 	}
 	return out, rows.Err()
+}
+
+// LookupDatabaseTenantIDsContext 一次读出这批库的原始 tenant_id。空列保持空串，不填默认租户。
+func (d *DB) LookupDatabaseTenantIDsContext(ctx context.Context, ids []string) (map[string]string, error) {
+	out := map[string]string{}
+	for _, part := range chunkStrings(uniqueTrimmed(ids), idQueryChunk) {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		q := `SELECT id, COALESCE(tenant_id,'') FROM tbl_databases WHERE id IN (?` + strings.Repeat(",?", len(part)-1) + `)`
+		args := make([]any, len(part))
+		for i, id := range part {
+			args[i] = id
+		}
+		rows, err := d.QueryContext(ctx, q, args...)
+		if err != nil {
+			return nil, err
+		}
+		for rows.Next() {
+			var id, tid string
+			if err := rows.Scan(&id, &tid); err != nil {
+				rows.Close()
+				return nil, err
+			}
+			out[id] = strings.TrimSpace(tid)
+		}
+		err = rows.Err()
+		rows.Close()
+		if err != nil {
+			return nil, err
+		}
+	}
+	return out, nil
 }
 
 func (d *DB) GetDatabase(id string) (*Database, error) {
@@ -159,7 +225,11 @@ func (d *DB) CountDatabasesOnInstanceInTenant(instanceID, tenantID string) (int,
 }
 
 func (d *DB) ListInstanceIDsForTenantDatabases(tenantID string) ([]string, error) {
-	rows, err := d.Query(`SELECT DISTINCT instance_id FROM tbl_databases WHERE COALESCE(tenant_id,'')=? AND COALESCE(instance_id,'')<>''`,
+	return d.ListInstanceIDsForTenantDatabasesContext(context.Background(), tenantID)
+}
+
+func (d *DB) ListInstanceIDsForTenantDatabasesContext(ctx context.Context, tenantID string) ([]string, error) {
+	rows, err := d.QueryContext(ctx, `SELECT DISTINCT instance_id FROM tbl_databases WHERE COALESCE(tenant_id,'')=? AND COALESCE(instance_id,'')<>''`,
 		strings.TrimSpace(tenantID))
 	if err != nil {
 		return nil, err
@@ -177,12 +247,26 @@ func (d *DB) ListInstanceIDsForTenantDatabases(tenantID string) ([]string, error
 }
 
 func (d *DB) ListGrantedDatabases(toTenantID, toUserID, instanceID, q string) ([]Database, error) {
-	gs, err := d.ListTenantGrantsTo(toTenantID, toUserID)
+	return d.ListGrantedDatabasesContext(context.Background(), toTenantID, toUserID, instanceID, q)
+}
+
+func (d *DB) ListGrantedDatabasesContext(ctx context.Context, toTenantID, toUserID, instanceID, q string) ([]Database, error) {
+	gs, err := d.listTenantGrantsTo(ctx, toTenantID, toUserID)
 	if err != nil {
 		return nil, err
 	}
 	instanceID = strings.TrimSpace(instanceID)
 	q = strings.TrimSpace(q)
+	var ids []string
+	for _, g := range gs {
+		if g.ResourceType == "database" {
+			ids = append(ids, g.ResourceID)
+		}
+	}
+	found, err := d.getDatabasesByIDs(ctx, ids)
+	if err != nil {
+		return nil, err
+	}
 	var out []Database
 	seen := map[string]struct{}{}
 	for _, g := range gs {
@@ -192,8 +276,8 @@ func (d *DB) ListGrantedDatabases(toTenantID, toUserID, instanceID, q string) ([
 		if _, ok := seen[g.ResourceID]; ok {
 			continue
 		}
-		it, err := d.GetDatabase(g.ResourceID)
-		if err != nil || it == nil {
+		it := found[strings.TrimSpace(g.ResourceID)]
+		if it == nil {
 			continue
 		}
 		// from 须与当前归属一致，否则视为划拨后未迁移的脏授权
@@ -212,111 +296,163 @@ func (d *DB) ListGrantedDatabases(toTenantID, toUserID, instanceID, q string) ([
 	return out, nil
 }
 
+func (d *DB) GetDatabasesByIDsContext(ctx context.Context, ids []string) (map[string]*Database, error) {
+	return d.getDatabasesByIDs(ctx, ids)
+}
+
+func (d *DB) DatabasesByInstanceIDsContext(ctx context.Context, instanceIDs []string) (map[string][]Database, error) {
+	rows, err := d.listDatabasesByInstanceIDs(ctx, instanceIDs, "")
+	if err != nil {
+		return nil, err
+	}
+	out := make(map[string][]Database, len(rows))
+	for id, list := range rows {
+		dbs := make([]Database, 0, len(list))
+		for _, item := range list {
+			dbs = append(dbs, item.db)
+		}
+		out[id] = dbs
+	}
+	return out, nil
+}
+
+func (d *DB) getDatabasesByIDs(ctx context.Context, ids []string) (map[string]*Database, error) {
+	out := map[string]*Database{}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	for _, part := range chunkStrings(uniqueTrimmed(ids), idQueryChunk) {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		q := `SELECT ` + databaseCols + ` FROM tbl_databases WHERE id IN (?` + strings.Repeat(",?", len(part)-1) + `)`
+		args := make([]any, len(part))
+		for i, id := range part {
+			args[i] = id
+		}
+		rows, err := d.QueryContext(ctx, q, args...)
+		if err != nil {
+			return nil, err
+		}
+		for rows.Next() {
+			it, err := scanDatabase(rows)
+			if err != nil {
+				rows.Close()
+				return nil, err
+			}
+			out[it.ID] = it
+		}
+		err = rows.Err()
+		rows.Close()
+		if err != nil {
+			return nil, err
+		}
+	}
+	return out, nil
+}
+
+const idQueryChunk = 400
+
+func chunkStrings(ids []string, size int) [][]string {
+	if size < 1 {
+		size = idQueryChunk
+	}
+	var out [][]string
+	for len(ids) > 0 {
+		n := size
+		if n > len(ids) {
+			n = len(ids)
+		}
+		out = append(out, ids[:n])
+		ids = ids[n:]
+	}
+	return out
+}
+
+type listedDatabase struct {
+	db        Database
+	rawTenant string
+}
+
+// listDatabasesByInstanceIDs 按实例一批查出登记库。rawTenant 是列上的原始值，空列不改成默认租户。
+func (d *DB) listDatabasesByInstanceIDs(ctx context.Context, instanceIDs []string, q string) (map[string][]listedDatabase, error) {
+	out := map[string][]listedDatabase{}
+	ids := uniqueTrimmed(instanceIDs)
+	q = strings.TrimSpace(q)
+	for _, part := range chunkStrings(ids, idQueryChunk) {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		query := `SELECT ` + databaseCols + ` FROM tbl_databases WHERE instance_id IN (?` + strings.Repeat(",?", len(part)-1) + `)`
+		args := make([]any, 0, len(part)+3)
+		for _, id := range part {
+			args = append(args, id)
+		}
+		if q != "" {
+			like := "%" + q + "%"
+			query += ` AND (db_name LIKE ? OR COALESCE(tags,'') LIKE ? OR COALESCE(domains,'') LIKE ?)`
+			args = append(args, like, like, like)
+		}
+		query += ` ORDER BY db_name`
+		rows, err := d.QueryContext(ctx, query, args...)
+		if err != nil {
+			return nil, err
+		}
+		for rows.Next() {
+			it, raw, err := scanDatabaseParts(rows)
+			if err != nil {
+				rows.Close()
+				return nil, err
+			}
+			out[it.InstanceID] = append(out[it.InstanceID], listedDatabase{db: *it, rawTenant: raw})
+		}
+		err = rows.Err()
+		rows.Close()
+		if err != nil {
+			return nil, err
+		}
+	}
+	return out, nil
+}
+
 // OwnerTenantsViaInstanceAccess 返回：通过 instance/domain grant 或本租拥有域名，
 // 在指定实例上可见的「库归属租户」集合（key=tenant_id）。
 // instanceID 为空时聚合所有可达实例上的归属租户（用于 GET /databases 全量合并）。
 func (d *DB) OwnerTenantsViaInstanceAccess(toTenantID, toUserID, instanceID string) (map[string]struct{}, error) {
-	toTenantID = strings.TrimSpace(toTenantID)
-	instanceID = strings.TrimSpace(instanceID)
-	if toTenantID == "" {
-		return map[string]struct{}{}, nil
-	}
-	owners := map[string]struct{}{}
-	add := func(tid string) {
-		tid = strings.TrimSpace(tid)
-		// 本租自有库仍走 ListDatabasesInTenant + VisibleTo，避免展开路径绕过 private ACL
-		if tid == "" || tid == toTenantID {
-			return
-		}
-		owners[tid] = struct{}{}
-	}
-
-	gs, err := d.ListTenantGrantsTo(toTenantID, toUserID)
-	if err != nil {
-		return nil, err
-	}
-	for _, g := range gs {
-		from := strings.TrimSpace(g.FromTenantID)
-		switch g.ResourceType {
-		case "instance":
-			if instanceID != "" && strings.TrimSpace(g.ResourceID) != instanceID {
-				continue
-			}
-			inst, err := d.GetInstance(g.ResourceID)
-			if err != nil || inst == nil {
-				continue
-			}
-			if from != strings.TrimSpace(inst.TenantID) {
-				continue
-			}
-			add(from)
-		case "domain":
-			ad, err := d.GetAccessDomain(g.ResourceID)
-			if err != nil || ad == nil {
-				continue
-			}
-			if instanceID != "" && strings.TrimSpace(ad.InstanceID) != instanceID {
-				continue
-			}
-			if from != strings.TrimSpace(ad.TenantID) {
-				continue
-			}
-			add(from)
-		}
-	}
-
-	// 本租拥有该实例下任一域名 → 展开该实例上「非本租」已登记库的归属租户
-	//（覆盖：域名/实例已划到本租，库仍留在 default 或其它租户）
-	owned, err := d.ListAccessDomainsInTenant(toTenantID, "", "", "")
-	if err != nil {
-		return nil, err
-	}
-	seenInst := map[string]struct{}{}
-	for _, ad := range owned {
-		iid := strings.TrimSpace(ad.InstanceID)
-		if iid == "" {
-			continue
-		}
-		if instanceID != "" && iid != instanceID {
-			continue
-		}
-		if _, ok := seenInst[iid]; ok {
-			continue
-		}
-		seenInst[iid] = struct{}{}
-		dbs, err := d.ListDatabases(iid, "")
-		if err != nil {
-			return nil, err
-		}
-		for i := range dbs {
-			add(dbs[i].TenantID)
-		}
-		// 实例仍属外租且尚无已登记库时，保留实例归属以便后续登记可见
-		if len(dbs) == 0 {
-			inst, err := d.GetInstance(iid)
-			if err != nil {
-				return nil, err
-			}
-			if inst != nil {
-				add(inst.TenantID)
-			}
-		}
-	}
-	return owners, nil
+	return d.OwnerTenantsViaInstanceAccessContext(context.Background(), toTenantID, toUserID, instanceID)
 }
 
-// ListDatabasesViaInstanceAccess 按 instance/domain grant 与本租域名展开授权方（或实例归属）已登记库。
-// 不再二次 VisibleTo，与 ListGrantedDatabases 一致。
-func (d *DB) ListDatabasesViaInstanceAccess(toTenantID, toUserID, instanceID, q string) ([]Database, error) {
+func (d *DB) OwnerTenantsViaInstanceAccessContext(ctx context.Context, toTenantID, toUserID, instanceID string) (map[string]struct{}, error) {
+	ownersByInst, _, err := d.accessOwners(ctx, toTenantID, toUserID, instanceID, "", false)
+	if err != nil {
+		return nil, err
+	}
+	out := map[string]struct{}{}
+	for _, set := range ownersByInst {
+		for tid := range set {
+			out[tid] = struct{}{}
+		}
+	}
+	return out, nil
+}
+
+// accessOwners 汇总域名和授权展开出的「实例 -> 外租归属」。
+// withRows 为 true 时把这些实例上的登记库按实例分组返回，列表直接过滤，不再按实例逐条查询。
+func (d *DB) accessOwners(ctx context.Context, toTenantID, toUserID, instanceID, q string, withRows bool) (map[string]map[string]struct{}, map[string][]listedDatabase, error) {
 	toTenantID = strings.TrimSpace(toTenantID)
 	instanceID = strings.TrimSpace(instanceID)
 	q = strings.TrimSpace(q)
-	if toTenantID == "" {
-		return nil, nil
-	}
-
-	// instance_id → 可见归属租户
 	ownersByInst := map[string]map[string]struct{}{}
+	grouped := map[string][]listedDatabase{}
+	if toTenantID == "" {
+		return ownersByInst, grouped, nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, nil, err
+	}
 	ensure := func(iid string) map[string]struct{} {
 		m := ownersByInst[iid]
 		if m == nil {
@@ -338,85 +474,137 @@ func (d *DB) ListDatabasesViaInstanceAccess(toTenantID, toUserID, instanceID, q 
 		ensure(iid)[tid] = struct{}{}
 	}
 
-	gs, err := d.ListTenantGrantsTo(toTenantID, toUserID)
+	gs, err := d.listTenantGrantsTo(ctx, toTenantID, toUserID)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
+	}
+	var grantInstIDs, grantDomainIDs []string
+	for _, g := range gs {
+		switch g.ResourceType {
+		case "instance":
+			grantInstIDs = append(grantInstIDs, g.ResourceID)
+		case "domain":
+			grantDomainIDs = append(grantDomainIDs, g.ResourceID)
+		}
+	}
+	grantInsts, err := d.getInstancesByIDs(ctx, instanceCols, grantInstIDs)
+	if err != nil {
+		return nil, nil, err
+	}
+	grantDomains, err := d.getAccessDomainsByIDs(ctx, grantDomainIDs)
+	if err != nil {
+		return nil, nil, err
 	}
 	for _, g := range gs {
 		from := strings.TrimSpace(g.FromTenantID)
 		switch g.ResourceType {
 		case "instance":
 			iid := strings.TrimSpace(g.ResourceID)
-			inst, err := d.GetInstance(iid)
-			if err != nil || inst == nil {
-				continue
-			}
-			if from != strings.TrimSpace(inst.TenantID) {
+			inst := grantInsts[iid]
+			if inst == nil || from != strings.TrimSpace(inst.TenantID) {
 				continue
 			}
 			addOwner(iid, from)
 		case "domain":
-			ad, err := d.GetAccessDomain(g.ResourceID)
-			if err != nil || ad == nil {
-				continue
-			}
-			if from != strings.TrimSpace(ad.TenantID) {
+			ad := grantDomains[strings.TrimSpace(g.ResourceID)]
+			if ad == nil || from != strings.TrimSpace(ad.TenantID) {
 				continue
 			}
 			addOwner(ad.InstanceID, from)
 		}
 	}
 
-	owned, err := d.ListAccessDomainsInTenant(toTenantID, "", "", "")
+	owned, err := d.listAccessDomainsInTenant(ctx, toTenantID, "", "", "")
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
+	var ownedInst []string
 	seenInst := map[string]struct{}{}
 	for _, ad := range owned {
 		iid := strings.TrimSpace(ad.InstanceID)
-		if iid == "" {
-			continue
-		}
-		if instanceID != "" && iid != instanceID {
+		if iid == "" || (instanceID != "" && iid != instanceID) {
 			continue
 		}
 		if _, ok := seenInst[iid]; ok {
 			continue
 		}
 		seenInst[iid] = struct{}{}
-		// 本租拥有域名：展开该实例上所有非本租已登记库（库未随域名划拨时仍可见）
-		dbs, err := d.ListDatabases(iid, q)
+		ownedInst = append(ownedInst, iid)
+	}
+	grouped, err = d.listDatabasesByInstanceIDs(ctx, ownedInst, q)
+	if err != nil {
+		return nil, nil, err
+	}
+	var emptyInst []string
+	for _, iid := range ownedInst {
+		rows := grouped[iid]
+		if len(rows) == 0 {
+			emptyInst = append(emptyInst, iid)
+			continue
+		}
+		for i := range rows {
+			addOwner(iid, rows[i].db.TenantID)
+		}
+	}
+	if len(emptyInst) > 0 {
+		empties, err := d.getInstancesByIDs(ctx, instanceCols, emptyInst)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
-		for i := range dbs {
-			addOwner(iid, dbs[i].TenantID)
-		}
-		if len(dbs) == 0 {
-			inst, err := d.GetInstance(iid)
-			if err != nil {
-				return nil, err
-			}
-			if inst != nil {
+		for _, iid := range emptyInst {
+			if inst := empties[iid]; inst != nil {
 				addOwner(iid, inst.TenantID)
 			}
 		}
 	}
+	if withRows {
+		loaded := map[string]struct{}{}
+		for _, iid := range ownedInst {
+			loaded[iid] = struct{}{}
+		}
+		var more []string
+		for iid := range ownersByInst {
+			if _, ok := loaded[iid]; ok {
+				continue
+			}
+			more = append(more, iid)
+		}
+		extra, err := d.listDatabasesByInstanceIDs(ctx, more, q)
+		if err != nil {
+			return nil, nil, err
+		}
+		for iid, rows := range extra {
+			grouped[iid] = append(grouped[iid], rows...)
+		}
+	}
+	return ownersByInst, grouped, nil
+}
 
+// ListDatabasesViaInstanceAccess 按 instance/domain grant 与本租域名展开授权方（或实例归属）已登记库。
+// 不再二次 VisibleTo，与 ListGrantedDatabases 一致。
+func (d *DB) ListDatabasesViaInstanceAccess(toTenantID, toUserID, instanceID, q string) ([]Database, error) {
+	return d.ListDatabasesViaInstanceAccessContext(context.Background(), toTenantID, toUserID, instanceID, q)
+}
+
+func (d *DB) ListDatabasesViaInstanceAccessContext(ctx context.Context, toTenantID, toUserID, instanceID, q string) ([]Database, error) {
+	ownersByInst, grouped, err := d.accessOwners(ctx, toTenantID, toUserID, instanceID, q, true)
+	if err != nil || strings.TrimSpace(toTenantID) == "" {
+		return nil, err
+	}
 	var out []Database
 	seen := map[string]struct{}{}
 	for iid, owners := range ownersByInst {
 		for owner := range owners {
-			list, err := d.ListDatabasesInTenant(owner, iid, q)
-			if err != nil {
-				return nil, err
-			}
-			for _, it := range list {
-				if _, ok := seen[it.ID]; ok {
+			for _, item := range grouped[iid] {
+				// 与 ListDatabasesInTenant 一样按原始 tenant_id 过滤，空列不会当成默认租户。
+				if item.rawTenant != owner {
 					continue
 				}
-				seen[it.ID] = struct{}{}
-				out = append(out, it)
+				if _, ok := seen[item.db.ID]; ok {
+					continue
+				}
+				seen[item.db.ID] = struct{}{}
+				out = append(out, item.db)
 			}
 		}
 	}

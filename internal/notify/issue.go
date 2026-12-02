@@ -44,17 +44,41 @@ var saveNotifyAudit = func(db *store.DB, row *store.QueryAudit) error {
 	return db.CreateQueryAudit(row)
 }
 
-// IssueCreated 工单创建后通知审批人（邮件）。异步调用方应 go IssueCreated(...)。
+// IssueCreated 工单创建后通知当前审批人。异步调用方应 go IssueCreated(...)。
 func IssueCreated(db *store.DB, encKey string, issue *store.Issue) {
-	notifyApproverPending(db, encKey, issue, false)
+	notifyApproverPending(db, encKey, issue, approverNotice{Kind: noticeCreate})
 }
 
-// IssueAssigneeChanged 审核人转移后仅通知新人。
+// IssueAssigneeChanged 手工更换审核人后仅通知新人。
 func IssueAssigneeChanged(db *store.DB, encKey string, issue *store.Issue) {
-	notifyApproverPending(db, encKey, issue, true)
+	notifyApproverPending(db, encKey, issue, approverNotice{Kind: noticeTransfer})
 }
 
-func notifyApproverPending(db *store.DB, encKey string, issue *store.Issue, transferred bool) {
+// IssueStageAdvanced 上一级通过后通知下一级选定的人。
+func IssueStageAdvanced(db *store.DB, encKey string, issue *store.Issue, passedTitle, nextTitle string) {
+	notifyApproverPending(db, encKey, issue, approverNotice{Kind: noticeStage, PassedTitle: passedTitle, NextTitle: nextTitle})
+}
+
+// IssueRejected 驳回后只通知提交人。
+func IssueRejected(db *store.DB, encKey string, issue *store.Issue, stage, reason string) {
+	notifyApproverPending(db, encKey, issue, approverNotice{Kind: noticeReject, PassedTitle: stage, Reason: reason})
+}
+
+const (
+	noticeCreate   = "create"
+	noticeTransfer = "transfer"
+	noticeStage    = "stage"
+	noticeReject   = "reject"
+)
+
+type approverNotice struct {
+	Kind        string
+	PassedTitle string
+	NextTitle   string
+	Reason      string
+}
+
+func notifyApproverPending(db *store.DB, encKey string, issue *store.Issue, notice approverNotice) {
 	if issue == nil {
 		return
 	}
@@ -81,7 +105,7 @@ func notifyApproverPending(db *store.DB, encKey string, issue *store.Issue, tran
 		recordNotifyAudit(db, issue, nil, "", "notify:", "", false, "工单创建通知开关均未开启", 0)
 		return
 	}
-	recipients := collectApproverUsernames(issue)
+	recipients := noticeRecipients(issue, notice)
 	if len(recipients) == 0 && !wantRobot {
 		log.Printf("notify ticket pending: no approver usernames ticket=%s", issue.TicketNo)
 		recordNotifyAudit(db, issue, nil, "", "notify:", "", false, "没有审批人", 0)
@@ -101,15 +125,10 @@ func notifyApproverPending(db *store.DB, encKey string, issue *store.Issue, tran
 		linkWarn = ticketLinkLocalWarn
 		log.Printf("notify ticket pending: %s ticket=%s link=%s", linkWarn, issue.TicketNo, link)
 	}
-	subject := fmt.Sprintf("[auto-dba] 待审批工单 %s", issue.TicketNo)
-	intro := "有新的工单待您审批"
-	if transferred {
-		intro = "有工单的审核人已更换为您，请尽快审批"
-		subject = fmt.Sprintf("[auto-dba] 审核人已更换 · 工单 %s", issue.TicketNo)
-	}
+	subject, intro, extra := formatApproverNotice(issue, notice)
 	body := fmt.Sprintf(
 		"您好，\n\n%s：\n\n"+
-			"工单号：%s\n类型：%s\n库/对象：%s\n提交人：%s\n说明：%s\n\n"+
+			"工单号：%s\n类型：%s\n库/对象：%s\n提交人：%s\n说明：%s\n%s\n"+
 			"请打开：%s\n",
 		intro,
 		issue.TicketNo,
@@ -117,6 +136,7 @@ func notifyApproverPending(db *store.DB, encKey string, issue *store.Issue, tran
 		issue.DBName,
 		issue.Submitter,
 		strings.TrimSpace(issue.Description),
+		extra,
 		link,
 	)
 	statement := subject + "\n\n" + body
@@ -127,7 +147,7 @@ func notifyApproverPending(db *store.DB, encKey string, issue *store.Issue, tran
 	if wantLark && len(recipients) > 0 {
 		sendTicketLark(db, issue, recipients, subject, body, statement, linkWarn)
 	}
-	sendApproverChannels(db, ncfg, recipients, subject, body, link, issue.TicketNo)
+	sendApproverChannels(db, ncfg, recipients, subject, body, link, issue.TicketNo, notice.Kind != noticeReject)
 }
 
 // deliverApproverEmail 单独发送邮件。报错、卡住、未就绪或 panic 只记邮件审计，不阻塞其它渠道。
@@ -147,7 +167,7 @@ func deliverApproverEmail(db *store.DB, encKey string, issue *store.Issue, recip
 	}
 }
 
-func sendApproverChannels(db *store.DB, ncfg *store.NotifyConfig, usernames []string, subject, body, link, ticketNo string) {
+func sendApproverChannels(db *store.DB, ncfg *store.NotifyConfig, usernames []string, subject, body, link, ticketNo string, includeRobot bool) {
 	if ncfg == nil {
 		return
 	}
@@ -189,7 +209,7 @@ func sendApproverChannels(db *store.DB, ncfg *store.NotifyConfig, usernames []st
 		}
 	}
 
-	if ncfg.RobotsOnTicketCreate {
+	if includeRobot && ncfg.RobotsOnTicketCreate {
 		robots := NotifyModule().Robots
 		matched := 0
 		for i, r := range robots {
@@ -572,6 +592,104 @@ func sendToUsernames(db *store.DB, mailCfg mail.Config, usernames []string, subj
 	}
 }
 
+func formatApproverNotice(issue *store.Issue, notice approverNotice) (subject, intro, extra string) {
+	ticketNo := ""
+	if issue != nil {
+		ticketNo = issue.TicketNo
+	}
+	subject = fmt.Sprintf("[auto-dba] 待审批工单 %s", ticketNo)
+	intro = "有新的工单待您审批"
+	switch notice.Kind {
+	case noticeTransfer:
+		intro = "有工单的审核人已更换为您，请尽快审批"
+		subject = fmt.Sprintf("[auto-dba] 审核人已更换 · 工单 %s", ticketNo)
+	case noticeStage:
+		passed := strings.TrimSpace(notice.PassedTitle)
+		next := strings.TrimSpace(notice.NextTitle)
+		if passed == "" {
+			passed = "上一级"
+		}
+		if next == "" {
+			next = "当前审批"
+		}
+		intro = passed + "已通过，请你进行" + next
+		subject = fmt.Sprintf("[auto-dba] %s已通过 · 工单 %s", passed, ticketNo)
+	case noticeReject:
+		stage := strings.TrimSpace(notice.PassedTitle)
+		if stage == "" {
+			stage = "审批"
+		}
+		reason := strings.TrimSpace(notice.Reason)
+		if reason == "" {
+			reason = "未填写"
+		}
+		intro = "您提交的工单在「" + stage + "」被驳回"
+		subject = fmt.Sprintf("[auto-dba] 工单已驳回 %s", ticketNo)
+		extra = "驳回级别：" + stage + "\n原因：" + reason + "\n"
+	default:
+		if title := currentFlowStageTitle(issue); title != "" {
+			extra = "当前级别：" + title + "\n"
+		}
+	}
+	if (notice.Kind == noticeCreate || notice.Kind == noticeStage) && dqlPlainSensitiveExport(issue) {
+		extra += "本次为敏感列明文导出\n"
+	}
+	if extra != "" {
+		extra = "\n" + extra
+	}
+	return subject, intro, extra
+}
+
+func dqlPlainSensitiveExport(issue *store.Issue) bool {
+	if issue == nil || issue.IssueType != store.IssueTypeDQL {
+		return false
+	}
+	raw := strings.TrimSpace(issue.NeedRollback)
+	if raw == "" {
+		return false
+	}
+	var extra struct {
+		NeedSensitive bool  `json:"need_sensitive_data"`
+		EncryptExport *bool `json:"encrypt_export"`
+	}
+	if json.Unmarshal([]byte(raw), &extra) != nil {
+		return false
+	}
+	if extra.EncryptExport != nil && *extra.EncryptExport {
+		return false
+	}
+	return extra.NeedSensitive
+}
+
+func currentFlowStageTitle(issue *store.Issue) string {
+	if issue == nil {
+		return ""
+	}
+	flow := store.ParseApprovalFlow(issue.ApprovalFlow)
+	if flow == nil || len(flow.Stages) == 0 {
+		return ""
+	}
+	index := flow.Current
+	if index < 0 || index >= len(flow.Stages) {
+		index = 0
+	}
+	return strings.TrimSpace(flow.Stages[index].Title)
+}
+
+func noticeRecipients(issue *store.Issue, notice approverNotice) []string {
+	if issue == nil {
+		return nil
+	}
+	if notice.Kind == noticeReject {
+		name := strings.TrimSpace(issue.Submitter)
+		if name == "" {
+			return nil
+		}
+		return store.ExpandApproverNames([]string{name})
+	}
+	return collectApproverUsernames(issue)
+}
+
 func collectApproverUsernames(issue *store.Issue) []string {
 	if issue == nil {
 		return nil
@@ -591,8 +709,8 @@ func collectApproverUsernames(issue *store.Issue) []string {
 			}
 		}
 	}
-	// DQL 多级审批只通知当前关审批人（assigned_to）；推进后由 IssueAssigneeChanged 再通知下一关。
-	if issue.IssueType == store.IssueTypeDQL {
+	// 多级流程和导出多关都只通知当前 assigned_to。有流程快照时不再把 need_rollback 里的 DBA、安全审批人加进来。
+	if issue.IssueType == store.IssueTypeDQL || store.ParseApprovalFlow(issue.ApprovalFlow) != nil {
 		add(issue.AssignedTo)
 		return out
 	}

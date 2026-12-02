@@ -113,7 +113,16 @@ func (h *TicketHandler) dqlPhaseDenyMessage(it *store.Issue) string {
 	if phase != "dba" && phase != "security" {
 		return ""
 	}
-	return "仅敏感数据脱敏中配置的导出审批人可审批当前关"
+	label := "DBA"
+	if phase == "security" {
+		label = "安全"
+	}
+	who := fmt.Sprintf("仅%s审批关的导出审批人、平台管理员或全局审核白名单可审批", label)
+	ex, err := parseDQLApprovalExtra(it.NeedRollback)
+	if err == nil && ex != nil && ex.RowCount > dqlPlainApprovalRows {
+		return "导出超过500行，" + who
+	}
+	return who
 }
 
 func (h *TicketHandler) validateDQLPhaseTransfer(it *store.Issue, newAssignee string) string {

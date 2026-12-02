@@ -131,6 +131,7 @@ export const PAGE_ROUTES = [
   { path: '/config/domains', title: '域名管理' },
   { path: '/config/accounts', title: '账号管理' },
   { path: '/config/review-rules', title: '审核规则' },
+  { path: '/config/approver-templates', title: '审核人模版' },
   { path: '/config/sql-insight', title: 'SQL 洞察设置' },
   { path: '/config/args', title: '全局参数' },
   { path: '/config/system-notice', title: '系统通知' },

@@ -1,6 +1,7 @@
 package store
 
 import (
+	"context"
 	"database/sql"
 	"errors"
 	"fmt"
@@ -120,11 +121,45 @@ func scanAccessDomain(row interface{ Scan(dest ...any) error }) (*AccessDomain, 
 }
 
 func (d *DB) GetAccessDomain(id string) (*AccessDomain, error) {
-	it, err := scanAccessDomain(d.QueryRow(`SELECT `+accessDomainCols+` FROM tbl_access_domains WHERE id=?`, id))
-	if errors.Is(err, sql.ErrNoRows) {
-		return nil, nil
+	found, err := d.getAccessDomainsByIDs(context.Background(), []string{id})
+	if err != nil || found == nil {
+		return nil, err
 	}
-	return it, err
+	return found[strings.TrimSpace(id)], nil
+}
+
+func (d *DB) getAccessDomainsByIDs(ctx context.Context, ids []string) (map[string]*AccessDomain, error) {
+	out := map[string]*AccessDomain{}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	for _, part := range chunkStrings(uniqueTrimmed(ids), idQueryChunk) {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		args := make([]any, len(part))
+		for i, id := range part {
+			args[i] = id
+		}
+		rows, err := d.QueryContext(ctx, `SELECT `+accessDomainCols+` FROM tbl_access_domains WHERE id IN (?`+strings.Repeat(",?", len(part)-1)+`)`, args...)
+		if err != nil {
+			return nil, err
+		}
+		for rows.Next() {
+			it, err := scanAccessDomain(rows)
+			if err != nil {
+				rows.Close()
+				return nil, err
+			}
+			out[it.ID] = it
+		}
+		err = rows.Err()
+		rows.Close()
+		if err != nil {
+			return nil, err
+		}
+	}
+	return out, nil
 }
 
 // ListAccessDomainsByInstance 返回该实例在域名管理中的地址。dbType 为空则不按引擎过滤。
@@ -173,6 +208,13 @@ func (d *DB) GetAccessDomainByDomainType(domain, dbType string) (*AccessDomain, 
 }
 
 func (d *DB) ListAccessDomains(dbType, envCode, q string) ([]AccessDomain, error) {
+	return d.ListAccessDomainsContext(context.Background(), dbType, envCode, q)
+}
+
+func (d *DB) ListAccessDomainsContext(ctx context.Context, dbType, envCode, q string) ([]AccessDomain, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	dbType = NormalizeEngineType(dbType)
 	envCode = strings.TrimSpace(envCode)
 	q = strings.TrimSpace(q)
@@ -192,7 +234,7 @@ func (d *DB) ListAccessDomains(dbType, envCode, q string) ([]AccessDomain, error
 		args = append(args, like, like, like)
 	}
 	query += ` ORDER BY created_at DESC, domain`
-	rows, err := d.Query(query, args...)
+	rows, err := d.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -209,6 +251,21 @@ func (d *DB) ListAccessDomains(dbType, envCode, q string) ([]AccessDomain, error
 }
 
 func (d *DB) ListAccessDomainsInTenant(tenantID, dbType, envCode, q string) ([]AccessDomain, error) {
+	return d.ListAccessDomainsInTenantContext(context.Background(), tenantID, dbType, envCode, q)
+}
+
+func (d *DB) ListAccessDomainsInTenantContext(ctx context.Context, tenantID, dbType, envCode, q string) ([]AccessDomain, error) {
+	return d.listAccessDomainsInTenant(ctx, tenantID, dbType, envCode, q)
+}
+
+func (d *DB) GetAccessDomainsByIDsContext(ctx context.Context, ids []string) (map[string]*AccessDomain, error) {
+	return d.getAccessDomainsByIDs(ctx, ids)
+}
+
+func (d *DB) listAccessDomainsInTenant(ctx context.Context, tenantID, dbType, envCode, q string) ([]AccessDomain, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	tenantID = strings.TrimSpace(tenantID)
 	dbType = NormalizeEngineType(dbType)
 	envCode = strings.TrimSpace(envCode)
@@ -229,7 +286,7 @@ func (d *DB) ListAccessDomainsInTenant(tenantID, dbType, envCode, q string) ([]A
 		args = append(args, like, like, like)
 	}
 	query += ` ORDER BY created_at DESC, domain`
-	rows, err := d.Query(query, args...)
+	rows, err := d.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -282,24 +339,51 @@ func (d *DB) InstanceReachableViaAccessDomain(instanceID, tenantID, userID strin
 }
 
 func (d *DB) ListGrantedAccessDomains(toTenantID, toUserID, dbType, envCode, q string) ([]AccessDomain, error) {
-	gs, err := d.ListTenantGrantsTo(toTenantID, toUserID)
+	return d.ListGrantedAccessDomainsContext(context.Background(), toTenantID, toUserID, dbType, envCode, q)
+}
+
+func (d *DB) ListGrantedAccessDomainsContext(ctx context.Context, toTenantID, toUserID, dbType, envCode, q string) ([]AccessDomain, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	gs, err := d.ListTenantGrantsToContext(ctx, toTenantID, toUserID)
 	if err != nil {
 		return nil, err
 	}
 	dbType = NormalizeEngineType(dbType)
 	envCode = strings.TrimSpace(envCode)
 	q = strings.TrimSpace(q)
+	var ids []string
+	seenID := map[string]struct{}{}
+	for _, g := range gs {
+		if g.ResourceType != "domain" {
+			continue
+		}
+		id := strings.TrimSpace(g.ResourceID)
+		if id == "" {
+			continue
+		}
+		if _, ok := seenID[id]; ok {
+			continue
+		}
+		seenID[id] = struct{}{}
+		ids = append(ids, id)
+	}
+	found, err := d.getAccessDomainsByIDs(ctx, ids)
+	if err != nil {
+		return nil, err
+	}
 	var out []AccessDomain
 	seen := map[string]struct{}{}
 	for _, g := range gs {
 		if g.ResourceType != "domain" {
 			continue
 		}
-		if _, ok := seen[g.ResourceID]; ok {
+		it := found[strings.TrimSpace(g.ResourceID)]
+		if it == nil {
 			continue
 		}
-		it, err := d.GetAccessDomain(g.ResourceID)
-		if err != nil || it == nil {
+		if _, ok := seen[it.ID]; ok {
 			continue
 		}
 		if strings.TrimSpace(g.FromTenantID) != strings.TrimSpace(it.TenantID) {

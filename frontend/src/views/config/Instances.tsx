@@ -13,6 +13,7 @@ import {
   parseInstanceTypes,
   type InstanceTypeOption,
 } from '../../utils/instanceTypes'
+import { ApproverTemplateFields, type ApproverTemplateOption } from './ApproverTemplateBinds'
 import './Instances.css'
 
 type TypeOption = InstanceTypeOption
@@ -41,6 +42,8 @@ interface InstanceRow {
   access_users?: string[]
   role_ids?: string[]
   approvers?: string[]
+  approver_template_id?: string
+  approver_template_by_type?: Record<string, string>
   description?: string
 }
 
@@ -195,6 +198,7 @@ export default function Instances() {
   const [visible, setVisible] = useState(false)
   const [testing, setTesting] = useState(false)
   const [form, setForm] = useState<InstanceRow>({})
+  const [templateOptions, setTemplateOptions] = useState<ApproverTemplateOption[]>([])
   const [cloudAccounts, setCloudAccounts] = useState<any[]>([])
   const [approverText, setApproverText] = useState('admin')
   const [activeType, setActiveType] = useState('')
@@ -475,6 +479,25 @@ export default function Instances() {
     await load()
   }
 
+  async function loadTemplates(tenantId?: string) {
+    const tid = String(tenantId || currentTenantId || '').trim()
+    if (!tid) {
+      setTemplateOptions([])
+      return
+    }
+    try {
+      const { data } = await api.get('/approver-templates', { params: { tenant_id: tid }, silent: true })
+      const list = Array.isArray(data?.data) ? data.data : []
+      setTemplateOptions(list.map((item: { id?: string; name?: string; issue_type?: string }) => ({
+        id: String(item.id || ''),
+        name: String(item.name || ''),
+        issue_type: String(item.issue_type || ''),
+      })).filter((item: { id: string }) => item.id))
+    } catch {
+      setTemplateOptions([])
+    }
+  }
+
   function open(row?: InstanceRow) {
     const tabType = activeType !== OTHER ? activeType : ''
     const creatingHost = isHostType(tabType)
@@ -515,6 +538,7 @@ export default function Instances() {
     setForm(next)
     setApproverText((next.approvers || []).join(','))
     setVisible(true)
+    void loadTemplates(row?.tenant_id || currentTenantId)
     void loadAclOptions(row?.tenant_id || currentTenantId)
     loadRegionEnvs(next.region_id)
   }
@@ -578,6 +602,11 @@ export default function Instances() {
     if (!String(payload.password || '').trim()) delete payload.password
     if (payload.id) {
       await api.put('/instances/' + payload.id, payload)
+      await api.put('/instances/' + payload.id + '/approver-template', {
+        template_id: payload.approver_template_id || '',
+        by_type: payload.approver_template_by_type || {},
+        write_by_type: true,
+      })
       message.success('已保存')
     } else {
       const { data } = await api.post('/instances', payload)
@@ -1371,6 +1400,18 @@ export default function Instances() {
               </div>
             </div>
           ) : null}
+          <div className="fi">
+            <label>审核人模版</label>
+            <div className="fi-body">
+              <ApproverTemplateFields
+                templates={templateOptions}
+                legacyId={form.approver_template_id}
+                byType={form.approver_template_by_type}
+                onChange={({ legacyId, byType }) => setForm((f) => ({ ...f, approver_template_id: legacyId, approver_template_by_type: byType }))}
+                hint="未单独绑某一类模版的库，这一类工单仍先由该库审核人审，再走实例或租户上这一类或未分类模版。"
+              />
+            </div>
+          </div>
           <div className="fi">
             <label>审批人</label>
             <Select

@@ -203,6 +203,7 @@ func Init(e *gin.Engine, d Deps) {
 		secured.GET("/tenant-acl-options", d.Tenant.ACLOptions)
 		secured.GET("/tenants", requireURN(store.URNSidebarTenants), d.Tenant.List)
 		secured.POST("/tenants", requireURN(store.URNTenantsCreate), d.Tenant.Create)
+		secured.PUT("/tenants/:id/approver-template", requireURN(store.URNTenantsEdit), d.Tenant.SetApproverTemplate)
 		secured.PUT("/tenants/:id", requireURN(store.URNTenantsEdit), d.Tenant.Update)
 		secured.DELETE("/tenants/:id", requireURN(store.URNTenantsDelete), d.Tenant.Delete)
 		secured.GET("/tenants/:id/members", requireURN(store.URNTenantsMembers), d.Tenant.ListMembers)
@@ -310,6 +311,7 @@ func Init(e *gin.Engine, d Deps) {
 	secured.POST("/instances/test-connection", d.Inst.TestConnection)
 	secured.POST("/instances/sync-hosts-from-monitor", requireURN(store.URNInstancesCreate), d.Inst.SyncHostsFromMonitor)
 	secured.GET("/instances/:id", d.Inst.Get)
+	secured.PUT("/instances/:id/approver-template", requireURN(store.URNInstancesEdit), d.Inst.SetApproverTemplate)
 	secured.PUT("/instances/:id", requireURN(store.URNInstancesEdit), d.Inst.Update)
 	secured.POST("/instances/:id/sync-cloud", requireURN(store.URNInstancesEdit), d.Inst.SyncCloud)
 	secured.POST("/instances/:id/assign-tenant", requireURN(store.URNTenantsImpersonate), d.Inst.AssignTenant)
@@ -337,6 +339,8 @@ func Init(e *gin.Engine, d Deps) {
 	secured.POST("/databases", requireURN(store.URNDatabasesCreate), d.DB.Create)
 	secured.POST("/databases/batch", requireURN(store.URNDatabasesCreate), d.DB.CreateBatch)
 	secured.POST("/databases/assign-tenant", requireURN(store.URNTenantsImpersonate), d.DB.AssignTenantBatch)
+	secured.POST("/databases/batch-approver-template", requireURN(store.URNDatabasesEdit), d.DB.BatchApproverTemplate)
+	secured.PUT("/databases/:id/approver-template", requireURN(store.URNDatabasesEdit), d.DB.SetApproverTemplate)
 	secured.POST("/databases/batch-approvers", requireURN(store.URNDatabasesEdit), d.DB.BatchApprovers)
 	secured.POST("/databases/batch-remove-approvers", requireURN(store.URNDatabasesEdit), d.DB.BatchRemoveApprovers)
 	secured.POST("/databases/batch-access-users", requireURN(store.URNDatabasesEdit), d.DB.BatchAccessUsers)
@@ -592,6 +596,13 @@ func Init(e *gin.Engine, d Deps) {
 		jg.POST("/:key/trigger", requireURN(store.URNScheduledJobsTrigger), d.Jobs.Trigger)
 	}
 
+	tplView := requireURN(store.URNSidebarApproverTemplates)
+	secured.GET("/approver-templates", d.Ticket.ListApproverTemplates)
+	secured.GET("/approver-templates/platform-users", tplView, d.Ticket.ListApproverTemplateUsers)
+	secured.POST("/approver-templates", tplView, d.Ticket.CreateApproverTemplate)
+	secured.PUT("/approver-templates/:id", tplView, d.Ticket.UpdateApproverTemplate)
+	secured.DELETE("/approver-templates/:id", tplView, d.Ticket.DeleteApproverTemplate)
+
 	t := secured.Group("/tickets")
 	t.GET("/targets", d.Ticket.GetTargets)
 	t.GET("/db-types", d.Ticket.ListDBTypes)
@@ -616,6 +627,7 @@ func Init(e *gin.Engine, d Deps) {
 	t.POST("/:id/stop", d.Ticket.Stop)
 	t.POST("/:id/export", d.Ticket.Export)
 	t.GET("/:id/export/file", d.Ticket.ExportFile)
+	t.POST("/:id/preview", d.Ticket.PreviewDQL)
 
 	cd := secured.Group("/create-db")
 	cd.GET("/instances", d.CreateDB.ListInstances)

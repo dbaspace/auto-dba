@@ -1,0 +1,52 @@
+.approval-flow-note {
+  margin-bottom: 10px;
+  color: #b45309;
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.approval-flow-step {
+  display: flex;
+  gap: 10px;
+}
+
+.approval-flow-rail {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  width: 16px;
+  flex: none;
+}
+
+.approval-flow-dot {
+  width: 14px;
+  height: 14px;
+  margin-top: 2px;
+  border: 1.5px dashed #9ca3af;
+  border-radius: 50%;
+  background: #fff;
+  flex: none;
+}
+
+.approval-flow-dot.is-set {
+  border: 1.5px solid #16a34a;
+  background: #16a34a;
+}
+
+.approval-flow-line {
+  width: 1px;
+  flex: 1;
+  min-height: 12px;
+  background: #d1d5db;
+}
+
+.approval-flow-body {
+  flex: 1;
+  min-width: 0;
+  padding-bottom: 12px;
+}
+
+.approval-flow-title {
+  margin-bottom: 4px;
+  line-height: 20px;
+}

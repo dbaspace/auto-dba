@@ -152,30 +152,52 @@ func (h *InstanceHandler) loadInstance(c *gin.Context, id string) (*store.Instan
 	return resolveInstanceInTenant(h.Store, c, id)
 }
 
-func (h *InstanceHandler) mergeHostedInstances(list []store.Instance, tid, dbType, q string) ([]store.Instance, error) {
-	ids, err := h.Store.ListInstanceIDsForTenantDatabases(tid)
+func (h *InstanceHandler) mergeHostedInstances(ctx context.Context, list []store.Instance, tid, dbType, q string) ([]store.Instance, error) {
+	ids, err := h.Store.ListInstanceIDsForTenantDatabasesContext(ctx, tid)
 	if err != nil {
 		return list, err
 	}
-	return appendInstancesByIDs(h.Store, list, ids, dbType, q)
+	return appendInstancesByIDsPage(ctx, h.Store, list, ids, dbType, q)
 }
 
 // mergeGrantedInstances 合并「被授库父实例」与 instance 级授权；应在 FilterVisible 之后调用，避免他租 private 被滤掉。
-func (h *InstanceHandler) mergeGrantedInstances(list []store.Instance, tid, userID, dbType, q string) ([]store.Instance, error) {
-	ids, err := grantedVisibleInstanceIDs(h.Store, tid, userID)
+func (h *InstanceHandler) mergeGrantedInstances(ctx context.Context, list []store.Instance, tid, userID, dbType, q string) ([]store.Instance, error) {
+	ids, err := grantedVisibleInstanceIDsContext(ctx, h.Store, tid, userID)
 	if err != nil {
 		return list, err
 	}
-	return appendInstancesByIDs(h.Store, list, ids, dbType, q)
+	return appendInstancesByIDsPage(ctx, h.Store, list, ids, dbType, q)
 }
 
 func appendInstancesByIDs(db *store.DB, list []store.Instance, ids []string, dbType, q string) ([]store.Instance, error) {
+	return appendInstancesByIDsContext(context.Background(), db, list, ids, dbType, q)
+}
+
+func appendInstancesByIDsContext(ctx context.Context, db *store.DB, list []store.Instance, ids []string, dbType, q string) ([]store.Instance, error) {
+	return appendInstancesByIDsWith(ctx, db, list, ids, dbType, q, false)
+}
+
+func appendInstancesByIDsPage(ctx context.Context, db *store.DB, list []store.Instance, ids []string, dbType, q string) ([]store.Instance, error) {
+	return appendInstancesByIDsWith(ctx, db, list, ids, dbType, q, true)
+}
+
+func appendInstancesByIDsWith(ctx context.Context, db *store.DB, list []store.Instance, ids []string, dbType, q string, page bool) ([]store.Instance, error) {
 	seen := map[string]struct{}{}
 	for i := range list {
 		seen[list[i].ID] = struct{}{}
 	}
 	dbType = strings.TrimSpace(dbType)
 	q = strings.ToLower(strings.TrimSpace(q))
+	var found map[string]*store.Instance
+	var err error
+	if page {
+		found, err = db.GetInstancesByIDsPageContext(ctx, ids)
+	} else {
+		found, err = db.GetInstancesByIDsContext(ctx, ids)
+	}
+	if err != nil {
+		return list, err
+	}
 	for _, id := range ids {
 		id = strings.TrimSpace(id)
 		if id == "" {
@@ -184,10 +206,7 @@ func appendInstancesByIDs(db *store.DB, list []store.Instance, ids []string, dbT
 		if _, ok := seen[id]; ok {
 			continue
 		}
-		it, err := db.GetInstance(id)
-		if err != nil {
-			return list, err
-		}
+		it := found[id]
 		if it == nil {
 			continue
 		}
@@ -209,6 +228,10 @@ func appendInstancesByIDs(db *store.DB, list []store.Instance, ids []string, dbT
 // grantedVisibleInstanceIDs 被授 database 的父实例 + instance/domain 授权，
 // 以及本租拥有、指向外租实例的域名（与 ListDatabasesViaInstanceAccess 对齐）。
 func grantedVisibleInstanceIDs(db *store.DB, tid, userID string) ([]string, error) {
+	return grantedVisibleInstanceIDsContext(context.Background(), db, tid, userID)
+}
+
+func grantedVisibleInstanceIDsContext(ctx context.Context, db *store.DB, tid, userID string) ([]string, error) {
 	if db == nil {
 		return nil, nil
 	}
@@ -225,14 +248,31 @@ func grantedVisibleInstanceIDs(db *store.DB, tid, userID string) ([]string, erro
 		seen[id] = struct{}{}
 		out = append(out, id)
 	}
-	extra, err := db.ListGrantedDatabases(tid, userID, "", "")
+	extra, err := db.ListGrantedDatabasesContext(ctx, tid, userID, "", "")
 	if err != nil {
 		return nil, err
 	}
 	for i := range extra {
 		add(extra[i].InstanceID)
 	}
-	gs, err := db.ListTenantGrantsTo(tid, userID)
+	gs, err := db.ListTenantGrantsToContext(ctx, tid, userID)
+	if err != nil {
+		return nil, err
+	}
+	var grantInstIDs, grantDomainIDs []string
+	for _, g := range gs {
+		switch g.ResourceType {
+		case "instance":
+			grantInstIDs = append(grantInstIDs, g.ResourceID)
+		case "domain":
+			grantDomainIDs = append(grantDomainIDs, g.ResourceID)
+		}
+	}
+	grantInsts, err := db.GetInstancesByIDsContext(ctx, grantInstIDs)
+	if err != nil {
+		return nil, err
+	}
+	grantDomains, err := db.GetAccessDomainsByIDsContext(ctx, grantDomainIDs)
 	if err != nil {
 		return nil, err
 	}
@@ -240,8 +280,8 @@ func grantedVisibleInstanceIDs(db *store.DB, tid, userID string) ([]string, erro
 		from := strings.TrimSpace(g.FromTenantID)
 		switch g.ResourceType {
 		case "instance":
-			inst, err := db.GetInstance(g.ResourceID)
-			if err != nil || inst == nil {
+			inst := grantInsts[strings.TrimSpace(g.ResourceID)]
+			if inst == nil {
 				continue
 			}
 			if from != "" && from != strings.TrimSpace(inst.TenantID) {
@@ -249,8 +289,8 @@ func grantedVisibleInstanceIDs(db *store.DB, tid, userID string) ([]string, erro
 			}
 			add(g.ResourceID)
 		case "domain":
-			ad, err := db.GetAccessDomain(g.ResourceID)
-			if err != nil || ad == nil {
+			ad := grantDomains[strings.TrimSpace(g.ResourceID)]
+			if ad == nil {
 				continue
 			}
 			if from != "" && from != strings.TrimSpace(ad.TenantID) {
@@ -260,17 +300,24 @@ func grantedVisibleInstanceIDs(db *store.DB, tid, userID string) ([]string, erro
 		}
 	}
 	// 本租拥有域名指向外租实例 → 配置页需能解析父实例 db_type
-	owned, err := db.ListAccessDomainsInTenant(tid, "", "", "")
+	owned, err := db.ListAccessDomainsInTenantContext(ctx, tid, "", "", "")
+	if err != nil {
+		return nil, err
+	}
+	var ownedInstIDs []string
+	for _, ad := range owned {
+		if iid := strings.TrimSpace(ad.InstanceID); iid != "" {
+			ownedInstIDs = append(ownedInstIDs, iid)
+		}
+	}
+	ownedInsts, err := db.GetInstancesByIDsContext(ctx, ownedInstIDs)
 	if err != nil {
 		return nil, err
 	}
 	for _, ad := range owned {
 		iid := strings.TrimSpace(ad.InstanceID)
-		if iid == "" {
-			continue
-		}
-		inst, err := db.GetInstance(iid)
-		if err != nil || inst == nil {
+		inst := ownedInsts[iid]
+		if inst == nil {
 			continue
 		}
 		if strings.TrimSpace(inst.TenantID) == strings.TrimSpace(tid) {
@@ -279,7 +326,7 @@ func grantedVisibleInstanceIDs(db *store.DB, tid, userID string) ([]string, erro
 		add(iid)
 	}
 	// 与 viaAccess 展开结果再对齐一次（含 instance grant 展开出的库父实例）
-	via, err := db.ListDatabasesViaInstanceAccess(tid, userID, "", "")
+	via, err := db.ListDatabasesViaInstanceAccessContext(ctx, tid, userID, "", "")
 	if err != nil {
 		return nil, err
 	}
@@ -289,22 +336,33 @@ func grantedVisibleInstanceIDs(db *store.DB, tid, userID string) ([]string, erro
 	return out, nil
 }
 
+func writeListErr(c *gin.Context, err error) bool {
+	if err == nil {
+		return false
+	}
+	if c.Request != nil && c.Request.Context().Err() != nil {
+		return true
+	}
+	c.JSON(http.StatusInternalServerError, gin.H{"message": err.Error()})
+	return true
+}
+
 func (h *InstanceHandler) List(c *gin.Context) {
+	ctx := c.Request.Context()
 	tid := middleware.TenantID(c)
 	forceTenant := listScopeTenant(c)
 	auditing := platformAdminAuditing(h.Store, c)
 	var list []store.Instance
 	var err error
 	if auditing && !forceTenant {
-		list, err = h.Store.ListInstances(c.Query("db_type"), c.Query("q"))
+		list, err = h.Store.ListInstancesPageContext(ctx, "", c.Query("db_type"), c.Query("q"))
 	} else {
-		list, err = h.Store.ListInstancesInTenant(tid, c.Query("db_type"), c.Query("q"))
+		list, err = h.Store.ListInstancesPageContext(ctx, tid, c.Query("db_type"), c.Query("q"))
 		if err == nil {
-			list, err = h.mergeHostedInstances(list, tid, c.Query("db_type"), c.Query("q"))
+			list, err = h.mergeHostedInstances(ctx, list, tid, c.Query("db_type"), c.Query("q"))
 		}
 	}
-	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"message": err.Error()})
+	if writeListErr(c, err) {
 		return
 	}
 	if list == nil {
@@ -312,9 +370,8 @@ func (h *InstanceHandler) List(c *gin.Context) {
 	}
 	list = store.FilterVisibleInstancesByTenant(list, viewerForRequest(h.Store, c))
 	if !auditing || forceTenant {
-		list, err = h.mergeGrantedInstances(list, tid, middleware.UserID(c), c.Query("db_type"), c.Query("q"))
-		if err != nil {
-			c.JSON(http.StatusInternalServerError, gin.H{"message": err.Error()})
+		list, err = h.mergeGrantedInstances(ctx, list, tid, middleware.UserID(c), c.Query("db_type"), c.Query("q"))
+		if writeListErr(c, err) {
 			return
 		}
 	}
@@ -1639,9 +1696,12 @@ func mergeLive(live []dbprobe.Item, registered []store.Database) []liveDBItem {
 	return out
 }
 
-func (h *DatabaseHandler) enrichDatabaseTenants(list []store.Database) {
+func (h *DatabaseHandler) enrichDatabaseTenants(ctx context.Context, list []store.Database) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	names := map[string]string{}
-	if ts, err := h.Store.ListTenants(); err == nil {
+	if ts, err := h.Store.ListTenantsContext(ctx); err == nil {
 		for _, t := range ts {
 			names[t.ID] = t.Name
 			if t.Name == "" {
@@ -1649,20 +1709,36 @@ func (h *DatabaseHandler) enrichDatabaseTenants(list []store.Database) {
 			}
 		}
 	}
-	instCache := map[string]*store.Instance{}
-	if all, err := h.Store.ListInstances("", ""); err == nil {
-		for i := range all {
-			it := &all[i]
-			instCache[it.ID] = it
+	instIDs := make([]string, 0, len(list))
+	for i := range list {
+		if id := strings.TrimSpace(list[i].InstanceID); id != "" {
+			instIDs = append(instIDs, id)
 		}
 	}
+	briefs, _ := h.Store.ListInstanceLabelsContext(ctx, instIDs)
+	ids := make([]string, 0, len(list))
 	for i := range list {
-		iid := list[i].InstanceID
-		inst := instCache[iid]
-		list[i].TenantID = h.Store.EffectiveDatabaseTenantID(list[i].ID, iid, list[i].TenantID, "")
-		if inst != nil {
-			list[i].InstanceName = inst.Name
+		if id := strings.TrimSpace(list[i].ID); id != "" {
+			ids = append(ids, id)
 		}
+	}
+	raws, rawErr := h.Store.LookupDatabaseTenantIDsContext(ctx, ids)
+	if rawErr != nil {
+		raws = nil
+	}
+	for i := range list {
+		iid := strings.TrimSpace(list[i].InstanceID)
+		brief := briefs[iid]
+		instTenant := ""
+		if brief.ID != "" {
+			list[i].InstanceName = brief.Name
+			instTenant = brief.TenantID
+		}
+		raw := ""
+		if raws != nil {
+			raw = raws[list[i].ID]
+		}
+		list[i].TenantID = store.ResolveListedDatabaseTenant(raw, rawErr == nil, instTenant, list[i].TenantID, "")
 		if n := names[list[i].TenantID]; n != "" {
 			list[i].TenantName = n
 		}
@@ -1670,18 +1746,18 @@ func (h *DatabaseHandler) enrichDatabaseTenants(list []store.Database) {
 }
 
 func (h *DatabaseHandler) List(c *gin.Context) {
+	ctx := c.Request.Context()
 	tid := middleware.TenantID(c)
 	forceTenant := listScopeTenant(c)
 	auditing := platformAdminAuditing(h.Store, c)
 	var list []store.Database
 	var err error
 	if auditing && !forceTenant {
-		list, err = h.Store.ListDatabases(c.Query("instance_id"), c.Query("q"))
+		list, err = h.Store.ListDatabasesContext(ctx, c.Query("instance_id"), c.Query("q"))
 	} else {
-		list, err = h.Store.ListDatabasesInTenant(tid, c.Query("instance_id"), c.Query("q"))
+		list, err = h.Store.ListDatabasesInTenantContext(ctx, tid, c.Query("instance_id"), c.Query("q"))
 	}
-	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"message": err.Error()})
+	if writeListErr(c, err) {
 		return
 	}
 	list = store.FilterVisibleDatabasesByTenant(list, viewerForRequest(h.Store, c))
@@ -1689,14 +1765,12 @@ func (h *DatabaseHandler) List(c *gin.Context) {
 		instQ := c.Query("instance_id")
 		q := c.Query("q")
 		uid := middleware.UserID(c)
-		extra, gerr := h.Store.ListGrantedDatabases(tid, uid, instQ, q)
-		if gerr != nil {
-			c.JSON(http.StatusInternalServerError, gin.H{"message": gerr.Error()})
+		extra, gerr := h.Store.ListGrantedDatabasesContext(ctx, tid, uid, instQ, q)
+		if writeListErr(c, gerr) {
 			return
 		}
-		viaAccess, aerr := h.Store.ListDatabasesViaInstanceAccess(tid, uid, instQ, q)
-		if aerr != nil {
-			c.JSON(http.StatusInternalServerError, gin.H{"message": aerr.Error()})
+		viaAccess, aerr := h.Store.ListDatabasesViaInstanceAccessContext(ctx, tid, uid, instQ, q)
+		if writeListErr(c, aerr) {
 			return
 		}
 		seen := map[string]struct{}{}
@@ -1718,7 +1792,7 @@ func (h *DatabaseHandler) List(c *gin.Context) {
 			list = append(list, it)
 		}
 	}
-	h.enrichDatabaseTenants(list)
+	h.enrichDatabaseTenants(c.Request.Context(), list)
 	c.JSON(http.StatusOK, gin.H{"data": list, "audit_scope": auditing && !forceTenant})
 }
 
@@ -1737,7 +1811,7 @@ func (h *DatabaseHandler) AssignTenant(c *gin.Context) {
 	it, _ := h.Store.GetDatabase(id)
 	if it != nil {
 		list := []store.Database{*it}
-		h.enrichDatabaseTenants(list)
+		h.enrichDatabaseTenants(c.Request.Context(), list)
 		it = &list[0]
 	}
 	c.JSON(http.StatusOK, gin.H{"ok": true, "data": it})

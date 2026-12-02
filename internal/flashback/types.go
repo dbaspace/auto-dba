@@ -115,28 +115,30 @@ type DomainInstance struct {
 }
 
 type FlashbackTaskReq struct {
-	InstanceID      string   `json:"instance_id"`
-	Database        string   `json:"database"`
-	DBName          string   `json:"db_name"`
-	Tables          []string `json:"tables"`
-	TargetTime      string   `json:"target_time"`
-	StartTime       string   `json:"start_time"`
-	EndTime         string   `json:"end_time"`
-	StartXID        int64    `json:"start_xid"`
-	StopXID         int64    `json:"stop_xid"`
-	StartFile       string   `json:"start_file"`
-	StartPos        uint32   `json:"start_pos"`
-	StopFile        string   `json:"stop_file"`
-	StopPos         uint32   `json:"stop_pos"`
-	SQLType         string   `json:"sql_type"`
-	SQLTypes        []string `json:"sql_types"`
-	OutputKind      string   `json:"output_kind"`
-	Reviewer        string   `json:"reviewer"`
-	Approver        string   `json:"approver"`
-	AssignedTo      string   `json:"assigned_to"`
-	DictTaskID      string   `json:"dict_task_id"`
-	CloudInstanceID string   `json:"cloud_instance_id"`
-	CloudRegion     string   `json:"cloud_region"`
+	InstanceID        string   `json:"instance_id"`
+	Database          string   `json:"database"`
+	DBName            string   `json:"db_name"`
+	Tables            []string `json:"tables"`
+	TargetTime        string   `json:"target_time"`
+	StartTime         string   `json:"start_time"`
+	EndTime           string   `json:"end_time"`
+	StartXID          int64    `json:"start_xid"`
+	StopXID           int64    `json:"stop_xid"`
+	StartFile         string   `json:"start_file"`
+	StartPos          uint32   `json:"start_pos"`
+	StopFile          string   `json:"stop_file"`
+	StopPos           uint32   `json:"stop_pos"`
+	SQLType           string   `json:"sql_type"`
+	SQLTypes          []string `json:"sql_types"`
+	OutputKind        string   `json:"output_kind"`
+	Reviewer          string   `json:"reviewer"`
+	Approver          string   `json:"approver"`
+	AssignedTo        string   `json:"assigned_to"`
+	ApprovalAssignees []string `json:"approval_assignees"`
+	ApprovalFlow      string   `json:"approval_flow,omitempty"`
+	DictTaskID        string   `json:"dict_task_id"`
+	CloudInstanceID   string   `json:"cloud_instance_id"`
+	CloudRegion       string   `json:"cloud_region"`
 }
 
 func (r *FlashbackTaskReq) normalize() {

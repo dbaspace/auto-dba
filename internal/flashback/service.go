@@ -113,14 +113,15 @@ func (s *FlashbackImpl) Create(ctx context.Context, req *FlashbackTaskReq, creat
 	}
 	taskID := NewID()
 	issue := &store.Issue{
-		IssueType:   store.IssueTypeFlashback,
-		Type:        store.IssueTypeFlashback,
-		InstanceID:  req.InstanceID,
-		DBName:      strings.TrimSpace(req.Database),
-		SQLContent:  flashbackIssueSQL(taskID, req, kind),
-		Description: fmt.Sprintf("数据闪回 %s.%s", strings.TrimSpace(req.Database), flashbackTablesBrief(req.Tables)),
-		Submitter:   createdBy,
-		AssignedTo:  reviewer,
+		IssueType:    store.IssueTypeFlashback,
+		Type:         store.IssueTypeFlashback,
+		InstanceID:   req.InstanceID,
+		DBName:       strings.TrimSpace(req.Database),
+		SQLContent:   flashbackIssueSQL(taskID, req, kind),
+		Description:  fmt.Sprintf("数据闪回 %s.%s", strings.TrimSpace(req.Database), flashbackTablesBrief(req.Tables)),
+		Submitter:    createdBy,
+		AssignedTo:   reviewer,
+		ApprovalFlow: strings.TrimSpace(req.ApprovalFlow),
 	}
 	if err := runtime.Store.CreateIssue(issue); err != nil {
 		return nil, err
@@ -142,6 +143,14 @@ func (s *FlashbackImpl) Create(ctx context.Context, req *FlashbackTaskReq, creat
 	s.persistTaskDictionary(ctx, row.ID, req)
 	saved, _ := runtime.Store.GetFlashback(row.ID)
 	return saved, nil
+}
+
+func flashbackTemplateBound(instanceID, dbName string) bool {
+	if runtime.Store == nil {
+		return false
+	}
+	tpl, _, _, err := runtime.Store.ResolveApproverTemplate(instanceID, dbName, store.IssueTypeFlashback)
+	return err == nil && tpl != nil
 }
 
 func flashbackResolveReviewer(req *FlashbackTaskReq) string {
@@ -345,6 +354,9 @@ func (s *FlashbackImpl) SubmitDML(ctx context.Context, id, reviewer, submitter, 
 	}
 	if strings.TrimSpace(desc) == "" {
 		desc = fmt.Sprintf("闪回任务 %s 生成的 %s SQL", row.ID, kind)
+	}
+	if flashbackTemplateBound(row.InstanceID, row.DatabaseName) {
+		return nil, fmt.Errorf("该库已绑定审核人模版，请到 DML 工单逐级选择审核人后再提交")
 	}
 	rev := strings.TrimSpace(reviewer)
 	if rev == "" {

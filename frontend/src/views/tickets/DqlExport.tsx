@@ -27,6 +27,8 @@ import { sourceSearchText } from '../../utils/keywordMatch'
 import { useTicketSubmitFreeze } from '../../hooks/useTicketSubmitFreeze'
 import { useWorkOrderDraft } from '../../hooks/useWorkOrderDraft'
 import { matchDqlMask, needPlainApprovers, showEncryptSwitch } from './dqlMask'
+import ApprovalFlowFields from './ApprovalFlowFields'
+import { flowAssigneesReady, keptStageAssignees, mergeApproverHits, templateCompliance, type FlowStage } from '../../utils/approvalFlow'
 import './DqlExport.css'
 
 /** 导出 SQL 无 LIMIT 时自动追加的默认行数（前端常量，非全局参数） */
@@ -131,6 +133,11 @@ export default function DqlExport() {
   const envGroupsRef = useRef<TicketEnvGroup[]>([])
   const [dbTypes, setDbTypes] = useState(DEFAULT_DB_TYPES)
   const [approvers, setApprovers] = useState<string[]>([])
+  const [approverLoading, setApproverLoading] = useState(false)
+  const [flowStages, setFlowStages] = useState<FlowStage[]>([])
+  const [flowName, setFlowName] = useState('')
+  const [stageAssignees, setStageAssignees] = useState<string[]>([])
+  const [flowMessage, setFlowMessage] = useState('')
   const [dbaApprovers, setDbaApprovers] = useState<string[]>([])
   const [secApprovers, setSecApprovers] = useState<string[]>([])
   const [extraApproversReady, setExtraApproversReady] = useState(false)
@@ -165,6 +172,27 @@ export default function DqlExport() {
       ? `检测到敏感字段：${maskMatch.names.join('、')}`
       : '无法确认导出列，按可能包含敏感字段处理')
     : ''
+  const shownStages = useMemo(() => {
+    if (!flowStages.length) return [] as FlowStage[]
+    const covered = templateCompliance(flowStages)
+    const plain = (maskMatch.hit || maskMatch.pending) && !form.encrypt_export
+    if (!(rowCount > 500 || plain)) return flowStages
+    const extra: FlowStage[] = []
+    if (!covered.dba) extra.push({ title: 'DBA审批', approvers: dbaApprovers })
+    if (!covered.security) extra.push({ title: '安全审批', approvers: secApprovers })
+    return extra.length ? [...flowStages, ...extra] : flowStages
+  }, [flowStages, maskMatch.hit, maskMatch.pending, form.encrypt_export, rowCount, dbaApprovers, secApprovers])
+  const flowNote = useMemo(() => {
+    if (!flowStages.length) return ''
+    const lines: string[] = []
+    const names = maskMatch.names || []
+    if (maskMatch.pending) lines.push('无法确认导出列，按可能包含敏感字段处理')
+    else if (maskMatch.hit && form.encrypt_export) lines.push(names.length ? `敏感列将导出为 ***：${names.join('、')}` : '敏感列将导出为 ***')
+    else if (maskMatch.hit) lines.push(names.length ? `本次导出包含敏感列，未开启加密，将明文导出：${names.join('、')}` : '本次导出包含敏感列，未开启加密，将明文导出。')
+    if (rowCount > 500) lines.push('导出超过 500 行')
+    if (shownStages.length > flowStages.length) lines.push('模版未包含的 DBA 审批、安全审批已补在流程末尾')
+    return lines.join(' ')
+  }, [flowStages.length, maskMatch, form.encrypt_export, rowCount, shownStages.length])
 
   // 动态监听：停顿后若无 LIMIT 则自动补全（失焦/提交仍会再兜底）
   useEffect(() => {
@@ -394,13 +422,22 @@ export default function DqlExport() {
 
   async function loadApprovers(instanceId: string, dbName: string) {
     if (!instanceId) {
+      setApproverLoading(false)
       setApprovers([])
+      setFlowStages([])
+      setFlowMessage('')
       return
     }
+    setApproverLoading(true)
     try {
       const { data } = await api.get('/tickets/target-approvers', {
-        params: { instance_id: instanceId, db_name: dbName },
+        params: { instance_id: instanceId, db_name: dbName, issue_type: 'dql' },
       })
+      const merged = mergeApproverHits([data])
+      setFlowStages(merged.active && !merged.mismatch ? merged.stages : [])
+      setFlowName(merged.templateName)
+      setFlowMessage(merged.message || merged.mismatch)
+      setStageAssignees((prev) => keptStageAssignees(prev, merged.stages))
       const list = (data.data || []).map((a: any) => a.name || a).filter(Boolean)
       setApprovers(list)
       if (!formRef.current.assigned_to && list[0]) {
@@ -408,6 +445,9 @@ export default function DqlExport() {
       }
     } catch {
       setApprovers([])
+      setFlowStages([])
+    } finally {
+      setApproverLoading(false)
     }
   }
 
@@ -433,7 +473,6 @@ export default function DqlExport() {
       if (!formRef.current.env) patch.env = resolveTicketEnvValue(inst.idc || '', envGroupsRef.current)
     }
     patchForm(patch)
-    await loadApprovers(instanceId, dbName)
   }
 
   function applyDraft() {
@@ -520,9 +559,13 @@ export default function DqlExport() {
     }
     const hit = matched.hit && !matched.pending
     const encrypt = showEncryptSwitch(hit) && !!f.encrypt_export
-    const strict = needPlainApprovers(hit, encrypt, limitN)
+    const strict = !flowStages.length && needPlainApprovers(hit, encrypt, limitN)
     const hasDBA = !!f.dba_assigned_to
     const hasSec = !!f.security_assigned_to
+    if (shownStages.length && !flowAssigneesReady(shownStages, stageAssignees)) {
+      message.error(flowMessage || '请为每一级选择审核人')
+      return
+    }
     if (strict) {
       if (hasDBA !== hasSec || !hasDBA) {
         message.error('请同步设置 DBA审批人 和 安全审批人')
@@ -539,11 +582,12 @@ export default function DqlExport() {
         db_name: f.db_name,
         sql_content: withLimit,
         description: f.description,
-        assigned_to: f.assigned_to,
+        assigned_to: shownStages.length ? stageAssignees[0] || '' : f.assigned_to,
+        approval_assignees: shownStages.length ? stageAssignees.slice(0, shownStages.length) : undefined,
         need_sensitive_data: hit && !encrypt,
         encrypt_export: encrypt,
-        dba_assigned_to: strict ? f.dba_assigned_to : '',
-        security_assigned_to: strict ? f.security_assigned_to : '',
+        dba_assigned_to: shownStages.length || !strict ? '' : f.dba_assigned_to,
+        security_assigned_to: shownStages.length || !strict ? '' : f.security_assigned_to,
         row_count: limitN,
       })
       message.success('工单创建成功 ' + (data.data?.ticket_no || ''))
@@ -598,8 +642,6 @@ export default function DqlExport() {
       const f = { ...formRef.current, ...af }
       if (f.database_id) {
         await onDbChange(String(f.database_id), meta)
-      } else if (f.instance_id) {
-        await loadApprovers(String(f.instance_id), String(f.db_name || ''))
       }
     })()
     return () => {
@@ -616,13 +658,32 @@ export default function DqlExport() {
     const dbName = String(form.db_name || '').trim()
     const databaseId = String(form.database_id || '').trim()
     const key = `${databaseId}|${instanceId}|${dbName}`
-    if (key === approverKeyRef.current) return
-    approverKeyRef.current = key
-    if (instanceId) void loadApprovers(instanceId, dbName)
-    else setApprovers([])
+    if (key !== approverKeyRef.current) {
+      approverKeyRef.current = key
+      if (instanceId) void loadApprovers(instanceId, dbName)
+      else {
+        setApprovers([])
+        setFlowStages([])
+        setFlowMessage('')
+      }
+    }
     void loadExtraApprovers()
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [form.database_id, form.instance_id, form.db_name])
+
+  useEffect(() => {
+    setStageAssignees((prev) => shownStages.map((stage, index) => {
+      const cur = String(prev[index] || '')
+      if (cur && stage.approvers.some((name) => name.toLowerCase() === cur.toLowerCase())) return cur
+      const saved = stage.title === 'DBA审批'
+        ? formRef.current.dba_assigned_to
+        : stage.title === '安全审批'
+          ? formRef.current.security_assigned_to
+          : ''
+      if (saved && stage.approvers.some((name) => name.toLowerCase() === String(saved).toLowerCase())) return saved
+      return ''
+    }))
+  }, [shownStages])
 
   return (
     <div className="dql-page order-page">
@@ -686,6 +747,37 @@ export default function DqlExport() {
               options={dbSelectOptions}
             />
           </Form.Item>
+          {approverLoading && !shownStages.length ? (
+            <Form.Item label="审批流程">
+              <div className="form-extra">加载审批流程…</div>
+            </Form.Item>
+          ) : shownStages.length ? (
+            <Form.Item label="审批流程" extra={
+              <>
+                {flowMessage ? <div className="form-extra">{flowMessage}</div> : null}
+                {shownStages.some((stage) => stage.title === 'DBA审批' && !stage.approvers.length) ? (
+                  <div className="form-extra">未配置 DBA 审批人，请到配置中心 → 基础设置 → 敏感数据脱敏 → 导出审批人 配置</div>
+                ) : null}
+                {shownStages.some((stage) => stage.title === '安全审批' && !stage.approvers.length) ? (
+                  <div className="form-extra">未配置安全审批人，请到配置中心 → 基础设置 → 敏感数据脱敏 → 导出审批人 配置</div>
+                ) : null}
+              </>
+            }>
+              <ApprovalFlowFields
+                stages={shownStages}
+                templateName={flowName}
+                note={flowNote}
+                loading={approverLoading}
+                assignees={stageAssignees}
+                onChange={(index, value) => {
+                  setStageAssignees((list) => shownStages.map((_, i) => (i === index ? value : list[i] || '')))
+                  const title = shownStages[index]?.title
+                  if (title === 'DBA审批') patchForm({ dba_assigned_to: value })
+                  if (title === '安全审批') patchForm({ security_assigned_to: value })
+                }}
+              />
+            </Form.Item>
+          ) : (
           <Form.Item
             name="assigned_to"
             label="选择导出审批人"
@@ -698,10 +790,11 @@ export default function DqlExport() {
               options={approvers.map((a) => ({ value: a, label: a }))}
             />
           </Form.Item>
+          )}
 
           {encryptVisible ? (
             <>
-              {form.encrypt_export ? null : (
+              {form.encrypt_export || shownStages.length ? null : (
                 <div className="sensitive-hint">
                   {sensitiveHint}。开启后这些列导出为 ***；关闭则导出原文，需填写 DBA 审批人和安全审批人。
                 </div>
@@ -711,7 +804,7 @@ export default function DqlExport() {
               </Form.Item>
             </>
           ) : null}
-          {needStrictApproval ? (
+          {needStrictApproval && !flowStages.length ? (
             <>
               <Form.Item
                 name="dba_assigned_to"

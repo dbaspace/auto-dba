@@ -1753,6 +1753,9 @@ func (d *DB) ensureFlashbackSchema() error {
 	if err := d.ensureDQLApprovalSettingsTable(); err != nil {
 		return err
 	}
+	if err := d.ensureApproverTemplateSchema(); err != nil {
+		return err
+	}
 	return nil
 }
 

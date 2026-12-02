@@ -1,6 +1,7 @@
 package store
 
 import (
+	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -145,12 +146,12 @@ func scanInstance(scanner interface {
 	var it Instance
 	var approvers, domains, tags sql.NullString
 	var regionID, envID, tenantID sql.NullString
-	var visibility, accessUsers, roleIDs sql.NullString
+	var visibility, accessUsers, roleIDs, byType sql.NullString
 	if err := scanner.Scan(
 		&it.ID, &tenantID, &it.Name, &it.DomainName, &it.Port, &it.DBType, &it.IDC, &regionID, &envID, &it.Host,
 		&it.Username, &it.Password, &approvers, &it.Description, &it.CreatedAt, &it.UpdatedAt, &domains, &tags,
 		&it.CloudVendor, &it.CloudInstanceID, &it.CloudRegion, &it.CloudAccountID,
-		&visibility, &accessUsers, &roleIDs,
+		&visibility, &accessUsers, &roleIDs, &it.ApproverTemplateID, &byType,
 	); err != nil {
 		return nil, err
 	}
@@ -166,6 +167,7 @@ func scanInstance(scanner interface {
 	it.Visibility = visibility.String
 	it.AccessUsers = decodeStringSlice(accessUsers.String)
 	it.RoleIDs = decodeStringSlice(roleIDs.String)
+	it.ApproverTemplateByType = ParseApproverTemplateByType(byType.String)
 	normalizeInstanceVisibility(&it)
 	normalizeInstanceDomains(&it)
 	return &it, nil
@@ -242,7 +244,18 @@ func normalizeInstanceDomains(it *Instance) {
 	}
 }
 
-const instanceCols = `id, COALESCE(tenant_id,''), name, domain_name, port, db_type, idc, region_id, env_id, host, username, password, approvers, description, created_at, updated_at, domains, tags, cloud_vendor, cloud_instance_id, cloud_region, COALESCE(cloud_account_id,''), COALESCE(visibility,'global'), COALESCE(access_users,'[]'), COALESCE(role_ids,'[]')`
+const instanceCols = `id, COALESCE(tenant_id,''), name, domain_name, port, db_type, idc, region_id, env_id, host, username, password, approvers, description, created_at, updated_at, domains, tags, cloud_vendor, cloud_instance_id, cloud_region, COALESCE(cloud_account_id,''), COALESCE(visibility,'global'), COALESCE(access_users,'[]'), COALESCE(role_ids,'[]'), COALESCE(approver_template_id,''), COALESCE(approver_template_by_type,'')`
+
+// instancePageCols 给页面列表用。密码列换成是否已设置的标记，密文不出库。
+const instancePageCols = `id, COALESCE(tenant_id,''), name, domain_name, port, db_type, idc, region_id, env_id, host, username, CASE WHEN TRIM(COALESCE(password,'')) <> '' THEN '1' ELSE '' END, approvers, description, created_at, updated_at, domains, tags, cloud_vendor, cloud_instance_id, cloud_region, COALESCE(cloud_account_id,''), COALESCE(visibility,'global'), COALESCE(access_users,'[]'), COALESCE(role_ids,'[]'), COALESCE(approver_template_id,''), COALESCE(approver_template_by_type,'')`
+
+// instanceLabel 只带页面补名称需要的字段。
+type instanceLabel struct {
+	ID       string
+	Name     string
+	TenantID string
+	Port     int
+}
 
 // GetInstanceUsableInTenant 本租户拥有该实例，或该实例上有本租户的已登记库。
 func (d *DB) GetInstanceUsableInTenant(id, tenantID string) (*Instance, error) {
@@ -262,11 +275,31 @@ func (d *DB) GetInstanceUsableInTenant(id, tenantID string) (*Instance, error) {
 }
 
 func (d *DB) ListInstances(dbType, q string) ([]Instance, error) {
-	return d.ListInstancesInTenant("", dbType, q)
+	return d.ListInstancesContext(context.Background(), dbType, q)
+}
+
+func (d *DB) ListInstancesContext(ctx context.Context, dbType, q string) ([]Instance, error) {
+	return d.ListInstancesInTenantContext(ctx, "", dbType, q)
 }
 
 func (d *DB) ListInstancesInTenant(tenantID, dbType, q string) ([]Instance, error) {
-	query := `SELECT ` + instanceCols + ` FROM tbl_instances WHERE 1=1`
+	return d.ListInstancesInTenantContext(context.Background(), tenantID, dbType, q)
+}
+
+func (d *DB) ListInstancesInTenantContext(ctx context.Context, tenantID, dbType, q string) ([]Instance, error) {
+	return d.listInstances(ctx, instanceCols, tenantID, dbType, q)
+}
+
+// ListInstancesPageContext 页面列表。不读取密码密文，Password 里只留是否已设置的标记，调用方再清空。
+func (d *DB) ListInstancesPageContext(ctx context.Context, tenantID, dbType, q string) ([]Instance, error) {
+	return d.listInstances(ctx, instancePageCols, tenantID, dbType, q)
+}
+
+func (d *DB) listInstances(ctx context.Context, cols, tenantID, dbType, q string) ([]Instance, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	query := `SELECT ` + cols + ` FROM tbl_instances WHERE 1=1`
 	var args []any
 	if tid := strings.TrimSpace(tenantID); tid != "" {
 		query += ` AND COALESCE(tenant_id,'')=?`
@@ -282,7 +315,7 @@ func (d *DB) ListInstancesInTenant(tenantID, dbType, q string) ([]Instance, erro
 		args = append(args, like, like, like, like, like)
 	}
 	query += ` ORDER BY name`
-	rows, err := d.Query(query, args...)
+	rows, err := d.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -362,33 +395,88 @@ func (d *DB) GetInstance(id string) (*Instance, error) {
 
 // GetInstancesByIDs 按 id 批量取实例（单次 IN 查询），不存在的 id 不出现在结果里。
 func (d *DB) GetInstancesByIDs(ids []string) (map[string]*Instance, error) {
-	out := map[string]*Instance{}
-	seen := map[string]bool{}
-	args := make([]any, 0, len(ids))
-	for _, id := range ids {
-		id = strings.TrimSpace(id)
-		if id == "" || seen[id] {
-			continue
+	return d.GetInstancesByIDsContext(context.Background(), ids)
+}
+
+func (d *DB) GetInstancesByIDsContext(ctx context.Context, ids []string) (map[string]*Instance, error) {
+	return d.getInstancesByIDs(ctx, instanceCols, ids)
+}
+
+// GetInstancesByIDsPageContext 按 id 取页面用的实例，不读取密码密文。
+func (d *DB) GetInstancesByIDsPageContext(ctx context.Context, ids []string) (map[string]*Instance, error) {
+	return d.getInstancesByIDs(ctx, instancePageCols, ids)
+}
+
+// ListInstanceBriefsContext 按 id 只取名称、租户和端口。ids 为空时返回空表。
+func (d *DB) ListInstanceLabelsContext(ctx context.Context, ids []string) (map[string]instanceLabel, error) {
+	out := map[string]instanceLabel{}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	for _, part := range chunkStrings(uniqueTrimmed(ids), idQueryChunk) {
+		if err := ctx.Err(); err != nil {
+			return nil, err
 		}
-		seen[id] = true
-		args = append(args, id)
-	}
-	if len(args) == 0 {
-		return out, nil
-	}
-	rows, err := d.Query(`SELECT `+instanceCols+` FROM tbl_instances WHERE id IN (?`+strings.Repeat(",?", len(args)-1)+`)`, args...)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	for rows.Next() {
-		it, err := scanInstance(rows)
+		args := make([]any, len(part))
+		for i, id := range part {
+			args[i] = id
+		}
+		rows, err := d.QueryContext(ctx, `SELECT id, name, COALESCE(tenant_id,''), port FROM tbl_instances WHERE id IN (?`+strings.Repeat(",?", len(part)-1)+`)`, args...)
 		if err != nil {
 			return nil, err
 		}
-		out[it.ID] = it
+		for rows.Next() {
+			var it instanceLabel
+			if err := rows.Scan(&it.ID, &it.Name, &it.TenantID, &it.Port); err != nil {
+				rows.Close()
+				return nil, err
+			}
+			if strings.TrimSpace(it.TenantID) == "" {
+				it.TenantID = DefaultTenantID
+			}
+			out[it.ID] = it
+		}
+		err = rows.Err()
+		rows.Close()
+		if err != nil {
+			return nil, err
+		}
 	}
-	return out, rows.Err()
+	return out, nil
+}
+
+func (d *DB) getInstancesByIDs(ctx context.Context, cols string, ids []string) (map[string]*Instance, error) {
+	out := map[string]*Instance{}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	for _, part := range chunkStrings(uniqueTrimmed(ids), idQueryChunk) {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		args := make([]any, len(part))
+		for i, id := range part {
+			args[i] = id
+		}
+		rows, err := d.QueryContext(ctx, `SELECT `+cols+` FROM tbl_instances WHERE id IN (?`+strings.Repeat(",?", len(args)-1)+`)`, args...)
+		if err != nil {
+			return nil, err
+		}
+		for rows.Next() {
+			it, err := scanInstance(rows)
+			if err != nil {
+				rows.Close()
+				return nil, err
+			}
+			out[it.ID] = it
+		}
+		err = rows.Err()
+		rows.Close()
+		if err != nil {
+			return nil, err
+		}
+	}
+	return out, nil
 }
 
 // GetInstanceInTenant 按租户取实例；不存在或不属本租户返回 nil（防串租不暴露存在性）。

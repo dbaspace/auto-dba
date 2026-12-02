@@ -1,6 +1,7 @@
 package handler
 
 import (
+	"context"
 	"log"
 	"net/http"
 	"strings"
@@ -42,6 +43,58 @@ func enrichAccount(st *store.DB, it *store.DBAccount) {
 	}
 	if it.IDC == "" {
 		it.IDC = inst.IDC
+	}
+}
+
+func enrichAccounts(ctx context.Context, st *store.DB, list []store.DBAccount) {
+	if st == nil || len(list) == 0 {
+		return
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	var instIDs, dbIDs, nameInstIDs []string
+	for i := range list {
+		if id := strings.TrimSpace(list[i].InstanceID); id != "" {
+			instIDs = append(instIDs, id)
+		}
+		if id := strings.TrimSpace(list[i].DatabaseID); id != "" {
+			dbIDs = append(dbIDs, id)
+			continue
+		}
+		if strings.TrimSpace(list[i].DBName) != "" && strings.TrimSpace(list[i].InstanceID) != "" {
+			nameInstIDs = append(nameInstIDs, list[i].InstanceID)
+		}
+	}
+	insts, _ := st.GetInstancesByIDsPageContext(ctx, instIDs)
+	dbs, _ := st.GetDatabasesByIDsContext(ctx, dbIDs)
+	byInst, _ := st.DatabasesByInstanceIDsContext(ctx, nameInstIDs)
+	for i := range list {
+		it := &list[i]
+		inst := insts[it.InstanceID]
+		var db *store.Database
+		if id := strings.TrimSpace(it.DatabaseID); id != "" {
+			db = dbs[id]
+		} else if name := strings.TrimSpace(it.DBName); name != "" {
+			for j := range byInst[it.InstanceID] {
+				if byInst[it.InstanceID][j].DBName == name {
+					db = &byInst[it.InstanceID][j]
+					break
+				}
+			}
+		}
+		if inst != nil {
+			it.InstanceName = inst.Name
+			it.Host = inst.Host
+			it.Port = inst.Port
+			if it.DBType == "" {
+				it.DBType = inst.DBType
+			}
+			if it.IDC == "" {
+				it.IDC = inst.IDC
+			}
+		}
+		it.DomainName = accountBoundDomains(db, inst)
 	}
 }
 
@@ -120,12 +173,14 @@ func (h *AccountHandler) enrichAccountTenants(list []store.DBAccount) {
 
 func (h *AccountHandler) List(c *gin.Context) {
 	list, err := h.Store.ListAccountsInTenant(effectiveListTenantID(h.Store, c), c.Query("db_type"), c.Query("idc"), c.Query("instance_id"), c.Query("q"))
-	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"message": err.Error()})
+	if writeListErr(c, err) {
+		return
+	}
+	enrichAccounts(c.Request.Context(), h.Store, list)
+	if c.Request.Context().Err() != nil {
 		return
 	}
 	for i := range list {
-		enrichAccount(h.Store, &list[i])
 		redactAccount(&list[i])
 	}
 	if auditScope(h.Store, c) {

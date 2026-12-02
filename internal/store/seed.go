@@ -647,6 +647,7 @@ func (d *DB) seedMenus(now string) error {
 		{"m-safe-arc-mon", "m-safe-arc", "监控告警", "/ops/archive/monitor", "um.sidebar.ops-archive-monitor", "查看归档监控", "warning", 36},
 		{"m-safe-arc-set", "m-safe-arc", "系统设置", "/ops/archive/settings", "um.sidebar.ops-archive-settings", "查看归档设置", "setting", 37},
 		{"m-safe-arc-mask", "m-cfg-base", "敏感数据脱敏", "/ops/archive/masking", "um.sidebar.ops-archive-masking", "查看数据脱敏", "lock", 7},
+		{"m-cfg-approver-templates", "m-cfg-base", "审核人模版", "/config/approver-templates", URNSidebarApproverTemplates, "查看审核人模版", "team", 8},
 		{"m-safe-arc-rpt", "m-safe-arc", "归档报表", "/ops/archive/report", "um.sidebar.ops-archive-report", "查看归档报表", "databoard", 39},
 		{"m-diag", "", "诊断", "", "um.sidebar.diag", "查看诊断", "monitor", 40},
 		{"m-diag-perf", "m-diag", "性能诊断", "", "um.sidebar.diag-perf", "查看性能诊断", "search", 10},
@@ -1172,6 +1173,18 @@ func (d *DB) ensureMonitorTagMenu(now string) error {
 	return nil
 }
 
+func (d *DB) ensureApproverTemplateMenu(now string) error {
+	m := &Menu{
+		ID: "m-cfg-approver-templates", ParentID: "m-cfg-base", Title: "审核人模版", Path: "/config/approver-templates",
+		URN: URNSidebarApproverTemplates, PermissionDesc: "查看审核人模版", Icon: "team",
+		SortOrder: 8, Enabled: true, CreatedAt: now, UpdatedAt: now,
+	}
+	if err := d.EnsureMenu(m); err != nil {
+		return err
+	}
+	return d.GrantMenuFollowingParent(m.ID, m.ParentID)
+}
+
 // ensureConfigCenterGroups 将配置中心叶子菜单归入专业分组，供侧栏 Flyout 分栏展示。
 func (d *DB) ensureConfigCenterGroups(now string) error {
 	groups := []seedMenu{
@@ -1192,6 +1205,9 @@ func (d *DB) ensureConfigCenterGroups(now string) error {
 			return err
 		}
 	}
+	if err := d.ensureApproverTemplateMenu(now); err != nil {
+		return err
+	}
 	leaves := []struct {
 		id, parent string
 		sort       int
@@ -1203,6 +1219,7 @@ func (d *DB) ensureConfigCenterGroups(now string) error {
 		{"m-cfg-sql-exec", "m-cfg-base", 5},
 		{"m-cloud-accounts", "m-cfg-base", 6},
 		{"m-safe-arc-mask", "m-cfg-base", 7},
+		{"m-cfg-approver-templates", "m-cfg-base", 8},
 		{"m-cfg-tags", "m-cfg-access", 1},
 		{"m-cfg-conn", "m-cfg-access", 2},
 		{"m-cfg-agent", "m-cfg-access", 3},

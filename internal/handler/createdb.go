@@ -23,10 +23,12 @@ type CreateDBHandler struct {
 }
 
 func (h *CreateDBHandler) ListInstances(c *gin.Context) {
-	list, err := h.Store.ListInstancesInTenant(effectiveListTenantID(h.Store, c), c.Query("db_type"), c.Query("q"))
-	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"message": err.Error()})
+	list, err := h.Store.ListInstancesPageContext(c.Request.Context(), effectiveListTenantID(h.Store, c), c.Query("db_type"), c.Query("q"))
+	if writeListErr(c, err) {
 		return
+	}
+	for i := range list {
+		redactInstance(&list[i])
 	}
 	c.JSON(http.StatusOK, gin.H{"data": list})
 }

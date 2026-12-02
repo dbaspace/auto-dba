@@ -1,6 +1,7 @@
 package store
 
 import (
+	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -56,16 +57,18 @@ func NormalizeTenantPlan(s string) (string, error) {
 
 // Tenant 租户实体。
 type Tenant struct {
-	ID           string   `json:"id"`
-	Code         string   `json:"code"`
-	Name         string   `json:"name"`
-	Status       string   `json:"status"`
-	Plan         string   `json:"plan,omitempty"`
-	Description  string   `json:"description,omitempty"`
-	AdminNames   []string `json:"admin_names,omitempty"`    // 仅列表返回，不入库
-	AdminUserIDs []string `json:"admin_user_ids,omitempty"` // 仅列表返回，不入库
-	CreatedAt    string   `json:"created_at"`
-	UpdatedAt    string   `json:"updated_at"`
+	ID                     string            `json:"id"`
+	Code                   string            `json:"code"`
+	Name                   string            `json:"name"`
+	Status                 string            `json:"status"`
+	Plan                   string            `json:"plan,omitempty"`
+	Description            string            `json:"description,omitempty"`
+	ApproverTemplateID     string            `json:"approver_template_id,omitempty"`
+	ApproverTemplateByType map[string]string `json:"approver_template_by_type,omitempty"`
+	AdminNames             []string          `json:"admin_names,omitempty"`    // 仅列表返回，不入库
+	AdminUserIDs           []string          `json:"admin_user_ids,omitempty"` // 仅列表返回，不入库
+	CreatedAt              string            `json:"created_at"`
+	UpdatedAt              string            `json:"updated_at"`
 }
 
 // TenantMember 用户在租户内的成员关系；RoleIDs 决定租户内 RBAC。
@@ -306,10 +309,11 @@ func (d *DB) GetTenant(id string) (*Tenant, error) {
 	if id == "" {
 		return nil, nil
 	}
-	row := d.QueryRow(`SELECT id, code, name, status, plan, description, created_at, updated_at FROM tbl_tenants WHERE id=?`, id)
+	row := d.QueryRow(`SELECT id, code, name, status, plan, description, created_at, updated_at, COALESCE(approver_template_id,''), COALESCE(approver_template_by_type,'') FROM tbl_tenants WHERE id=?`, id)
 	var t Tenant
 	var plan, desc sql.NullString
-	if err := row.Scan(&t.ID, &t.Code, &t.Name, &t.Status, &plan, &desc, &t.CreatedAt, &t.UpdatedAt); err != nil {
+	var byType string
+	if err := row.Scan(&t.ID, &t.Code, &t.Name, &t.Status, &plan, &desc, &t.CreatedAt, &t.UpdatedAt, &t.ApproverTemplateID, &byType); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, nil
 		}
@@ -317,6 +321,7 @@ func (d *DB) GetTenant(id string) (*Tenant, error) {
 	}
 	t.Plan = plan.String
 	t.Description = desc.String
+	t.ApproverTemplateByType = ParseApproverTemplateByType(byType)
 	return &t, nil
 }
 
@@ -325,10 +330,11 @@ func (d *DB) GetTenantByCode(code string) (*Tenant, error) {
 	if code == "" {
 		return nil, nil
 	}
-	row := d.QueryRow(`SELECT id, code, name, status, plan, description, created_at, updated_at FROM tbl_tenants WHERE code=?`, code)
+	row := d.QueryRow(`SELECT id, code, name, status, plan, description, created_at, updated_at, COALESCE(approver_template_id,''), COALESCE(approver_template_by_type,'') FROM tbl_tenants WHERE code=?`, code)
 	var t Tenant
 	var plan, desc sql.NullString
-	if err := row.Scan(&t.ID, &t.Code, &t.Name, &t.Status, &plan, &desc, &t.CreatedAt, &t.UpdatedAt); err != nil {
+	var byType string
+	if err := row.Scan(&t.ID, &t.Code, &t.Name, &t.Status, &plan, &desc, &t.CreatedAt, &t.UpdatedAt, &t.ApproverTemplateID, &byType); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, nil
 		}
@@ -336,11 +342,16 @@ func (d *DB) GetTenantByCode(code string) (*Tenant, error) {
 	}
 	t.Plan = plan.String
 	t.Description = desc.String
+	t.ApproverTemplateByType = ParseApproverTemplateByType(byType)
 	return &t, nil
 }
 
 func (d *DB) ListTenants() ([]Tenant, error) {
-	rows, err := d.Query(`SELECT id, code, name, status, plan, description, created_at, updated_at FROM tbl_tenants ORDER BY code`)
+	return d.ListTenantsContext(context.Background())
+}
+
+func (d *DB) ListTenantsContext(ctx context.Context) ([]Tenant, error) {
+	rows, err := d.QueryContext(ctx, `SELECT id, code, name, status, plan, description, created_at, updated_at, COALESCE(approver_template_id,''), COALESCE(approver_template_by_type,'') FROM tbl_tenants ORDER BY code`)
 	if err != nil {
 		return nil, err
 	}
@@ -349,11 +360,13 @@ func (d *DB) ListTenants() ([]Tenant, error) {
 	for rows.Next() {
 		var t Tenant
 		var plan, desc sql.NullString
-		if err := rows.Scan(&t.ID, &t.Code, &t.Name, &t.Status, &plan, &desc, &t.CreatedAt, &t.UpdatedAt); err != nil {
+		var byType string
+		if err := rows.Scan(&t.ID, &t.Code, &t.Name, &t.Status, &plan, &desc, &t.CreatedAt, &t.UpdatedAt, &t.ApproverTemplateID, &byType); err != nil {
 			return nil, err
 		}
 		t.Plan = plan.String
 		t.Description = desc.String
+		t.ApproverTemplateByType = ParseApproverTemplateByType(byType)
 		out = append(out, t)
 	}
 	if out == nil {
@@ -894,9 +907,20 @@ func (d *DB) ListActiveTenantInstanceGrantIDs(toTenantID string) ([]string, erro
 }
 
 func (d *DB) ListTenantGrantsTo(tenantID, userID string) ([]TenantGrant, error) {
+	return d.ListTenantGrantsToContext(context.Background(), tenantID, userID)
+}
+
+func (d *DB) ListTenantGrantsToContext(ctx context.Context, tenantID, userID string) ([]TenantGrant, error) {
+	return d.listTenantGrantsTo(ctx, tenantID, userID)
+}
+
+func (d *DB) listTenantGrantsTo(ctx context.Context, tenantID, userID string) ([]TenantGrant, error) {
 	tenantID = strings.TrimSpace(tenantID)
 	userID = strings.TrimSpace(userID)
-	rows, err := d.Query(`SELECT id, from_tenant_id, COALESCE(to_tenant_id,''), COALESCE(to_user_id,''), resource_type, resource_id, permission, created_by, created_at, COALESCE(expires_at,'')
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	rows, err := d.QueryContext(ctx, `SELECT id, from_tenant_id, COALESCE(to_tenant_id,''), COALESCE(to_user_id,''), resource_type, resource_id, permission, created_by, created_at, COALESCE(expires_at,'')
 		FROM tbl_tenant_grants
 		WHERE (to_tenant_id=? OR to_user_id=?)
 		  AND (expires_at IS NULL OR expires_at='' OR expires_at > ?)

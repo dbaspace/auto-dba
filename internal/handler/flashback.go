@@ -92,19 +92,40 @@ func (h *FlashbackHandler) Create(c *gin.Context) {
 	if preferred == "" {
 		preferred = strings.TrimSpace(req.AssignedTo)
 	}
-	reviewer, aerr := resolveTenantAssignee(h.Store, middleware.TenantID(c), preferred)
-	if aerr != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"message": aerr.Error()})
-		return
-	}
 	dbName := strings.TrimSpace(req.Database)
 	if dbName == "" {
 		dbName = strings.TrimSpace(req.DBName)
 	}
 	th := &TicketHandler{Store: h.Store}
-	if approvers := th.resolveApprovers(req.InstanceID, dbName); len(approvers) > 0 && !usernameInList(reviewer, approvers) {
-		c.JSON(http.StatusBadRequest, gin.H{"message": "审核人不在实例/库审批人名单中"})
+	picks := req.ApprovalAssignees
+	if len(picks) == 0 && preferred != "" {
+		picks = []string{preferred}
+	}
+	flow, msg := th.buildSubmitApprovalFlow(store.IssueTypeFlashback, []approverTarget{{InstanceID: req.InstanceID, DBName: dbName}}, picks, nil)
+	if msg != "" {
+		c.JSON(http.StatusBadRequest, gin.H{"message": msg})
 		return
+	}
+	var reviewer string
+	if flow != nil {
+		raw, err := store.EncodeApprovalFlow(flow)
+		if err != nil {
+			c.JSON(http.StatusInternalServerError, gin.H{"message": err.Error()})
+			return
+		}
+		req.ApprovalFlow = raw
+		reviewer = flow.Stages[0].Assignee
+	} else {
+		var aerr error
+		reviewer, aerr = resolveTenantAssignee(h.Store, middleware.TenantID(c), preferred)
+		if aerr != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"message": aerr.Error()})
+			return
+		}
+		if approvers := th.resolveApprovers(req.InstanceID, dbName); len(approvers) > 0 && !usernameInList(reviewer, approvers) {
+			c.JSON(http.StatusBadRequest, gin.H{"message": "审核人不在实例/库审批人名单中"})
+			return
+		}
 	}
 	req.Reviewer = reviewer
 	t, err := h.engine().Create(c.Request.Context(), &req, middleware.Username(c))

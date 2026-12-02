@@ -19,17 +19,18 @@ const (
 type dqlApprovalExtra struct {
 	NeedSensitive bool `json:"need_sensitive_data"`
 	// EncryptExport 新工单始终写入。true 表示命中列导出为 ***。旧工单没有该字段。
-	EncryptExport      *bool  `json:"encrypt_export,omitempty"`
-	DBAAssigned        string `json:"dba_assigned_to"`
-	SecAssigned        string `json:"security_assigned_to"`
-	ExportAssigned     string `json:"export_assigned_to"`
-	Phase              string `json:"dql_approval_phase"`
-	RowCount           int    `json:"row_count"`
-	AssigneeApprovedBy string `json:"assignee_approved_by,omitempty"`
-	DBAApprovedBy      string `json:"dba_approved_by,omitempty"`
-	SecApprovedBy      string `json:"security_approved_by,omitempty"`
-	RejectedPhase      string `json:"rejected_phase,omitempty"`
-	RejectedBy         string `json:"rejected_by,omitempty"`
+	EncryptExport      *bool    `json:"encrypt_export,omitempty"`
+	DBAAssigned        string   `json:"dba_assigned_to"`
+	SecAssigned        string   `json:"security_assigned_to"`
+	ExportAssigned     string   `json:"export_assigned_to"`
+	Phase              string   `json:"dql_approval_phase"`
+	RowCount           int      `json:"row_count"`
+	SensitiveColumns   []string `json:"sensitive_columns,omitempty"`
+	AssigneeApprovedBy string   `json:"assignee_approved_by,omitempty"`
+	DBAApprovedBy      string   `json:"dba_approved_by,omitempty"`
+	SecApprovedBy      string   `json:"security_approved_by,omitempty"`
+	RejectedPhase      string   `json:"rejected_phase,omitempty"`
+	RejectedBy         string   `json:"rejected_by,omitempty"`
 	// 异步导出元数据（与审批字段共存于 need_rollback）
 	ExportFormat   string `json:"export_format,omitempty"`
 	ExportFile     string `json:"export_file,omitempty"`
@@ -112,13 +113,14 @@ func buildDQLSubmitExtra(req *ticketSubmitReq, exportAssignee string) (string, e
 	sec := strings.TrimSpace(req.SecAssigned)
 	enc := req.EncryptExport
 	ex := &dqlApprovalExtra{
-		NeedSensitive:  req.NeedSensitive,
-		EncryptExport:  &enc,
-		DBAAssigned:    dba,
-		SecAssigned:    sec,
-		ExportAssigned: strings.TrimSpace(exportAssignee),
-		RowCount:       req.RowCount,
-		Phase:          dqlPhaseAssignee,
+		NeedSensitive:    req.NeedSensitive,
+		EncryptExport:    &enc,
+		DBAAssigned:      dba,
+		SecAssigned:      sec,
+		ExportAssigned:   strings.TrimSpace(exportAssignee),
+		RowCount:         req.RowCount,
+		SensitiveColumns: append([]string(nil), req.SensitiveColumns...),
+		Phase:            dqlPhaseAssignee,
 	}
 	if dba == "" || sec == "" {
 		ex.Phase = dqlPhaseDone
@@ -203,6 +205,25 @@ func syncDQLExtraOnTransfer(it *store.Issue, newAssignee string) error {
 	}
 	it.NeedRollback = raw
 	return nil
+}
+
+func rejectedNoticeStage(it *store.Issue) string {
+	if it == nil {
+		return "审批"
+	}
+	if flow := store.ParseApprovalFlow(it.ApprovalFlow); flow != nil {
+		if title := strings.TrimSpace(flow.RejectedTitle); title != "" {
+			return title
+		}
+	}
+	if it.IssueType == store.IssueTypeDQL {
+		if ex, err := parseDQLApprovalExtra(it.NeedRollback); err == nil && ex != nil {
+			if phase := strings.TrimSpace(ex.RejectedPhase); phase != "" {
+				return dqlPhaseLabel(phase)
+			}
+		}
+	}
+	return "审批"
 }
 
 func dqlPhaseLabel(phase string) string {

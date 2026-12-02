@@ -106,6 +106,7 @@ import {
   Report,
   ResourceApply,
   ReviewRules,
+  ApproverTemplates,
   Roles,
   RunHistory,
   ScheduledJobs,
@@ -332,6 +333,7 @@ export function TabPagePanel({ pathname, search }: { pathname: string; search?: 
       <Route path="/metadata/database/manage/account" element={<Navigate to="/config/accounts" replace />} />
       <Route path="/database/manage/account" element={<Navigate to="/config/accounts" replace />} />
       <Route path="/config/review-rules" element={<ReviewRules />} />
+      <Route path="/config/approver-templates" element={<ApproverTemplates />} />
       <Route path="/config/sql-insight" element={<SqlInsightSettings />} />
       <Route path="/metadata/database/manage/goinception" element={<Navigate to="/config/review-rules" replace />} />
       <Route path="/database/manage/goinception" element={<Navigate to="/config/review-rules" replace />} />
