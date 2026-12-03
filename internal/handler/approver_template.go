@@ -2,6 +2,7 @@ package handler
 
 import (
 	"errors"
+	"fmt"
 	"net/http"
 	"strings"
 
@@ -24,7 +25,13 @@ func (h *TicketHandler) ListApproverTemplates(c *gin.Context) {
 		c.JSON(http.StatusForbidden, gin.H{"message": "只能查看本租户的审核人模版"})
 		return
 	}
-	list, err := h.Store.ListApproverTemplates(tid)
+	var list []store.ApproverTemplate
+	var err error
+	if strings.TrimSpace(c.Query("tenant_id")) != "" && middleware.IsAdminRole(middleware.Role(c)) {
+		list, err = h.Store.ListApproverTemplatesForAdopt(tid)
+	} else {
+		list, err = h.Store.ListApproverTemplates(tid)
+	}
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"message": err.Error()})
 		return
@@ -78,7 +85,11 @@ func (h *TicketHandler) CreateApproverTemplate(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"message": "请选择适用工单"})
 		return
 	}
-	it, err := h.Store.CreateApproverTemplate(tid, req.Name, req.Description, issueType, req.Stages)
+	if issueType == store.IssueTypeCloudApply && len(req.Stages) == 0 {
+		c.JSON(http.StatusBadRequest, gin.H{"message": "云资产申请至少要有一级审核"})
+		return
+	}
+	it, err := h.Store.CreateApproverTemplate(tid, req.Name, req.Description, issueType, req.Stages, middleware.Username(c), middleware.IsAdminRole(middleware.Role(c)))
 	if err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"message": err.Error()})
 		return
@@ -104,6 +115,10 @@ func (h *TicketHandler) UpdateApproverTemplate(c *gin.Context) {
 	}
 	if issueType == "" {
 		c.JSON(http.StatusBadRequest, gin.H{"message": "请选择适用工单"})
+		return
+	}
+	if issueType == store.IssueTypeCloudApply && len(req.Stages) == 0 {
+		c.JSON(http.StatusBadRequest, gin.H{"message": "云资产申请至少要有一级审核"})
 		return
 	}
 	it, err := h.Store.UpdateApproverTemplate(c.Param("id"), middleware.TenantID(c), req.Name, req.Description, issueType, req.Stages)
@@ -157,20 +172,69 @@ func (h *TicketHandler) ListApproverTemplateUsers(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{"data": out})
 }
 
-func (h *TicketHandler) bindApproverTemplate(resourceTenant, templateID string) error {
-	templateID = strings.TrimSpace(templateID)
-	if templateID == "" {
-		return nil
+type templateBindActor struct {
+	Username string
+	Admin    bool
+}
+
+func templateActor(c *gin.Context) templateBindActor {
+	return templateBindActor{Username: middleware.Username(c), Admin: middleware.IsAdminRole(middleware.Role(c))}
+}
+
+// adoptTemplates 先核对这一次要绑的全部模版，再改归属。清空的 id 不改归属。
+func (h *TicketHandler) adoptTemplates(resourceTenant string, templateIDs []string, actor templateBindActor) error {
+	if h == nil || h.Store == nil {
+		return errors.New("存储不可用")
 	}
-	tpl, err := h.Store.GetApproverTemplate(templateID)
-	if err != nil {
-		return err
+	resourceTenant = strings.TrimSpace(resourceTenant)
+	seen := map[string]struct{}{}
+	type move struct {
+		id   string
+		fill bool
 	}
-	if tpl == nil {
-		return errTemplateMissing
+	var moves []move
+	for _, raw := range templateIDs {
+		id := strings.TrimSpace(raw)
+		if id == "" {
+			continue
+		}
+		if _, ok := seen[id]; ok {
+			continue
+		}
+		seen[id] = struct{}{}
+		tpl, err := h.Store.GetApproverTemplate(id)
+		if err != nil {
+			return err
+		}
+		if tpl == nil {
+			return errTemplateMissing
+		}
+		if strings.TrimSpace(tpl.TenantID) == resourceTenant {
+			continue
+		}
+		if resourceTenant == "" || !actor.Admin || (!tpl.AdminCreated && strings.TrimSpace(tpl.CreatedBy) != "") {
+			return errTemplateTenant
+		}
+		taken, err := h.Store.ApproverTemplateNameTaken(resourceTenant, tpl.Name, tpl.ID)
+		if err != nil {
+			return err
+		}
+		if taken {
+			return fmt.Errorf("目标租户已有同名模版「%s」", tpl.Name)
+		}
+		outside, err := h.Store.ApproverTemplateBoundOutside(tpl.ID, resourceTenant)
+		if err != nil {
+			return err
+		}
+		if outside {
+			return errors.New("这份模版已绑在其它租户，请先解开再改归属")
+		}
+		moves = append(moves, move{id: tpl.ID, fill: strings.TrimSpace(tpl.CreatedBy) == ""})
 	}
-	if strings.TrimSpace(tpl.TenantID) != strings.TrimSpace(resourceTenant) {
-		return errTemplateTenant
+	for _, item := range moves {
+		if err := h.Store.AdoptApproverTemplate(item.id, resourceTenant, actor.Username, item.fill); err != nil {
+			return err
+		}
 	}
 	return nil
 }
@@ -215,17 +279,33 @@ func (h *DatabaseHandler) BatchApproverTemplate(c *gin.Context) {
 		}
 		slot = normalized
 	}
-	for _, id := range req.IDs {
-		db, err := h.Store.GetDatabase(strings.TrimSpace(id))
-		if err != nil {
-			c.JSON(http.StatusInternalServerError, gin.H{"message": err.Error()})
-			return
+	if strings.TrimSpace(req.TemplateID) != "" {
+		tenantID := ""
+		seen := 0
+		for _, id := range req.IDs {
+			db, err := h.Store.GetDatabase(strings.TrimSpace(id))
+			if err != nil {
+				c.JSON(http.StatusInternalServerError, gin.H{"message": err.Error()})
+				return
+			}
+			if db == nil {
+				c.JSON(http.StatusBadRequest, gin.H{"message": "库不存在"})
+				return
+			}
+			tid := strings.TrimSpace(db.TenantID)
+			if seen == 0 {
+				tenantID = tid
+			} else if tid != tenantID {
+				c.JSON(http.StatusBadRequest, gin.H{"message": "一次绑定的库必须属于同一个租户"})
+				return
+			}
+			seen++
 		}
-		if db == nil {
+		if seen == 0 {
 			c.JSON(http.StatusBadRequest, gin.H{"message": "库不存在"})
 			return
 		}
-		if err := th.bindApproverTemplate(db.TenantID, req.TemplateID); err != nil {
+		if err := th.adoptTemplates(tenantID, []string{req.TemplateID}, templateActor(c)); err != nil {
 			c.JSON(http.StatusBadRequest, gin.H{"message": err.Error()})
 			return
 		}
@@ -252,7 +332,7 @@ func (h *DatabaseHandler) writeApproverTemplate(c *gin.Context, _ bool) {
 		c.JSON(http.StatusNotFound, gin.H{"message": "库不存在"})
 		return
 	}
-	if err := saveApproverBinding(h.Store, "tbl_databases", db.ID, db.TenantID, req); err != nil {
+	if err := saveApproverBinding(h.Store, "tbl_databases", db.ID, db.TenantID, req, templateActor(c)); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"message": err.Error()})
 		return
 	}
@@ -274,7 +354,7 @@ func (h *InstanceHandler) SetApproverTemplate(c *gin.Context) {
 		c.JSON(http.StatusNotFound, gin.H{"message": "实例不存在"})
 		return
 	}
-	if err := saveApproverBinding(h.Store, "tbl_instances", inst.ID, inst.TenantID, req); err != nil {
+	if err := saveApproverBinding(h.Store, "tbl_instances", inst.ID, inst.TenantID, req, templateActor(c)); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"message": err.Error()})
 		return
 	}
@@ -296,7 +376,7 @@ func (h *TenantHandler) SetApproverTemplate(c *gin.Context) {
 		c.JSON(http.StatusNotFound, gin.H{"message": "租户不存在"})
 		return
 	}
-	if err := saveApproverBinding(h.Store, "tbl_tenants", tenant.ID, tenant.ID, req); err != nil {
+	if err := saveApproverBinding(h.Store, "tbl_tenants", tenant.ID, tenant.ID, req, templateActor(c)); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"message": err.Error()})
 		return
 	}
@@ -309,9 +389,15 @@ type approverBindReq struct {
 	WriteByType bool              `json:"write_by_type"`
 }
 
-func saveApproverBinding(db *store.DB, table, id, tenantID string, req approverBindReq) error {
+func saveApproverBinding(db *store.DB, table, id, tenantID string, req approverBindReq, actor templateBindActor) error {
 	th := &TicketHandler{Store: db}
-	if err := th.bindApproverTemplate(tenantID, req.TemplateID); err != nil {
+	ids := []string{req.TemplateID}
+	if req.WriteByType {
+		for _, templateID := range req.ByType {
+			ids = append(ids, templateID)
+		}
+	}
+	if err := th.adoptTemplates(tenantID, ids, actor); err != nil {
 		return err
 	}
 	if err := db.SetApproverTemplateColumn(table, id, req.TemplateID); err != nil {
@@ -319,11 +405,6 @@ func saveApproverBinding(db *store.DB, table, id, tenantID string, req approverB
 	}
 	if !req.WriteByType {
 		return nil
-	}
-	for _, templateID := range req.ByType {
-		if err := th.bindApproverTemplate(tenantID, templateID); err != nil {
-			return err
-		}
 	}
 	return db.SetApproverTemplateByType(table, id, req.ByType)
 }

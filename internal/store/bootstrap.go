@@ -199,8 +199,14 @@ func (d *DB) seedFast() error {
 			if err := d.ensureAccessDomainsMenu(now); err != nil {
 				return err
 			}
+			if err := d.ensureInstanceTypeMenus(now); err != nil {
+				return err
+			}
 			// 平台资源申请菜单须在 skip 路径幂等补齐（否则仅升 SeedVersion 才写入）
 			if err := d.ensureResourceApplyMenu(now); err != nil {
+				return err
+			}
+			if err := d.ensureCloudApplyMenu(now); err != nil {
 				return err
 			}
 			// 登录会话菜单须在 skip 路径幂等补齐

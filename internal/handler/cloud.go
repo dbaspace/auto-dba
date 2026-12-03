@@ -388,11 +388,15 @@ func (h *CloudHandler) Quote(c *gin.Context) {
 }
 
 func (h *CloudHandler) SubmitTicket(c *gin.Context) {
-	var p cloud.Payload
-	if err := c.ShouldBindJSON(&p); err != nil {
+	var req struct {
+		cloud.Payload
+		ApprovalAssignees []string `json:"approval_assignees"`
+	}
+	if err := c.ShouldBindJSON(&req); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"message": "参数无效"})
 		return
 	}
+	p := req.Payload
 	var instID string
 	if it, _ := h.Store.GetInstance(c.Query("instance_id")); it != nil {
 		instID = it.ID
@@ -420,7 +424,7 @@ func (h *CloudHandler) SubmitTicket(c *gin.Context) {
 			}
 		}
 	}
-	issue, err := h.Svc.Submit(c.Request.Context(), p, middleware.Username(c), middleware.TenantID(c), instID)
+	issue, err := h.Svc.Submit(c.Request.Context(), p, middleware.Username(c), middleware.TenantID(c), instID, req.ApprovalAssignees)
 	if err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"message": err.Error()})
 		return

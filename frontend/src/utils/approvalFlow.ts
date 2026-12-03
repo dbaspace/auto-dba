@@ -77,11 +77,15 @@ export function mergeApproverHits(hits: FlowHit[]): MergedFlow {
 }
 
 export const APPROVER_TEMPLATE_TYPES = [
-  { value: 'dql', label: '查询' },
+  { value: 'dql', label: '数据导出' },
   { value: 'ddl', label: 'DDL' },
   { value: 'dml', label: 'DML' },
   { value: 'flashback', label: '闪回' },
+  { value: 'cloud_apply', label: '云资产申请' },
 ]
+
+/** 库和实例绑不上云资产申请，创建时还没有目标库。 */
+export const RESOURCE_APPROVER_TEMPLATE_TYPES = APPROVER_TEMPLATE_TYPES.filter((item) => item.value !== 'cloud_apply')
 
 export function approverTemplateTypeLabel(issueType?: string) {
   const found = APPROVER_TEMPLATE_TYPES.find((item) => item.value === String(issueType || ''))
@@ -101,6 +105,35 @@ export function templateCompliance(stages: { title?: string }[]) {
     if (hasSecurity) security = true
   }
   return { dba, security }
+}
+
+/** 缺的 DBA、安全关插在库审批之后，自定义级别保持原有相对顺序。 */
+export function insertComplianceStages<T extends { title?: string }>(flowStages: T[], extra: T[]): T[] {
+  if (!extra.length) return flowStages
+  if (flowStages[0]?.title === '库审批') return [flowStages[0], ...extra, ...flowStages.slice(1)]
+  return [...extra, ...flowStages]
+}
+
+/** 按级别标题留住已经选过的人。标题对不上时再用这一级单独记下的人选。 */
+export function retainStageAssignees(
+  previous: { title: string; assignee: string }[],
+  next: { title: string; approvers: string[] }[],
+  savedByTitle: Record<string, string> = {},
+): string[] {
+  const byTitle = new Map<string, string>()
+  for (const item of previous) {
+    const name = String(item.assignee || '').trim()
+    if (name) byTitle.set(item.title, name)
+  }
+  const listed = (approvers: string[], name: string) =>
+    approvers.some((item) => item.toLowerCase() === name.toLowerCase())
+  return next.map((stage) => {
+    const kept = byTitle.get(stage.title) || ''
+    if (kept && listed(stage.approvers, kept)) return kept
+    const saved = String(savedByTitle[stage.title] || '').trim()
+    if (saved && listed(stage.approvers, saved)) return saved
+    return ''
+  })
 }
 
 /** 刷新候选人时保留已经手选、且仍在名单里的人。不因为只有一个候选人就选中。 */

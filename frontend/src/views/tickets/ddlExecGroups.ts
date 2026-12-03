@@ -54,6 +54,17 @@ function costMs(start: string, end: string): string {
   return String(b - a)
 }
 
+/** 不足 1 秒用毫秒，满 1 秒用秒。60 秒以上仍用秒。 */
+export function formatExecDuration(raw: string | number): string {
+  if (raw === '-' || raw === '' || raw == null) return '-'
+  const ms = typeof raw === 'number' ? raw : Number(raw)
+  if (!Number.isFinite(ms) || ms < 0) return '-'
+  if (ms < 1000) return `${Math.round(ms)} ms`
+  const sec = ms / 1000
+  const text = Number.isInteger(sec) ? String(sec) : sec.toFixed(1).replace(/\.0$/, '')
+  return `${text} 秒`
+}
+
 /** 整单已失败：工单 failed 或 execute_result.success === false */
 export function isTicketExecFailed(opts: { execFailed?: boolean; execSuccess?: boolean }): boolean {
   if (opts.execFailed === true) return true

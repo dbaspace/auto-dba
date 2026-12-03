@@ -69,15 +69,15 @@ func TestApproverTemplateAcceptance(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	onlyLevel1, err := db.CreateApproverTemplate(tid, "only-"+suf, "", "", nil)
+	onlyLevel1, err := db.CreateApproverTemplate(tid, "only-"+suf, "", "", nil, "", false)
 	if err != nil {
 		t.Fatal(err)
 	}
-	withCustom, err := db.CreateApproverTemplate(tid, "custom-"+suf, "", "", []store.ApproverStage{{Title: "产品经理", Approvers: []string{outsider.Username}}})
+	withCustom, err := db.CreateApproverTemplate(tid, "custom-"+suf, "", "", []store.ApproverStage{{Title: "产品经理", Approvers: []string{outsider.Username}}}, "", false)
 	if err != nil {
 		t.Fatal(err)
 	}
-	otherTpl, err := db.CreateApproverTemplate(tid, "other-"+suf, "", "", nil)
+	otherTpl, err := db.CreateApproverTemplate(tid, "other-"+suf, "", "", nil, "", false)
 	if err != nil {
 		t.Fatal(err)
 	}

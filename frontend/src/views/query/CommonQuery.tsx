@@ -49,6 +49,7 @@ import api from '../../api/request'
 import { useAppSelector } from '../../store'
 import { prefetchQueryCatalog, readQueryTreeCache, refreshQueryCatalog } from './queryTreeCache'
 import { queryFavoriteKey, queryHistoryKey, queryWorkspaceKey, readQueryWorkspace, writeQueryWorkspace } from './querySession'
+import { sqlToExecute } from './sqlToExecute'
 import DbTypeIcon from '../../components/DbTypeIcon'
 import SqlEditor from '../../components/SqlEditor'
 import { useQuerySuggest, type SuggestEnv } from './useQuerySuggest'
@@ -431,14 +432,6 @@ function reorderQueryTabs(list: TabItem[], fromKey: string, toKey: string): TabI
   if (fromIdx < toIdx) insertAt += 1
   next.splice(insertAt, 0, moved)
   return next
-}
-
-function statementCount(sql: string) {
-  let n = 0
-  for (const part of sql.split(';')) {
-    if (part.trim()) n += 1
-  }
-  return n
 }
 
 function queryTabKeyAt(x: number, y: number): string | null {
@@ -1703,8 +1696,9 @@ export default function CommonQuery() {
       message.warning('请先选中要执行的 SQL')
       return
     }
-    const picked = (opt.onlySelection || (statementCount(tab.sql) > 1 && pickedNow)) ? pickedNow : null
-    const sql = (picked ? picked.text : tab.sql).trim()
+    const decided = sqlToExecute(tab.sql, pickedNow?.text)
+    const picked = decided.fromSelection ? pickedNow : null
+    const sql = decided.sql
     if (!sql) {
       message.warning('请先输入 SQL')
       return
@@ -2454,7 +2448,7 @@ export default function CommonQuery() {
                 <div className="editor-col">
                   <div className="tool-bar">
                     <div className="tool-left">
-                      <Tooltip title={`${/Mac/i.test(navigator.userAgent) ? '⌘' : 'Ctrl'}+Enter：有多条且选中了其中一段时只执行选中，否则执行全部。${/Mac/i.test(navigator.userAgent) ? '⌘' : 'Ctrl'}+Shift+Enter 只执行选中`}>
+                      <Tooltip title={`${/Mac/i.test(navigator.userAgent) ? '⌘' : 'Ctrl'}+Enter：有选中时只执行选中，否则执行全部。${/Mac/i.test(navigator.userAgent) ? '⌘' : 'Ctrl'}+Shift+Enter 只执行选中`}>
                         <span
                           onPointerDown={(e) => {
                             runPointerDownRef.current = true
@@ -2570,7 +2564,7 @@ export default function CommonQuery() {
                     className="sql-box-hl"
                     spellCheck={false}
                     minRows={8}
-                    placeholder="输入 SQL，Ctrl / ⌘ + Enter 运行；有多条且选中一段时只执行选中。Ctrl+A 全选，Esc 取消选中。Ctrl / ⌘ + / 注释，Ctrl / ⌘ + Shift + / 取消注释"
+                    placeholder="输入 SQL，Ctrl / ⌘ + Enter 运行；有选中时只执行选中。Ctrl+A 全选，Esc 取消选中。Ctrl / ⌘ + / 注释，Ctrl / ⌘ + Shift + / 取消注释"
                     onDraft={(v) => {
                       sqlLiveRef.current = { key: activeKey, sql: v }
                       suggestEnv.current.sql = v

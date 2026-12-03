@@ -273,6 +273,9 @@ func (d *DB) seedRBAC(now string) error {
 	if err := d.ensureAccessDomainsMenu(now); err != nil {
 		return err
 	}
+	if err := d.ensureInstanceTypeMenus(now); err != nil {
+		return err
+	}
 	if err := d.ensureLoginLogsMenu(now); err != nil {
 		return err
 	}
@@ -391,6 +394,8 @@ func defaultMenuIcon(id, path string) string {
 		return "coin"
 	case "m-tickets-resource-apply":
 		return "appstore"
+	case "m-tickets-cloud-apply":
+		return "cloud"
 	case "m-tickets-dcl":
 		return "key"
 	case "m-tickets-createdb":
@@ -628,6 +633,7 @@ func (d *DB) seedMenus(now string) error {
 		{"m-tickets-redis", "m-tickets", "Redis 工单", "/ops/redis", "um.sidebar.ops-redis", "查看 Redis 工单", "coin", 15},
 		{"m-tickets-dcl", "m-tickets", "权限申请", "/ops/dcl", "um.sidebar.ops-dcl", "查看权限申请", "key", 16},
 		{"m-tickets-resource-apply", "m-tickets", "平台资源申请", "/ops/resource-apply", "um.sidebar.ops-resource-apply", "查看平台资源申请", "appstore", 18},
+		{"m-tickets-cloud-apply", "m-tickets", "云资源申请", "/ops/cloud-apply", "um.sidebar.ops-cloud-apply", "查看云资源申请", "cloud", 19},
 		{"m-tickets-createdb", "m-tickets", "新增数据库", "/ops/createdb", "um.sidebar.ops-createdb", "查看新增数据库", "plus", 17},
 		{"m-sync", "", "同步与迁移", "", "um.sidebar.sync", "查看同步与迁移", "refresh", 20},
 		{"m-sync-slots", "m-sync", "同步列表", "/ops/slots", "um.sidebar.ops-slots", "查看同步列表", "connection", 21},
@@ -803,6 +809,21 @@ func (d *DB) ensureResourceApplyMenu(now string) error {
 		return err
 	}
 	// 已有「工单申请」的角色跟进授权；内置角色再兜底灌入，避免侧栏缺失 / 403
+	if err := d.GrantMenuFollowingParent(m.ID, m.ParentID); err != nil {
+		return err
+	}
+	return d.GrantMenuToAllRoles(m.ID)
+}
+
+func (d *DB) ensureCloudApplyMenu(now string) error {
+	m := &Menu{
+		ID: "m-tickets-cloud-apply", ParentID: "m-tickets", Title: "云资源申请", Path: "/ops/cloud-apply",
+		URN: "um.sidebar.ops-cloud-apply", PermissionDesc: "查看云资源申请", Icon: "cloud",
+		SortOrder: 19, Enabled: true, CreatedAt: now, UpdatedAt: now,
+	}
+	if err := d.EnsureMenu(m); err != nil {
+		return err
+	}
 	if err := d.GrantMenuFollowingParent(m.ID, m.ParentID); err != nil {
 		return err
 	}
@@ -1379,6 +1400,40 @@ func (d *DB) ensureAccessDomainsMenu(now string) error {
 		}
 	}
 	log.Printf("seed: access domains menu ensured")
+	return nil
+}
+
+// ensureInstanceTypeMenus 为实例管理下每种类型补动作菜单。已有「实例管理」的角色一并获得，之后可在角色授权里单独收回。
+func (d *DB) ensureInstanceTypeMenus(now string) error {
+	if err := d.ensureDbConfigMenuTree(now); err != nil {
+		return err
+	}
+	types, err := d.ListTicketInstanceTypes()
+	if err != nil || len(types) == 0 {
+		return err
+	}
+	for i, t := range types {
+		id := InstanceTypeMenuID(t.Value)
+		urn := InstanceTypeURN(t.Value)
+		if id == "" || urn == "" {
+			continue
+		}
+		label := strings.TrimSpace(t.Label)
+		if label == "" {
+			label = t.Value
+		}
+		m := &Menu{
+			ID: id, ParentID: "m-cfg-inst", Title: label, Path: "",
+			URN: urn, PermissionDesc: "查看" + label + "实例", Icon: "monitor",
+			SortOrder: 100 + i, Enabled: true, CreatedAt: now, UpdatedAt: now,
+		}
+		if err := d.EnsureMenu(m); err != nil {
+			return err
+		}
+		if err := d.GrantMenuFollowingParent(m.ID, m.ParentID); err != nil {
+			return err
+		}
+	}
 	return nil
 }
 

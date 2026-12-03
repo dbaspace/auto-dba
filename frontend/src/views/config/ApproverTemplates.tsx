@@ -3,6 +3,7 @@ import { Button, Input, Modal, Select, Space, Tag, message } from 'antd'
 import type { ColumnsType } from 'antd/es/table'
 import ResponsiveTable from '../../components/ResponsiveTable'
 import api from '../../api/request'
+import { useAppSelector } from '../../store'
 import { APPROVER_TEMPLATE_TYPES, approverTemplateTypeLabel } from '../../utils/approvalFlow'
 
 interface Stage {
@@ -29,6 +30,8 @@ interface PlatformUser {
 const emptyStage = (): Stage => ({ title: '', approvers: [] })
 
 export default function ApproverTemplates() {
+  const user = useAppSelector((s) => s.auth.user) as { current_tenant?: { name?: string } } | null
+  const tenantName = String(user?.current_tenant?.name || '').trim()
   const [rows, setRows] = useState<TemplateRow[]>([])
   const [users, setUsers] = useState<PlatformUser[]>([])
   const [loading, setLoading] = useState(false)
@@ -83,11 +86,15 @@ export default function ApproverTemplates() {
       message.warning('请选择适用工单')
       return
     }
+    if (issueType === 'cloud_apply' && stages.length === 0) {
+      message.warning('云资产申请至少要有一级审核')
+      return
+    }
     if (editing && (editing.issue_type || '') !== issueType) {
       const confirmed = await new Promise<boolean>((resolve) => {
         Modal.confirm({
           title: '修改适用工单',
-          content: `设成「${approverTemplateTypeLabel(issueType)}」后，这个模版不再用于另外三种工单。已有绑定会被清掉，需要重新绑定。`,
+          content: `设成「${approverTemplateTypeLabel(issueType)}」后，这个模版不再用于其它工单类型。已有绑定会被清掉，需要重新绑定。`,
           okText: '继续保存',
           onOk: () => resolve(true),
           onCancel: () => resolve(false),
@@ -168,7 +175,7 @@ export default function ApproverTemplates() {
         <div>
           <div style={{ fontSize: 16, fontWeight: 600 }}>审核人模版</div>
           <div style={{ color: '#6b7280', fontSize: 12, marginTop: 4 }}>
-            第一级固定为库审批，使用已登记库上的审核人。下面的级别可自定义，审核人可以不是本租户成员。
+            {`以下模版属于当前登录租户${tenantName ? `「${tenantName}」` : ''}。第一级固定为库审批，使用已登记库上的审核人。下面的级别可自定义，审核人可以不是本租户成员。`}
           </div>
         </div>
         <Button type="primary" onClick={beginCreate}>

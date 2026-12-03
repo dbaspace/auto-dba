@@ -10,8 +10,8 @@ import DbTypeIcon from '../../components/DbTypeIcon'
 import { useAppSelector } from '../../store'
 import { splitTypeTabsByDataCount } from '../../utils/typeTabs'
 import { filterNamesByMembers } from '../../utils/tenantMembers'
-import { ApproverTemplateFields, templateOptionLabel, type ApproverTemplateOption } from './ApproverTemplateBinds'
-import { APPROVER_TEMPLATE_TYPES } from '../../utils/approvalFlow'
+import { ApproverTemplateFields, templateOptionLabel, toTemplateOptions, type ApproverTemplateOption } from './ApproverTemplateBinds'
+import { RESOURCE_APPROVER_TEMPLATE_TYPES } from '../../utils/approvalFlow'
 import './Databases.css'
 
 interface TypeOption {
@@ -244,6 +244,7 @@ export default function Databases() {
   const [visible, setVisible] = useState(false)
   const [form, setForm] = useState<DatabaseRow>({})
   const [templateOptions, setTemplateOptions] = useState<ApproverTemplateOption[]>([])
+  const [templateResourceTenantId, setTemplateResourceTenantId] = useState('')
   const [batchTplType, setBatchTplType] = useState('')
   const [batchTplOpen, setBatchTplOpen] = useState(false)
   const [batchTplId, setBatchTplId] = useState('')
@@ -774,18 +775,14 @@ export default function Databases() {
 
   async function loadTemplates(tenantId?: string) {
     const tid = String(tenantId || currentTenantId || '').trim()
+    setTemplateResourceTenantId(tid)
     if (!tid) {
       setTemplateOptions([])
       return
     }
     try {
       const { data } = await api.get('/approver-templates', { params: { tenant_id: tid }, silent: true })
-      const list = Array.isArray(data?.data) ? data.data : []
-      setTemplateOptions(list.map((item: { id?: string; name?: string; issue_type?: string }) => ({
-        id: String(item.id || ''),
-        name: String(item.name || item.id || ''),
-        issue_type: String(item.issue_type || ''),
-      })).filter((item: { id: string }) => item.id))
+      setTemplateOptions(toTemplateOptions(data?.data))
     } catch {
       setTemplateOptions([])
     }
@@ -1950,6 +1947,8 @@ export default function Databases() {
                 legacyId={form.approver_template_id}
                 byType={form.approver_template_by_type}
                 onChange={({ legacyId, byType }) => setForm((f) => ({ ...f, approver_template_id: legacyId, approver_template_by_type: byType }))}
+                resourceTenantId={templateResourceTenantId}
+                excludeTypes={['cloud_apply']}
                 hint="某一类没单独绑定时，沿用这里的未分类模版；都没有则使用实例或租户上的同类模版。"
               />
             </div>
@@ -1990,7 +1989,7 @@ export default function Databases() {
           placeholder="留空表示解除某一类绑定"
           style={{ width: '100%', marginBottom: 8 }}
           optionFilterProp="label"
-          options={templateOptions.map((item) => ({ value: item.id, label: templateOptionLabel(item) }))}
+          options={templateOptions.filter((item) => item.issue_type !== 'cloud_apply').map((item) => ({ value: item.id, label: templateOptionLabel(item, templateResourceTenantId) }))}
           onChange={(value) => setBatchTplId(value || '')}
         />
         {batchTplId ? null : (
@@ -1998,7 +1997,7 @@ export default function Databases() {
             style={{ width: '100%' }}
             placeholder="选择要解除的类型"
             value={batchTplType}
-            options={[{ value: '', label: '未分类绑定' }, ...APPROVER_TEMPLATE_TYPES.map((item) => ({ value: item.value, label: item.label }))]}
+            options={[{ value: '', label: '未分类绑定' }, ...RESOURCE_APPROVER_TEMPLATE_TYPES.map((item) => ({ value: item.value, label: item.label }))]}
             onChange={(value) => setBatchTplType(value)}
           />
         )}

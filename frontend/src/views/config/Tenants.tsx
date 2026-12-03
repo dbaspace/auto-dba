@@ -18,7 +18,7 @@ import {
 import type { InputRef } from 'antd/es/input'
 import api, { abortAuthReissue, beginAuthReissue, finishAuthReissue, getAuthEpoch } from '../../api/request'
 import Auth from '../../components/Auth'
-import { ApproverTemplateFields, type ApproverTemplateOption } from './ApproverTemplateBinds'
+import { ApproverTemplateFields, toTemplateOptions, type ApproverTemplateOption } from './ApproverTemplateBinds'
 import { Perm, usePermission } from '../../hooks/usePermission'
 import { useAppDispatch } from '../../store'
 import { setUser } from '../../store/authSlice'
@@ -279,12 +279,7 @@ export default function Tenants() {
     setEditOpen(true)
     try {
       const { data } = await api.get('/approver-templates', { params: { tenant_id: t.id }, silent: true })
-      const list = Array.isArray(data?.data) ? data.data : []
-      setTenantTemplates(list.map((item: { id?: string; name?: string; issue_type?: string }) => ({
-        id: String(item.id || ''),
-        name: String(item.name || ''),
-        issue_type: String(item.issue_type || ''),
-      })).filter((item: { id: string }) => item.id))
+      setTenantTemplates(toTemplateOptions(data?.data))
     } catch {
       setTenantTemplates([])
     }
@@ -871,7 +866,8 @@ export default function Tenants() {
                 setTenantTemplateId(legacyId)
                 setTenantTemplateByType(byType)
               }}
-              hint="未单独绑某一类模版的库，这一类工单仍先由该库审核人审，再走实例或租户上这一类或未分类模版。"
+              resourceTenantId={current?.id}
+              hint="未单独绑某一类模版的库，这一类工单仍先由该库审核人审，再走实例或租户上这一类或未分类模版。云资产申请只看这里的绑定，不走库审批。"
             />
           </Form.Item>
         </Form>

@@ -5,12 +5,29 @@ export interface ApproverTemplateOption {
   id: string
   name: string
   issue_type?: string
+  tenant_id?: string
+}
+
+export function toTemplateOptions(list: unknown): ApproverTemplateOption[] {
+  const rows = Array.isArray(list) ? list : []
+  return rows
+    .map((item: { id?: string; name?: string; issue_type?: string; tenant_id?: string }) => ({
+      id: String(item?.id || ''),
+      name: String(item?.name || item?.id || ''),
+      issue_type: String(item?.issue_type || ''),
+      tenant_id: String(item?.tenant_id || ''),
+    }))
+    .filter((item) => item.id)
 }
 
 const TEMPLATE_TYPE_VALUES = new Set(APPROVER_TEMPLATE_TYPES.map((item) => item.value))
 
-export function templateOptionLabel(item: ApproverTemplateOption) {
-  return item.issue_type ? `${item.name}（${approverTemplateTypeLabel(item.issue_type)}）` : `${item.name}（未分类，四种工单都用）`
+export function templateOptionLabel(item: ApproverTemplateOption, resourceTenantId?: string) {
+  const base = item.issue_type ? `${item.name}（${approverTemplateTypeLabel(item.issue_type)}）` : `${item.name}（未分类，四种工单都用）`
+  const owner = String(item.tenant_id || '').trim()
+  const resource = String(resourceTenantId || '').trim()
+  if (owner && resource && owner !== resource) return `${base}，将改归属到该租户`
+  return base
 }
 
 export function boundTemplateIds(legacyId?: string, byType?: Record<string, string>) {
@@ -60,20 +77,29 @@ export function ApproverTemplateFields({
   byType,
   onChange,
   hint,
+  resourceTenantId,
+  excludeTypes = [],
 }: {
   templates: ApproverTemplateOption[]
   legacyId?: string
   byType?: Record<string, string>
   onChange: (next: { legacyId: string; byType: Record<string, string> }) => void
   hint?: string
+  resourceTenantId?: string
+  excludeTypes?: string[]
 }) {
+  const excluded = new Set(excludeTypes)
   const current = byType || {}
-  const selected = boundTemplateIds(legacyId, current)
-  const known = new Set(templates.map((item) => item.id))
+  const visibleByType = { ...current }
+  for (const key of excluded) delete visibleByType[key]
+  const visibleTemplates = templates.filter((item) => !excluded.has(String(item.issue_type || '')))
+  const selected = boundTemplateIds(legacyId, visibleByType)
+  const known = new Set(visibleTemplates.map((item) => item.id))
   const options = [
-    ...templates.map((item) => ({ value: item.id, label: templateOptionLabel(item) })),
+    ...visibleTemplates.map((item) => ({ value: item.id, label: templateOptionLabel(item, resourceTenantId) })),
     ...selected.filter((id) => !known.has(id)).map((id) => ({ value: id, label: id })),
   ]
+  const emptyHint = templates.length ? '' : '该租户还没有模版，请先切换到这个租户再新建。'
   return (
     <div>
       <Select
@@ -90,9 +116,15 @@ export function ApproverTemplateFields({
           const next = (Array.isArray(values) ? values : []).map((id) => String(id || '').trim()).filter(Boolean)
           const added = next.filter((id) => !selected.includes(id))
           const kept = next.filter((id) => selected.includes(id))
-          onChange(bindingsFromTemplateIds([...kept, ...added], templates, { legacyId, byType: current }))
+          const bound = bindingsFromTemplateIds([...kept, ...added], visibleTemplates, { legacyId, byType: visibleByType })
+          for (const key of excluded) {
+            const keptId = String(current[key] || '').trim()
+            if (keptId) bound.byType[key] = keptId
+          }
+          onChange(bound)
         }}
       />
+      {emptyHint ? <div className="type-hint" style={{ marginTop: 6 }}>{emptyHint}</div> : null}
       {hint ? <div className="type-hint" style={{ marginTop: 6 }}>{hint}</div> : null}
     </div>
   )

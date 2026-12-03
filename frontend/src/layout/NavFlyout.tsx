@@ -105,16 +105,25 @@ export default function NavFlyout({
     }
     let cancelled = false
     api
-      .get('/global-args')
+      .get('/instances/visible-types')
       .then((res) => {
         if (cancelled) return
-        const args = res.data?.data || []
-        const raw = args.find((a: { key?: string }) => a.key === 'ticket_instance_types')?.value || ''
-        setInstanceTypes(parseInstanceTypes(raw))
+        const list = Array.isArray(res.data?.data) ? res.data.data : []
+        setInstanceTypes(list)
       })
-      .catch(() => {
-        if (!cancelled) setInstanceTypes([])
-      })
+      .catch(() =>
+        api
+          .get('/global-args')
+          .then((res) => {
+            if (cancelled) return
+            const args = res.data?.data || []
+            const raw = args.find((a: { key?: string }) => a.key === 'ticket_instance_types')?.value || ''
+            setInstanceTypes(parseInstanceTypes(raw))
+          })
+          .catch(() => {
+            if (!cancelled) setInstanceTypes([])
+          }),
+      )
     return () => {
       cancelled = true
     }

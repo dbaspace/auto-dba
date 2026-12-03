@@ -62,6 +62,14 @@ func stripSQLComments(s string) string {
 			}
 			break
 		}
+		// # 到行尾是 MySQL / StarRocks 注释。紧跟 > 的留给 PostgreSQL 的 #> 运算符。
+		if !inSingle && !inDouble && s[i] == '#' && (i+1 >= len(s) || s[i+1] != '>') {
+			if j := strings.IndexByte(s[i:], '\n'); j >= 0 {
+				i += j + 1
+				continue
+			}
+			break
+		}
 		if !inSingle && !inDouble && i+1 < len(s) && s[i] == '/' && s[i+1] == '*' {
 			if j := strings.Index(s[i:], "*/"); j >= 0 {
 				i += j + 2

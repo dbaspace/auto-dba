@@ -13,6 +13,7 @@ export const PAGE_ROUTES = [
   { path: '/ops/dcl', title: '权限申请' },
   { path: '/ops/createdb', title: '新增数据库' },
   { path: '/ops/resource-apply', title: '平台资源申请' },
+  { path: '/ops/cloud-apply', title: '云资源申请' },
   { path: '/ops/slots', title: '同步列表' },
   { path: '/ops/cdc', title: 'CDC 同步任务' },
   { path: '/ops/cdc/create', title: '创建 CDC' },
@@ -53,11 +54,11 @@ export const PAGE_ROUTES = [
   { path: '/ops/cloud/redis', title: '云 Redis' },
   { path: '/ops/cloud/kafka', title: '云 Kafka' },
   { path: '/ops/cloud/hosts', title: '云主机' },
-  { path: '/ops/cloud/postgres/apply', title: '云 PostgreSQL 资源申请' },
-  { path: '/ops/cloud/mysql/apply', title: '云 MySQL 资源申请' },
-  { path: '/ops/cloud/redis/apply', title: '云 Redis 资源申请' },
-  { path: '/ops/cloud/kafka/apply', title: '云 Kafka 资源申请' },
-  { path: '/ops/cloud/hosts/apply', title: '云主机资源申请' },
+  { path: '/ops/cloud/postgres/apply', title: '云资源申请' },
+  { path: '/ops/cloud/mysql/apply', title: '云资源申请' },
+  { path: '/ops/cloud/redis/apply', title: '云资源申请' },
+  { path: '/ops/cloud/kafka/apply', title: '云资源申请' },
+  { path: '/ops/cloud/hosts/apply', title: '云资源申请' },
   { path: '/ops/cloud/policies', title: '云自愈策略' },
   { path: '/config/cloud-accounts', title: '云账号' },
   { path: '/ops/cloud/accounts', title: '云账号' },
@@ -181,7 +182,7 @@ export function pathAllowed(path: string, allowed: string[]): boolean {
   if (path === '/ops/kafka-query' || path === '/query/kafka') return true
   if (path === '/ops/redis-query' || path === '/query/redis') return true
   if (path === '/ops/dql' || path.includes('/work-order/dql')) return true
-  if (path === '/ops/resource-apply') return true
+  if (path === '/ops/resource-apply' || path === '/ops/cloud-apply') return true
   if (path.includes('/serviceOperations/ddl-order')) return true
   if (path.includes('/serviceOperations/dml-order')) return true
   if (path.includes('/serviceOperations/createdb')) return true

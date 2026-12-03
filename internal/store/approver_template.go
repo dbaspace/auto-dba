@@ -27,6 +27,8 @@ type ApproverTemplate struct {
 	DatabaseCount int             `json:"database_count"`
 	InstanceCount int             `json:"instance_count"`
 	TenantUsing   bool            `json:"tenant_using"`
+	CreatedBy     string          `json:"created_by,omitempty"`
+	AdminCreated  bool            `json:"admin_created"`
 	CreatedAt     string          `json:"created_at"`
 	UpdatedAt     string          `json:"updated_at"`
 }
@@ -80,6 +82,12 @@ func (d *DB) ensureApproverTemplateSchema() error {
 	if err := d.ensureColumnIfMissing("tbl_approver_templates", "issue_type", "TEXT NOT NULL DEFAULT ''"); err != nil {
 		return err
 	}
+	if err := d.ensureColumnIfMissing("tbl_approver_templates", "created_by", "TEXT NOT NULL DEFAULT ''"); err != nil {
+		return err
+	}
+	if err := d.ensureColumnIfMissing("tbl_approver_templates", "admin_created", "BOOLEAN NOT NULL DEFAULT FALSE"); err != nil {
+		return err
+	}
 	if err := d.ensureColumnIfMissing("tbl_databases", "approver_template_id", "TEXT NOT NULL DEFAULT ''"); err != nil {
 		return err
 	}
@@ -101,7 +109,7 @@ func (d *DB) ensureApproverTemplateSchema() error {
 	return d.ensureColumnIfMissing("tbl_issues", "approval_flow", "TEXT NOT NULL DEFAULT ''")
 }
 
-const approverTemplateSelectTail = `COALESCE(t.issue_type,'')`
+const approverTemplateSelectTail = `COALESCE(t.issue_type,''), COALESCE(t.created_by,''), COALESCE(t.admin_created, false)`
 
 // approverIDsReferenced 一行绑定引用到的模版 id。未分类列和类型 JSON 指向同一个 id 时只算一次。
 func approverIDsReferenced(legacy, byTypeRaw string) map[string]struct{} {
@@ -161,11 +169,24 @@ func (d *DB) ValidateApproverStages(stages []ApproverStage) ([]ApproverStage, er
 }
 
 func (d *DB) ListApproverTemplates(tenantID string) ([]ApproverTemplate, error) {
+	return d.listApproverTemplates(tenantID, false)
+}
+
+// ListApproverTemplatesForAdopt 目标租户自己的模版，加上管理员创建的、以及还没有创建人的其它模版。
+func (d *DB) ListApproverTemplatesForAdopt(tenantID string) ([]ApproverTemplate, error) {
+	return d.listApproverTemplates(tenantID, true)
+}
+
+func (d *DB) listApproverTemplates(tenantID string, adoptable bool) ([]ApproverTemplate, error) {
 	tenantID = strings.TrimSpace(tenantID)
+	where := `t.tenant_id=?`
+	if adoptable {
+		where = `t.tenant_id=? OR COALESCE(t.admin_created, false)=true OR TRIM(COALESCE(t.created_by,''))=''`
+	}
 	rows, err := d.Query(`
 SELECT t.id, t.tenant_id, t.name, t.stages, t.description, t.created_at, t.updated_at, `+approverTemplateSelectTail+`
 FROM tbl_approver_templates t
-WHERE t.tenant_id=?
+WHERE `+where+`
 ORDER BY t.name`, tenantID)
 	if err != nil {
 		return nil, err
@@ -221,7 +242,7 @@ func scanApproverTemplate(scanner interface{ Scan(dest ...any) error }) (*Approv
 	var it ApproverTemplate
 	var stages string
 	if err := scanner.Scan(
-		&it.ID, &it.TenantID, &it.Name, &stages, &it.Description, &it.CreatedAt, &it.UpdatedAt, &it.IssueType,
+		&it.ID, &it.TenantID, &it.Name, &stages, &it.Description, &it.CreatedAt, &it.UpdatedAt, &it.IssueType, &it.CreatedBy, &it.AdminCreated,
 	); err != nil {
 		return nil, err
 	}
@@ -297,7 +318,7 @@ func (d *DB) tenantApproverTemplateRefs() (map[string]map[string]struct{}, error
 	return out, rows.Err()
 }
 
-func (d *DB) CreateApproverTemplate(tenantID, name, description, issueType string, stages []ApproverStage) (*ApproverTemplate, error) {
+func (d *DB) CreateApproverTemplate(tenantID, name, description, issueType string, stages []ApproverStage, createdBy string, adminCreated bool) (*ApproverTemplate, error) {
 	tenantID = strings.TrimSpace(tenantID)
 	name = strings.TrimSpace(name)
 	if tenantID == "" {
@@ -322,10 +343,11 @@ func (d *DB) CreateApproverTemplate(tenantID, name, description, issueType strin
 	it := &ApproverTemplate{
 		ID: uuid.NewString(), TenantID: tenantID, Name: name, IssueType: issueType,
 		Description: strings.TrimSpace(description), Stages: clean,
+		CreatedBy: strings.TrimSpace(createdBy), AdminCreated: adminCreated,
 		CreatedAt: now, UpdatedAt: now,
 	}
-	_, err = d.Exec(`INSERT INTO tbl_approver_templates(id, tenant_id, name, stages, description, issue_type, created_at, updated_at)
-		VALUES(?,?,?,?,?,?,?,?)`, it.ID, it.TenantID, it.Name, string(raw), it.Description, it.IssueType, it.CreatedAt, it.UpdatedAt)
+	_, err = d.Exec(`INSERT INTO tbl_approver_templates(id, tenant_id, name, stages, description, issue_type, created_by, admin_created, created_at, updated_at)
+		VALUES(?,?,?,?,?,?,?,?,?,?)`, it.ID, it.TenantID, it.Name, string(raw), it.Description, it.IssueType, it.CreatedBy, it.AdminCreated, it.CreatedAt, it.UpdatedAt)
 	if err != nil {
 		if strings.Contains(strings.ToLower(err.Error()), "idx_approver_templates_tenant_name") || strings.Contains(strings.ToLower(err.Error()), "duplicate") {
 			return nil, errors.New("同一租户内模版名称不能重复")
@@ -389,6 +411,84 @@ func (d *DB) DeleteApproverTemplate(id, tenantID string) error {
 		return err
 	}
 	_, err = d.Exec(`DELETE FROM tbl_approver_templates WHERE id=? AND tenant_id=?`, cur.ID, cur.TenantID)
+	return err
+}
+
+// ApproverTemplateNameTaken 目标租户里是否已有同名的另一份模版。
+func (d *DB) ApproverTemplateNameTaken(tenantID, name, exceptID string) (bool, error) {
+	if d == nil {
+		return false, nil
+	}
+	var n int
+	err := d.QueryRow(`SELECT COUNT(1) FROM tbl_approver_templates WHERE tenant_id=? AND name=? AND id<>?`,
+		strings.TrimSpace(tenantID), strings.TrimSpace(name), strings.TrimSpace(exceptID)).Scan(&n)
+	return n > 0, err
+}
+
+// ApproverTemplateBoundOutside 模版是否已经绑在其它租户的租户、库或实例上。
+func (d *DB) ApproverTemplateBoundOutside(id, tenantID string) (bool, error) {
+	id = strings.TrimSpace(id)
+	tenantID = strings.TrimSpace(tenantID)
+	if d == nil || id == "" {
+		return false, nil
+	}
+	for _, item := range []struct{ table, tenantCol string }{
+		{"tbl_databases", "tenant_id"},
+		{"tbl_instances", "tenant_id"},
+		{"tbl_tenants", "id"},
+	} {
+		hit, err := d.approverTemplateBoundOutside(item.table, item.tenantCol, id, tenantID)
+		if err != nil || hit {
+			return hit, err
+		}
+	}
+	return false, nil
+}
+
+func (d *DB) approverTemplateBoundOutside(table, tenantCol, id, tenantID string) (bool, error) {
+	rows, err := d.Query(`SELECT COALESCE(`+tenantCol+`,''), COALESCE(approver_template_id,''), COALESCE(approver_template_by_type,'') FROM `+table+` WHERE approver_template_id=? OR approver_template_by_type LIKE ?`, id, "%"+id+"%")
+	if err != nil {
+		return false, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var owner, legacy, raw string
+		if err := rows.Scan(&owner, &legacy, &raw); err != nil {
+			return false, err
+		}
+		if strings.TrimSpace(owner) == tenantID {
+			continue
+		}
+		if strings.TrimSpace(legacy) == id {
+			return true, nil
+		}
+		for _, bound := range ParseApproverTemplateByType(raw) {
+			if strings.TrimSpace(bound) == id {
+				return true, nil
+			}
+		}
+	}
+	return false, rows.Err()
+}
+
+// AdoptApproverTemplate 把模版归属改到目标租户。fillCreator 时补上创建人，并把管理员创建标记记为真。
+func (d *DB) AdoptApproverTemplate(id, tenantID, createdBy string, fillCreator bool) error {
+	if d == nil {
+		return errors.New("存储不可用")
+	}
+	id = strings.TrimSpace(id)
+	tenantID = strings.TrimSpace(tenantID)
+	now := time.Now().UTC().Format(time.RFC3339)
+	var err error
+	if fillCreator {
+		_, err = d.Exec(`UPDATE tbl_approver_templates SET tenant_id=?, created_by=?, admin_created=?, updated_at=? WHERE id=?`,
+			tenantID, strings.TrimSpace(createdBy), true, now, id)
+	} else {
+		_, err = d.Exec(`UPDATE tbl_approver_templates SET tenant_id=?, updated_at=? WHERE id=?`, tenantID, now, id)
+	}
+	if err != nil && (strings.Contains(strings.ToLower(err.Error()), "idx_approver_templates_tenant_name") || strings.Contains(strings.ToLower(err.Error()), "duplicate")) {
+		return errors.New("目标租户已有同名模版")
+	}
 	return err
 }
 

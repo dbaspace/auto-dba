@@ -17,6 +17,7 @@ export const WORK_ORDER_CREATE_OPTIONS: WorkOrderCreateOption[] = [
   { type: 'redis', label: 'Redis工单', path: '/ops/redis' },
   { type: 'dcl', label: '权限申请', path: '/ops/dcl' },
   { type: 'resource_apply', label: '平台资源申请', path: '/ops/resource-apply' },
+  { type: 'cloud_apply', label: '云资源申请', path: '/ops/cloud-apply' },
   { type: 'createdb', label: '新增数据库', path: '/ops/createdb' },
   { type: 'dql', label: '数据导出', path: '/ops/dql' },
   { type: 'multi', label: '多语模板', path: '/ops/multilang' },

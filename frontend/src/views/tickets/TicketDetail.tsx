@@ -9,7 +9,7 @@ import CollapsibleSqlBlock from '../../components/CollapsibleSqlBlock'
 import DqlDataPreview from './DqlDataPreview'
 import DdlExecImpact from './DdlExecImpact'
 import { normalizeExecHost } from './ddlExecGroups'
-import { ddlProgressView } from './execProgress'
+import { currentExecLine, ddlProgressView, finishedInstanceIDs } from './execProgress'
 import DnsChangeDiff, { payloadRows } from '../dns/DnsChangeDiff'
 import { countNonEmptyLines, lineVsStatementHint, shouldHintLineVsStatement } from './sqlStatementCount'
 import { dmlDetailDatabaseText, type DmlStoredTarget } from '../../utils/dmlTargets'
@@ -1058,6 +1058,10 @@ export default function TicketDetail() {
     () => (isExecRunning && item?.issue_type === 'ddl' ? ddlProgressView(item?.exec_progress) : null),
     [isExecRunning, item],
   )
+  const ddlCurrentLine = useMemo(
+    () => (isExecRunning && item?.issue_type === 'ddl' ? currentExecLine(item?.exec_progress) : ''),
+    [isExecRunning, item],
+  )
 
   // SR / 通用 DB 集群变更：工单等待变更结束，步骤写在 exec.records
   const isClusterChange = item?.issue_type === 'sr_cluster' || item?.issue_type === 'db_deploy'
@@ -1099,10 +1103,26 @@ export default function TicketDetail() {
         ddlSourceLabel(s, { domains: accessDomains, envByInstanceId, envByHost }),
       )
     }
-    return ddlDataSourceIds.map((id) => ({ label: labelByID.get(id) || id, value: id }))
-  }, [item, ddlDataSourceIds, accessDomains, envByInstanceId, envByHost])
+    const currentID = String(item?.exec_progress?.instance_id || '').trim()
+    const finished = finishedInstanceIDs(execRecords, currentID)
+    return ddlDataSourceIds
+      .filter((id) => !finished.has(id))
+      .map((id) => {
+        const base = labelByID.get(id) || id
+        const mark = id === currentID ? '执行中' : '未开始'
+        return { label: `${base} · ${mark}`, value: id }
+      })
+  }, [item, ddlDataSourceIds, accessDomains, envByInstanceId, envByHost, execRecords])
 
   const multiDDLStop = item?.issue_type === 'ddl' && item?.status === 'running' && ddlStopChoices.length > 1
+
+  useEffect(() => {
+    const allowed = new Set(ddlStopChoices.map((choice) => choice.value))
+    setStopInstanceIDs((prev) => {
+      const next = prev.filter((id) => allowed.has(id))
+      return next.length === prev.length ? prev : next
+    })
+  }, [ddlStopChoices])
 
   const neededInstanceIds = useMemo(() => {
     if (item?.issue_type === 'resource_apply' || item?.issue_type === 'dns_change') return [] as string[]
@@ -2069,7 +2089,7 @@ export default function TicketDetail() {
                             showInfo={!ddlProgress.indeterminate}
                           />
                         ) : null}
-                        {ddlProgress?.sub ? <div className="user-sub">{ddlProgress.sub}</div> : <div className="user-sub">页面将自动刷新执行结果</div>}
+                        {ddlCurrentLine ? <div className="user-sub">{ddlCurrentLine}</div> : <div className="user-sub">页面将自动刷新执行结果</div>}
                         {canStop ? (
                           <div className="exec-stop">
                             <Checkbox.Group
@@ -2307,6 +2327,7 @@ export default function TicketDetail() {
 
             {showSqlImpact && (
               <>
+                {ddlCurrentLine ? <div className="user-sub" style={{ marginTop: 16 }}>{ddlCurrentLine}</div> : null}
                 <div className="sec-title mt">执行SQL影响</div>
                 <div className="impact-card">
                   <DdlExecImpact

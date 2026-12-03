@@ -174,6 +174,7 @@ export function TabPagePanel({ pathname, search }: { pathname: string; search?: 
       <Route path="/database/search/serviceOperations/createdb" element={<Navigate to="/ops/createdb" replace />} />
       <Route path="/ops/dcl" element={<DclGrants />} />
       <Route path="/ops/resource-apply" element={<ResourceApply />} />
+      <Route path="/ops/cloud-apply" element={<CloudResourceApply />} />
       <Route path="/ops/kafka" element={<KafkaOrder />} />
       <Route path="/ops/redis" element={<RedisOrder />} />
       <Route path="/ops/slots" element={<SlotList />} />
@@ -251,11 +252,11 @@ export function TabPagePanel({ pathname, search }: { pathname: string; search?: 
       <Route path="/ops/cloud/redis" element={<CloudPostgres engine="redis" />} />
       <Route path="/ops/cloud/kafka" element={<CloudPostgres engine="kafka" />} />
       <Route path="/ops/cloud/hosts" element={<CloudPostgres engine="host" />} />
-      <Route path="/ops/cloud/postgres/apply" element={<CloudResourceApply engine="postgres" />} />
-      <Route path="/ops/cloud/mysql/apply" element={<CloudResourceApply engine="mysql" />} />
-      <Route path="/ops/cloud/redis/apply" element={<CloudResourceApply engine="redis" />} />
-      <Route path="/ops/cloud/kafka/apply" element={<CloudResourceApply engine="kafka" />} />
-      <Route path="/ops/cloud/hosts/apply" element={<CloudResourceApply engine="host" />} />
+      <Route path="/ops/cloud/postgres/apply" element={<Navigate to="/ops/cloud-apply?engine=postgres" replace />} />
+      <Route path="/ops/cloud/mysql/apply" element={<Navigate to="/ops/cloud-apply?engine=mysql" replace />} />
+      <Route path="/ops/cloud/redis/apply" element={<Navigate to="/ops/cloud-apply?engine=redis" replace />} />
+      <Route path="/ops/cloud/kafka/apply" element={<Navigate to="/ops/cloud-apply?engine=kafka" replace />} />
+      <Route path="/ops/cloud/hosts/apply" element={<Navigate to="/ops/cloud-apply?engine=host" replace />} />
       <Route path="/ops/cloud/policies" element={<CloudPolicies />} />
       <Route path="/ops/cloud/accounts" element={<Navigate to="/config/cloud-accounts" replace />} />
       <Route path="/config/cloud-accounts" element={<CloudAccounts />} />

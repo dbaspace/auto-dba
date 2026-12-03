@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { buildDdlExecGroups } from './ddlExecGroups'
+import { buildDdlExecGroups, formatExecDuration } from './ddlExecGroups'
 
 describe('buildDdlExecGroups', () => {
   it('failed + rolled_back 时实例不得 ok', () => {
@@ -144,5 +144,15 @@ describe('buildDdlExecGroups', () => {
       { env: 'frankfurt', execSuccess: true },
     )
     expect(fallback[0].path).toContain('frankfurt /')
+  })
+})
+
+describe('formatExecDuration', () => {
+  it('keeps sub-second values in milliseconds and larger values in seconds', () => {
+    expect(formatExecDuration(860)).toBe('860 ms')
+    expect(formatExecDuration(45000)).toBe('45 秒')
+    expect(formatExecDuration(45500)).toBe('45.5 秒')
+    expect(formatExecDuration(90000)).toBe('90 秒')
+    expect(formatExecDuration('-')).toBe('-')
   })
 })

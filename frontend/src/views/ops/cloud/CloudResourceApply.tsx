@@ -1,15 +1,18 @@
 import React, { useEffect, useState } from 'react'
 import { Alert, Button, Card, Descriptions, Form, Input, InputNumber, Radio, Result, Select, Space, Steps, Switch, message } from 'antd'
-import { useLocation, useNavigate } from 'react-router-dom'
+import { useLocation, useNavigate, useSearchParams } from 'react-router-dom'
 import api from '../../../api/request'
 import { Perm, usePermission } from '../../../hooks/usePermission'
 import { useAppDispatch, useAppSelector } from '../../../store'
 import { closeTab, openTab, tabKey } from '../../../store/tabsSlice'
+import ApprovalFlowFields from '../../tickets/ApprovalFlowFields'
+import type { FlowStage } from '../../../utils/approvalFlow'
 import {
-  CLOUD_LIST_PATH,
+  CLOUD_APPLY_ENGINES,
   applyCreateError,
   applyStepError,
   applySteps,
+  cloudApplyEngine,
   createBody,
   createDefaults,
   emptyCatalog,
@@ -27,13 +30,19 @@ const titles: Record<string, string> = {
 
 const chargeLabel: Record<string, string> = { PREPAID: '包年包月', POSTPAID_BY_HOUR: '按量计费' }
 
-export default function CloudResourceApply({ engine = 'postgres' }: { engine?: string }) {
+export default function CloudResourceApply({ engine: engineProp = '' }: { engine?: string }) {
   const navigate = useNavigate()
   const location = useLocation()
+  const [params, setParams] = useSearchParams()
+  const engine = cloudApplyEngine(params.get('engine') || engineProp)
   const dispatch = useAppDispatch()
   const menus = useAppSelector((s) => s.auth.menus)
   const { hasUrn } = usePermission()
   const [form] = Form.useForm()
+  const [flowStages, setFlowStages] = useState<FlowStage[]>([])
+  const [flowAssignees, setFlowAssignees] = useState<string[]>([])
+  const [flowMessage, setFlowMessage] = useState('')
+  const [flowLoading, setFlowLoading] = useState(false)
   const [step, setStep] = useState(0)
   const [accounts, setAccounts] = useState<any[]>([])
   const [specs, setSpecs] = useState<any[]>([])
@@ -66,6 +75,37 @@ export default function CloudResourceApply({ engine = 'postgres' }: { engine?: s
       .then(({ data }) => setAccounts(data.data || []))
       .catch(() => setAccounts([]))
   }, [engine])
+
+  useEffect(() => {
+    if (params.get('engine') === engine) return
+    setParams({ engine }, { replace: true })
+  }, [engine, params, setParams])
+
+  useEffect(() => {
+    let alive = true
+    setFlowLoading(true)
+    api.get('/tickets/target-approvers', { params: { issue_type: 'cloud_apply' }, silent: true })
+      .then(({ data }) => {
+        if (!alive) return
+        const stages = (Array.isArray(data?.stages) ? data.stages : []).map((stage: FlowStage) => ({
+          title: String(stage?.title || ''),
+          approvers: (stage?.approvers || []).map((name) => String(name || '').trim()).filter(Boolean),
+        }))
+        setFlowStages(stages)
+        setFlowMessage(String(data?.message || ''))
+        setFlowAssignees(stages.map((stage: FlowStage) => (stage.approvers.length === 1 ? stage.approvers[0] : '')))
+      })
+      .catch(() => {
+        if (!alive) return
+        setFlowStages([])
+        setFlowMessage('')
+        setFlowAssignees([])
+      })
+      .finally(() => {
+        if (alive) setFlowLoading(false)
+      })
+    return () => { alive = false }
+  }, [])
 
   function specMax(cpu: number, mem: number) {
     const spec = specs.find((s) => Number(s.cpu) === Number(cpu) && Number(s.memory_mb) === Number(mem))
@@ -105,11 +145,11 @@ export default function CloudResourceApply({ engine = 'postgres' }: { engine?: s
     return form.getFieldsValue(true)
   }
 
-  function backToList() {
-    const list = CLOUD_LIST_PATH[engine] || CLOUD_LIST_PATH.postgres
-    dispatch(openTab({ path: list, menus }))
+  function leaveToTickets() {
+    const path = '/ops/tickets'
+    dispatch(openTab({ path, menus }))
     dispatch(closeTab(tabKey(location.pathname, location.search)))
-    navigate(list)
+    navigate(path)
   }
 
   function next() {
@@ -146,11 +186,23 @@ export default function CloudResourceApply({ engine = 'postgres' }: { engine?: s
       message.error(reason)
       return
     }
+    if (flowStages.length) {
+      if (flowMessage) {
+        message.error(flowMessage)
+        return
+      }
+      if (flowAssignees.length !== flowStages.length || flowAssignees.some((name) => !String(name || '').trim())) {
+        message.error('请为每一级选择审核人')
+        return
+      }
+    }
     setSubmitting(true)
     try {
-      await api.post('/cloud/postgres/tickets', createBody(engine, v))
+      const body = createBody(engine, v)
+      if (flowStages.length) body.approval_assignees = flowAssignees
+      await api.post('/cloud/postgres/tickets', body)
       message.success('已提交工单，审批通过后才会执行')
-      backToList()
+      leaveToTickets()
     } catch (e: any) {
       message.error(e?.response?.data?.message || '提交失败')
     } finally {
@@ -243,6 +295,16 @@ export default function CloudResourceApply({ engine = 'postgres' }: { engine?: s
 
   return (
     <div style={{ padding: 16, maxWidth: 960 }}>
+      <Radio.Group
+        optionType="button"
+        value={engine}
+        options={CLOUD_APPLY_ENGINES}
+        style={{ marginBottom: 16 }}
+        onChange={(e) => setParams({ engine: String(e.target.value) }, { replace: true })}
+      />
+      {engine === 'host' ? (
+        <Alert type="warning" showIcon style={{ marginBottom: 16 }} message="云主机创建尚未开放，可以填写，提交会被拒绝" />
+      ) : null}
       <h2 style={{ marginTop: 0 }}>{titles[engine] || '云资源申请'}</h2>
       <Steps current={step} items={steps.map((s) => ({ title: s.title }))} style={{ marginBottom: 16 }} />
       <Card size="small">
@@ -425,18 +487,26 @@ export default function CloudResourceApply({ engine = 'postgres' }: { engine?: s
         {stepKey === 'confirm' && (
           <>
             <Alert type="info" showIcon style={{ marginBottom: 12 }} message="提交后生成云变更工单，审批通过后才会在云上创建" />
+            {flowMessage ? <Alert type="error" showIcon style={{ marginBottom: 12 }} message={flowMessage} /> : null}
+            <ApprovalFlowFields
+              stages={flowStages}
+              assignees={flowAssignees}
+              loading={flowLoading}
+              note={flowStages.length ? '按当前租户的云资产申请模版逐级审批' : ''}
+              onChange={(index, value) => setFlowAssignees((prev) => prev.map((item, i) => (i === index ? value : item)))}
+            />
             {summary()}
             {quoteBlock}
           </>
         )}
       </Card>
       <Space style={{ marginTop: 16 }}>
-        <Button onClick={backToList}>取消</Button>
+        <Button onClick={leaveToTickets}>取消</Button>
         {step > 0 && <Button onClick={() => setStep((s) => Math.max(s - 1, 0))}>上一步</Button>}
         {step < steps.length - 1 ? (
           <Button type="primary" onClick={next}>下一步</Button>
         ) : (
-          <Button type="primary" loading={submitting} onClick={() => void submit()}>提交工单</Button>
+          <Button type="primary" loading={submitting} disabled={flowLoading || !!flowMessage} onClick={() => void submit()}>提交工单</Button>
         )}
       </Space>
     </div>

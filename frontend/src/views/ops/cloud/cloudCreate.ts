@@ -8,8 +8,25 @@ export const CLOUD_LIST_PATH: Record<string, string> = {
   host: '/ops/cloud/hosts',
 }
 
+export const CLOUD_APPLY_ENGINES = [
+  { value: 'host', label: '主机' },
+  { value: 'postgres', label: 'PostgreSQL' },
+  { value: 'redis', label: 'Redis' },
+  { value: 'mysql', label: 'MySQL' },
+  { value: 'kafka', label: 'Kafka' },
+]
+
+export function cloudApplyEngine(raw?: string) {
+  const value = String(raw || '').trim()
+  return CLOUD_APPLY_ENGINES.some((item) => item.value === value) ? value : 'postgres'
+}
+
+export function cloudApplyEntryPath(engine?: string) {
+  return `/ops/cloud-apply?engine=${cloudApplyEngine(engine)}`
+}
+
 export function cloudApplyPath(engine: string) {
-  return `${CLOUD_LIST_PATH[engine] || CLOUD_LIST_PATH.postgres}/apply`
+  return cloudApplyEntryPath(engine)
 }
 
 export const emptyCatalog = { zones: [], versions: [], vpcs: [], subnets: [], security_groups: [], projects: [], errors: {} as Record<string, string> }

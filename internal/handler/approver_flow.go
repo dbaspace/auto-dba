@@ -2,10 +2,13 @@ package handler
 
 import (
 	"fmt"
+	"net/http"
 	"strings"
 	"time"
 
+	"auto-dba/internal/middleware"
 	"auto-dba/internal/store"
+	"github.com/gin-gonic/gin"
 )
 
 type approverTarget struct {
@@ -19,6 +22,42 @@ type approverPreview struct {
 	ResourceTid  string
 	Stages       []store.ApproverStage
 	Message      string
+}
+
+func (h *TicketHandler) writeCloudApplyApprovers(c *gin.Context) {
+	tpl, err := h.Store.TenantCloudApplyTemplate(middleware.TenantID(c))
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"message": err.Error()})
+		return
+	}
+	if tpl == nil {
+		c.JSON(http.StatusOK, gin.H{"data": []any{}, "stages": []store.ApproverStage{}})
+		return
+	}
+	active, err := h.previewStageUsers(tpl.Stages)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"message": err.Error()})
+		return
+	}
+	stages := make([]store.ApproverStage, 0, len(tpl.Stages))
+	msg := ""
+	for _, st := range tpl.Stages {
+		names := active[st.Title]
+		stages = append(stages, store.ApproverStage{Title: st.Title, Approvers: names})
+		if len(names) == 0 && msg == "" {
+			msg = "级别「" + st.Title + "」没有可用审核人"
+		}
+	}
+	if len(stages) == 0 && msg == "" {
+		msg = "云资产申请模版没有可用级别"
+	}
+	c.JSON(http.StatusOK, gin.H{
+		"data":          []any{},
+		"template_id":   tpl.ID,
+		"template_name": tpl.Name,
+		"stages":        stages,
+		"message":       msg,
+	})
 }
 
 // previewApproverFlow 单个目标的模版预览。没绑模版时 TemplateID 为空，调用方走原来的平铺名单。
@@ -207,13 +246,24 @@ func (h *TicketHandler) buildSubmitApprovalFlow(issueType string, targets []appr
 	if msg != "" {
 		return nil, msg
 	}
+	stages, msg := assembleFlowStages(union, custom, appended, picks)
+	if msg != "" {
+		return nil, msg
+	}
+	return &store.ApprovalFlow{
+		TemplateID: tpl.ID, TemplateName: tpl.Name, Current: 0, Stages: stages,
+	}, ""
+}
+
+// assembleFlowStages 库审批之后先放缺的 DBA、安全关，再放模版里原有的自定义级别。
+func assembleFlowStages(union []string, custom, appended []store.ApproverStage, picks []string) ([]store.ApprovalFlowStage, string) {
 	cleanPicks := make([]string, 0, len(picks))
 	for _, p := range picks {
 		if s := strings.TrimSpace(p); s != "" {
 			cleanPicks = append(cleanPicks, s)
 		}
 	}
-	need := 1 + len(custom) + len(appended)
+	need := 1 + len(appended) + len(custom)
 	if len(cleanPicks) != need {
 		return nil, "请为每一级选择审核人"
 	}
@@ -223,17 +273,8 @@ func (h *TicketHandler) buildSubmitApprovalFlow(issueType string, targets []appr
 	stages := []store.ApprovalFlowStage{{
 		Title: "库审批", Approvers: union, Assignee: canonicalName(cleanPicks[0], union),
 	}}
-	for i, st := range custom {
-		if !usernameInList(cleanPicks[i+1], st.Approvers) {
-			return nil, "「" + st.Title + "」的审核人不在该级名单中"
-		}
-		stages = append(stages, store.ApprovalFlowStage{
-			Title: st.Title, Approvers: st.Approvers, Assignee: canonicalName(cleanPicks[i+1], st.Approvers),
-		})
-	}
-	base := 1 + len(custom)
 	for i, st := range appended {
-		pick := cleanPicks[base+i]
+		pick := cleanPicks[1+i]
 		if err := dqlNamedApproverError(st.Title, st.Approvers, pick); err != nil {
 			return nil, err.Error()
 		}
@@ -241,9 +282,16 @@ func (h *TicketHandler) buildSubmitApprovalFlow(issueType string, targets []appr
 			Title: st.Title, Approvers: st.Approvers, Assignee: canonicalName(pick, st.Approvers),
 		})
 	}
-	return &store.ApprovalFlow{
-		TemplateID: tpl.ID, TemplateName: tpl.Name, Current: 0, Stages: stages,
-	}, ""
+	base := 1 + len(appended)
+	for i, st := range custom {
+		if !usernameInList(cleanPicks[base+i], st.Approvers) {
+			return nil, "「" + st.Title + "」的审核人不在该级名单中"
+		}
+		stages = append(stages, store.ApprovalFlowStage{
+			Title: st.Title, Approvers: st.Approvers, Assignee: canonicalName(cleanPicks[base+i], st.Approvers),
+		})
+	}
+	return stages, ""
 }
 
 func (h *TicketHandler) dqlComplianceStages(custom []store.ApproverStage, extra *dqlStageExtra) ([]store.ApproverStage, string) {

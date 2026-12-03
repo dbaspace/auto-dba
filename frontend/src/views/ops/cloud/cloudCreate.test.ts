@@ -21,8 +21,9 @@ const specs = [{ spec_code: 'pg.s1', cpu: 2, memory_mb: 4096, max_storage_gb: 50
 
 describe('cloud apply steps', () => {
   it('paths and step layout per engine', () => {
-    expect(cloudApplyPath('postgres')).toBe('/ops/cloud/postgres/apply')
-    expect(cloudApplyPath('host')).toBe('/ops/cloud/hosts/apply')
+    expect(cloudApplyPath('postgres')).toBe('/ops/cloud-apply?engine=postgres')
+    expect(cloudApplyPath('host')).toBe('/ops/cloud-apply?engine=host')
+    expect(cloudApplyPath('other')).toBe('/ops/cloud-apply?engine=postgres')
     expect(applySteps('postgres').map((s) => s.key)).toEqual(['account', 'network', 'spec', 'admin', 'confirm'])
     expect(applySteps('kafka').map((s) => s.key)).toEqual(['place', 'network', 'confirm'])
     expect(applySteps('mysql').map((s) => s.key)).toEqual(['place', 'spec', 'confirm'])

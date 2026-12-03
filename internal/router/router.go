@@ -307,6 +307,7 @@ func Init(e *gin.Engine, d Deps) {
 	}
 
 	secured.GET("/instances", d.Inst.List)
+	secured.GET("/instances/visible-types", d.Inst.VisibleTypes)
 	secured.POST("/instances", requireURN(store.URNInstancesCreate), d.Inst.Create)
 	secured.POST("/instances/test-connection", d.Inst.TestConnection)
 	secured.POST("/instances/sync-hosts-from-monitor", requireURN(store.URNInstancesCreate), d.Inst.SyncHostsFromMonitor)

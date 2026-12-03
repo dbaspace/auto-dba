@@ -227,7 +227,7 @@ export default function AppLayout() {
     }
     const allowed = collectPaths(menus)
     if (allowed.length && !pathAllowed(path, allowed)) return
-    // /ops/cdc?tab= 与 /config/agents?tab= 共用一个导航 Tab，避免同名重复
+    // /ops/cdc?tab=、/config/agents?tab=、/ops/cloud-apply?engine= 共用一个导航 Tab，避免同名重复
     const tabSearch = path === '/ops/cdc' ? '' : search
     const key = tabKey(path, tabSearch)
     if (path === '/ops/cdc' || path === '/config/agents') {
@@ -238,7 +238,7 @@ export default function AppLayout() {
     }
     const exists = tabs.some((t) => t.key === key)
     if (exists) {
-      if (path === '/config/agents') {
+      if (path === '/config/agents' || path === '/ops/cloud-apply') {
         dispatch(openTab({ path, search: tabSearch, title: titleForPath(path, menus), menus }))
       } else if (activeKey !== key) {
         dispatch(activateTab(key))

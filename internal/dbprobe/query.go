@@ -109,6 +109,9 @@ func IsReadOnlySQL(raw string) error {
 	if strings.Contains(rest, ";") {
 		return fmt.Errorf("不支持一次执行多条 SQL")
 	}
+	if strings.TrimSpace(stripSQLComments(rest)) == "" {
+		return fmt.Errorf("SQL 不能为空")
+	}
 	kw := firstSQLKeyword(rest)
 	switch kw {
 	case "SELECT", "WITH", "EXPLAIN":
@@ -150,6 +153,13 @@ func firstSQLKeyword(s string) string {
 			}
 			return ""
 		}
+		if s[0] == '#' && (len(s) == 1 || s[1] != '>') {
+			if i := strings.IndexByte(s, '\n'); i >= 0 {
+				s = strings.TrimSpace(s[i+1:])
+				continue
+			}
+			return ""
+		}
 		break
 	}
 	var b strings.Builder
@@ -161,6 +171,11 @@ func firstSQLKeyword(s string) string {
 		break
 	}
 	return b.String()
+}
+
+// sqlIsCommentOnly 去掉 --、#、块注释后没有可执行正文。
+func sqlIsCommentOnly(s string) bool {
+	return strings.TrimSpace(stripSQLComments(s)) == ""
 }
 
 var reNestedWrite = regexp.MustCompile(`(?i)\b(INSERT|UPDATE|DELETE|MERGE|TRUNCATE|CREATE|DROP|ALTER|GRANT|COPY|INTO)\b`)
@@ -177,6 +192,15 @@ func maskSQLLiterals(s string) string {
 	var b strings.Builder
 	for i := 0; i < len(s); {
 		if strings.HasPrefix(s[i:], "--") {
+			if nl := strings.IndexByte(s[i:], '\n'); nl >= 0 {
+				i += nl + 1
+			} else {
+				i = len(s)
+			}
+			b.WriteByte(' ')
+			continue
+		}
+		if s[i] == '#' && (i+1 >= len(s) || s[i+1] != '>') {
 			if nl := strings.IndexByte(s[i:], '\n'); nl >= 0 {
 				i += nl + 1
 			} else {

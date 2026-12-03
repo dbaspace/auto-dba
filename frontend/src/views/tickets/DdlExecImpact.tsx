@@ -3,6 +3,7 @@ import { Collapse, Tag } from 'antd'
 import ResponsiveTable from '../../components/ResponsiveTable'
 import {
   buildDdlExecGroups,
+  formatExecDuration,
   isTicketExecFailed,
   type DdlExecGroup,
   type DdlExecStats,
@@ -45,7 +46,12 @@ const tableColumns = [
   },
   { title: '开始执行时间', dataIndex: 'start', width: 190 },
   { title: '结束执行时间', dataIndex: 'end', width: 190 },
-  { title: '执行时间(ms)', dataIndex: 'cost', width: 120 },
+  {
+    title: '执行时间',
+    dataIndex: 'cost',
+    width: 120,
+    render: (v: string) => formatExecDuration(v),
+  },
   { title: '影响行数', dataIndex: 'affected', width: 100 },
 ]
 

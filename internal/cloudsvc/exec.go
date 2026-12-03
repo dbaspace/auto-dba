@@ -13,7 +13,7 @@ import (
 	"auto-dba/internal/ticketexec"
 )
 
-func (s *Service) Submit(ctx context.Context, p cloud.Payload, submitter, tenantID, instanceID string) (*store.Issue, error) {
+func (s *Service) Submit(ctx context.Context, p cloud.Payload, submitter, tenantID, instanceID string, assignees []string) (*store.Issue, error) {
 	if strings.TrimSpace(p.Vendor) == "" {
 		p.Vendor = cloud.VendorTencent
 	}
@@ -88,16 +88,56 @@ func (s *Service) Submit(ctx context.Context, p cloud.Payload, submitter, tenant
 		p.PasswordEnc = enc
 	}
 	approver := s.approver(instanceID)
+	var flowRaw string
+	if p.Action == cloud.ActionCreate {
+		next, raw, err := s.cloudApplyAssignee(tenantID, assignees)
+		if err != nil {
+			return nil, err
+		}
+		if next != "" {
+			approver = next
+			flowRaw = raw
+		}
+	}
 	issueType := store.CloudIssueTypeForEngine(p.Engine)
 	issue := &store.Issue{
 		IssueType: issueType, Type: issueType,
 		InstanceID: instanceID, TenantID: tenantID, SQLContent: p.JSON(),
 		Description: p.Impact, Status: store.StatusPending, Submitter: submitter, AssignedTo: approver,
+		ApprovalFlow: flowRaw,
 	}
 	if err := s.DB.CreateIssue(issue); err != nil {
 		return nil, err
 	}
 	return issue, nil
+}
+
+// cloudApplyAssignee 当前租户绑了云资产申请模版时，按模版级别确定第一级审核人。没绑时返回空，调用方保持原来的审批人。
+func (s *Service) cloudApplyAssignee(tenantID string, assignees []string) (string, string, error) {
+	if s == nil || s.DB == nil {
+		return "", "", nil
+	}
+	tpl, err := s.DB.TenantCloudApplyTemplate(tenantID)
+	if err != nil || tpl == nil {
+		return "", "", err
+	}
+	names := make([]string, 0)
+	for _, st := range tpl.Stages {
+		names = append(names, st.Approvers...)
+	}
+	active, err := s.DB.ActiveUsernames(names)
+	if err != nil {
+		return "", "", err
+	}
+	flow, err := store.CloudApplyFlowFromTemplate(tpl, active, assignees)
+	if err != nil {
+		return "", "", err
+	}
+	raw, err := store.EncodeApprovalFlow(flow)
+	if err != nil {
+		return "", "", err
+	}
+	return flow.Stages[0].Assignee, raw, nil
 }
 
 func (s *Service) approver(instanceID string) string {

@@ -11,7 +11,8 @@ const templates: ApproverTemplateOption[] = [
 
 describe('approver template single entry', () => {
   it('labels a template with its ticket type', () => {
-    expect(templateOptionLabel(templates[0])).toBe('查询甲（查询）')
+    expect(templateOptionLabel(templates[0])).toBe('查询甲（数据导出）')
+    expect(templateOptionLabel({ ...templates[0], tenant_id: 'other' }, 'tenant-a')).toBe('查询甲（数据导出），将改归属到该租户')
     expect(templateOptionLabel(templates[3])).toBe('通用（未分类，四种工单都用）')
   })
 

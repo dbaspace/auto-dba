@@ -396,6 +396,10 @@ func (h *TicketHandler) GetTargetApprovers(c *gin.Context) {
 		h.writeRedisTransferApprovers(c)
 		return
 	}
+	if strings.EqualFold(strings.TrimSpace(c.Query("issue_type")), store.IssueTypeCloudApply) {
+		h.writeCloudApplyApprovers(c)
+		return
+	}
 	instID := strings.TrimSpace(c.Query("instance_id"))
 	dbName := strings.TrimSpace(c.Query("db_name"))
 	issueType := strings.ToLower(strings.TrimSpace(c.Query("issue_type")))
@@ -1381,7 +1385,7 @@ func (h *TicketHandler) Approve(c *gin.Context) {
 		msg := "仅指定审批人、超级审核白名单或管理员可批准"
 		if m := h.dqlPhaseDenyMessage(it); m != "" {
 			msg = m
-		} else if store.IsCloudIssueType(it.IssueType) {
+		} else if cloudKeepsPlatformReviewer(it) {
 			msg = "云变更只能由平台管理员、dba 租户用户或全局审核白名单审批"
 		}
 		c.JSON(http.StatusForbidden, gin.H{"message": msg})
@@ -1539,7 +1543,7 @@ func (h *TicketHandler) Reject(c *gin.Context) {
 		msg := "仅指定审批人、超级审核白名单或管理员可驳回"
 		if m := h.dqlPhaseDenyMessage(it); m != "" {
 			msg = m
-		} else if store.IsCloudIssueType(it.IssueType) {
+		} else if cloudKeepsPlatformReviewer(it) {
 			msg = "云变更只能由平台管理员、dba 租户用户或全局审核白名单审批"
 		}
 		c.JSON(http.StatusForbidden, gin.H{"message": msg})
@@ -2781,6 +2785,9 @@ func (h *TicketHandler) actorCanApproveIssue(c *gin.Context, it *store.Issue) bo
 		return err == nil && ok
 	}
 	if store.IsCloudIssueType(it.IssueType) {
+		if !cloudKeepsPlatformReviewer(it) {
+			return h.Store.CanApproveIssue(it, user, priv)
+		}
 		return h.cloudChangeReviewer(c)
 	}
 	if it.IssueType == store.IssueTypeDCL && dclReviewerBypassesTenant(h.Store, user) {
@@ -2799,6 +2806,11 @@ func (h *TicketHandler) actorCanApproveIssue(c *gin.Context, it *store.Issue) bo
 		}
 	}
 	return h.Store.CanApproveIssue(it, user, priv)
+}
+
+// cloudKeepsPlatformReviewer 没有审批快照的云工单仍由平台云审批人处理。带模版快照的创建工单走当前级指定人。
+func cloudKeepsPlatformReviewer(it *store.Issue) bool {
+	return it != nil && store.IsCloudIssueType(it.IssueType) && store.ParseApprovalFlow(it.ApprovalFlow) == nil
 }
 
 // cloudChangeReviewer 云变更只能由平台管理员、dba 租户活跃成员或全局审核白名单审批。

@@ -13,7 +13,7 @@ import {
   parseInstanceTypes,
   type InstanceTypeOption,
 } from '../../utils/instanceTypes'
-import { ApproverTemplateFields, type ApproverTemplateOption } from './ApproverTemplateBinds'
+import { ApproverTemplateFields, toTemplateOptions, type ApproverTemplateOption } from './ApproverTemplateBinds'
 import './Instances.css'
 
 type TypeOption = InstanceTypeOption
@@ -188,6 +188,7 @@ export default function Instances() {
   const currentTenantId = String(currentTenant?.id || '')
   const currentTenantLabel = currentTenant?.name || currentTenant?.code || '当前租户'
   const [typeOptions, setTypeOptions] = useState<TypeOption[]>([])
+  const [catalogTypes, setCatalogTypes] = useState<TypeOption[]>([])
   const [typesReady, setTypesReady] = useState(false)
   const [regions, setRegions] = useState<MetaRow[]>([])
   const [regionEnvs, setRegionEnvs] = useState<MetaRow[]>([])
@@ -199,6 +200,7 @@ export default function Instances() {
   const [testing, setTesting] = useState(false)
   const [form, setForm] = useState<InstanceRow>({})
   const [templateOptions, setTemplateOptions] = useState<ApproverTemplateOption[]>([])
+  const [templateResourceTenantId, setTemplateResourceTenantId] = useState('')
   const [cloudAccounts, setCloudAccounts] = useState<any[]>([])
   const [approverText, setApproverText] = useState('admin')
   const [activeType, setActiveType] = useState('')
@@ -260,26 +262,26 @@ export default function Instances() {
     ? '密码入库加密存储，接口不回传明文'
     : '可选。Kafka / Redis 等无 SASL 或无密码时可留空'
 
-  const knownTypes = useMemo(() => new Set(typeOptions.map((t) => typeKey(t.value))), [typeOptions])
+  const catalogTypeSet = useMemo(() => new Set(catalogTypes.map((t) => typeKey(t.value))), [catalogTypes])
 
   const tabs = useMemo(() => {
     const list = typeOptions.map((t) => ({ value: t.value, label: t.label }))
-    if (rows.some((r) => r.db_type && !knownTypes.has(typeKey(r.db_type)))) {
+    if (rows.some((r) => r.db_type && !catalogTypeSet.has(typeKey(r.db_type)))) {
       list.push({ value: OTHER, label: '其他' })
     }
     return list
-  }, [typeOptions, rows, knownTypes])
+  }, [typeOptions, rows, catalogTypeSet])
 
   const filteredRows = useMemo(() => {
     let list = rows
     if (activeType === OTHER) {
-      list = rows.filter((r) => r.db_type && !knownTypes.has(typeKey(r.db_type)))
+      list = rows.filter((r) => r.db_type && !catalogTypeSet.has(typeKey(r.db_type)))
     } else if (activeType) {
       list = rows.filter((r) => typeKey(r.db_type) === typeKey(activeType) || r.db_type === activeType)
     }
     if (envFilter) list = list.filter((r) => r.env_id === envFilter)
     return list
-  }, [rows, activeType, knownTypes, envFilter])
+  }, [rows, activeType, catalogTypeSet, envFilter])
 
   function sortValue(row: InstanceRow, key: SortKey): string {
     switch (key) {
@@ -369,10 +371,18 @@ export default function Instances() {
 
   async function loadTypes() {
     try {
+      const { data } = await api.get('/instances/visible-types')
+      const opts = Array.isArray(data.data) ? data.data : []
+      const catalog = Array.isArray(data.catalog) ? data.catalog : opts
+      setTypeOptions(opts)
+      setCatalogTypes(catalog)
+      return opts
+    } catch {
       const args = (await api.get('/global-args')).data.data || []
       const raw = args.find((a: any) => a.key === 'ticket_instance_types')?.value || ''
       const opts = parseInstanceTypes(raw)
       setTypeOptions(opts)
+      setCatalogTypes(opts)
       return opts
     } finally {
       setTypesReady(true)
@@ -481,18 +491,14 @@ export default function Instances() {
 
   async function loadTemplates(tenantId?: string) {
     const tid = String(tenantId || currentTenantId || '').trim()
+    setTemplateResourceTenantId(tid)
     if (!tid) {
       setTemplateOptions([])
       return
     }
     try {
       const { data } = await api.get('/approver-templates', { params: { tenant_id: tid }, silent: true })
-      const list = Array.isArray(data?.data) ? data.data : []
-      setTemplateOptions(list.map((item: { id?: string; name?: string; issue_type?: string }) => ({
-        id: String(item.id || ''),
-        name: String(item.name || ''),
-        issue_type: String(item.issue_type || ''),
-      })).filter((item: { id: string }) => item.id))
+      setTemplateOptions(toTemplateOptions(data?.data))
     } catch {
       setTemplateOptions([])
     }
@@ -837,11 +843,6 @@ export default function Instances() {
     if (!tabs.length) return
     const fromQuery = dbTypeFromSearch(location.search)
     const matched = resolveActiveTab(tabs, fromQuery || activeType)
-    if (fromQuery && !matched) {
-      // URL 指定了类型但暂不在 tabs（或别名未入表）：保留 query，勿 fallback
-      if (fromQuery !== activeType) setActiveType(fromQuery)
-      return
-    }
     const next = matched || tabs[0]?.value || ''
     if (next && next !== activeType) setActiveType(next)
     if (!next) return
@@ -1408,6 +1409,8 @@ export default function Instances() {
                 legacyId={form.approver_template_id}
                 byType={form.approver_template_by_type}
                 onChange={({ legacyId, byType }) => setForm((f) => ({ ...f, approver_template_id: legacyId, approver_template_by_type: byType }))}
+                resourceTenantId={templateResourceTenantId}
+                excludeTypes={['cloud_apply']}
                 hint="未单独绑某一类模版的库，这一类工单仍先由该库审核人审，再走实例或租户上这一类或未分类模版。"
               />
             </div>

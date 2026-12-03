@@ -7,9 +7,9 @@ import (
 	"time"
 )
 
-// ApproverTemplateIssueTypes 审核人模版可以指定的工单类型。空类型表示四种都适用。
+// ApproverTemplateIssueTypes 审核人模版可以指定的工单类型。空类型表示原来的四种都适用，不含云资产申请。
 func ApproverTemplateIssueTypes() []string {
-	return []string{IssueTypeDQL, IssueTypeDDL, IssueTypeDML, IssueTypeFlashback}
+	return []string{IssueTypeDQL, IssueTypeDDL, IssueTypeDML, IssueTypeFlashback, IssueTypeCloudApply}
 }
 
 // NormalizeApproverIssueType 空字符串表示未分类。非法类型返回错误。
@@ -23,13 +23,16 @@ func NormalizeApproverIssueType(raw string) (string, error) {
 			return s, nil
 		}
 	}
-	return "", errors.New("适用工单只能是查询、DDL、DML或闪回")
+	return "", errors.New("适用工单只能是数据导出、DDL、DML、闪回或云资产申请")
 }
 
-// TemplateAppliesTo 未分类模版适用于四种工单；已分类模版只适用于自己的类型。
+// TemplateAppliesTo 未分类模版适用于数据导出、DDL、DML、闪回。云资产申请必须类型完全一致。
 func TemplateAppliesTo(templateType, ticketType string) bool {
 	templateType = strings.ToLower(strings.TrimSpace(templateType))
 	ticketType = strings.ToLower(strings.TrimSpace(ticketType))
+	if ticketType == IssueTypeCloudApply {
+		return templateType == IssueTypeCloudApply
+	}
 	if !IssueTypeUsesApproverTemplate(ticketType) {
 		return false
 	}
@@ -283,6 +286,83 @@ func previewLoginBlocked(disabled, failed int, lockedAt, cooldown string, now ti
 		return false
 	}
 	return now.Before(until.UTC())
+}
+
+// TenantCloudApplyTemplate 只认当前租户上显式绑定的云资产申请模版。未分类模版不算。
+func (d *DB) TenantCloudApplyTemplate(tenantID string) (*ApproverTemplate, error) {
+	tenantID = strings.TrimSpace(tenantID)
+	if d == nil || tenantID == "" {
+		return nil, nil
+	}
+	tenant, err := d.GetTenant(tenantID)
+	if err != nil || tenant == nil {
+		return nil, err
+	}
+	id := strings.TrimSpace(tenant.ApproverTemplateByType[IssueTypeCloudApply])
+	if id == "" {
+		return nil, nil
+	}
+	return d.usableApproverTemplate(id, tenantID, IssueTypeCloudApply)
+}
+
+// CloudApplyFlowFromTemplate 按模版自定义级别生成审批快照，不补库审批。
+func CloudApplyFlowFromTemplate(tpl *ApproverTemplate, active, picks []string) (*ApprovalFlow, error) {
+	if tpl == nil || len(tpl.Stages) == 0 {
+		return nil, errors.New("云资产申请模版没有可用级别")
+	}
+	canon := map[string]string{}
+	for _, name := range active {
+		name = strings.TrimSpace(name)
+		if name == "" {
+			continue
+		}
+		canon[strings.ToLower(name)] = name
+	}
+	stages := make([]ApprovalFlowStage, 0, len(tpl.Stages))
+	for _, st := range tpl.Stages {
+		names := make([]string, 0, len(st.Approvers))
+		seen := map[string]struct{}{}
+		for _, name := range st.Approvers {
+			got, ok := canon[strings.ToLower(strings.TrimSpace(name))]
+			if !ok {
+				continue
+			}
+			if _, dup := seen[strings.ToLower(got)]; dup {
+				continue
+			}
+			seen[strings.ToLower(got)] = struct{}{}
+			names = append(names, got)
+		}
+		if len(names) == 0 {
+			return nil, errors.New("级别「" + strings.TrimSpace(st.Title) + "」没有可用审核人")
+		}
+		stages = append(stages, ApprovalFlowStage{Title: st.Title, Approvers: names})
+	}
+	clean := make([]string, 0, len(picks))
+	for _, pick := range picks {
+		if s := strings.TrimSpace(pick); s != "" {
+			clean = append(clean, s)
+		}
+	}
+	if len(clean) != len(stages) {
+		return nil, errors.New("请为每一级选择审核人")
+	}
+	for i := range stages {
+		assignee := ""
+		for _, name := range stages[i].Approvers {
+			if strings.EqualFold(name, clean[i]) {
+				assignee = name
+				break
+			}
+		}
+		if assignee == "" {
+			return nil, errors.New(stages[i].Title + "的审核人不在名单中")
+		}
+		stages[i].Assignee = assignee
+	}
+	return &ApprovalFlow{
+		TemplateID: tpl.ID, TemplateName: tpl.Name, Current: 0, Stages: stages,
+	}, nil
 }
 
 func (d *DB) clearApproverTemplateReferences(id string) error {

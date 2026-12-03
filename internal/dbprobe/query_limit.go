@@ -196,6 +196,14 @@ func SplitReadOnlyStatements(raw string, maxN int) ([]string, error) {
 		return nil, fmt.Errorf("SQL 不能为空")
 	}
 	parts := splitSQLStatements(s)
+	kept := make([]string, 0, len(parts))
+	for _, p := range parts {
+		if sqlIsCommentOnly(p) {
+			continue
+		}
+		kept = append(kept, p)
+	}
+	parts = kept
 	if len(parts) == 0 {
 		return nil, fmt.Errorf("SQL 不能为空")
 	}
@@ -214,7 +222,47 @@ func splitSQLStatements(s string) []string {
 	var out []string
 	var b strings.Builder
 	inSingle, inDouble := false, false
+	flush := func() {
+		part := strings.TrimSpace(b.String())
+		b.Reset()
+		if part != "" {
+			out = append(out, part)
+		}
+	}
 	for i := 0; i < len(s); i++ {
+		if !inSingle && !inDouble {
+			if strings.HasPrefix(s[i:], "--") {
+				nl := strings.IndexByte(s[i:], '\n')
+				if nl < 0 {
+					b.WriteString(s[i:])
+					break
+				}
+				b.WriteString(s[i : i+nl+1])
+				i += nl
+				continue
+			}
+			if s[i] == '#' && (i+1 >= len(s) || s[i+1] != '>') {
+				nl := strings.IndexByte(s[i:], '\n')
+				if nl < 0 {
+					b.WriteString(s[i:])
+					break
+				}
+				b.WriteString(s[i : i+nl+1])
+				i += nl
+				continue
+			}
+			if strings.HasPrefix(s[i:], "/*") {
+				end := strings.Index(s[i+2:], "*/")
+				if end < 0 {
+					b.WriteString(s[i:])
+					break
+				}
+				n := i + 2 + end + 2
+				b.WriteString(s[i:n])
+				i = n - 1
+				continue
+			}
+		}
 		c := s[i]
 		if c == '\'' && !inDouble {
 			inSingle = !inSingle
@@ -227,17 +275,11 @@ func splitSQLStatements(s string) []string {
 			continue
 		}
 		if c == ';' && !inSingle && !inDouble {
-			part := strings.TrimSpace(b.String())
-			b.Reset()
-			if part != "" {
-				out = append(out, part)
-			}
+			flush()
 			continue
 		}
 		b.WriteByte(c)
 	}
-	if part := strings.TrimSpace(b.String()); part != "" {
-		out = append(out, part)
-	}
+	flush()
 	return out
 }

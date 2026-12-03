@@ -191,4 +191,26 @@ func TestSplitReadOnlyStatements(t *testing.T) {
 	if _, err := SplitReadOnlyStatements("SELECT 1; SELECT 2; SELECT 3; SELECT 4", 3); err == nil {
 		t.Fatal("expected max 3")
 	}
+
+	parts, err = SplitReadOnlyStatements("SELECT 1;\n-- comment only", 3)
+	if err != nil || len(parts) != 1 || parts[0] != "SELECT 1" {
+		t.Fatalf("trailing comment: %v %v", parts, err)
+	}
+	parts, err = SplitReadOnlyStatements("-- note; select 2", 3)
+	if err == nil || !strings.Contains(err.Error(), "不能为空") {
+		t.Fatalf("semicolon inside comment should not run: %v %v", parts, err)
+	}
+	parts, err = SplitReadOnlyStatements("SELECT 1;\n# comment", 3)
+	if err != nil || len(parts) != 1 || parts[0] != "SELECT 1" {
+		t.Fatalf("hash comment: %v %v", parts, err)
+	}
+	if _, err := SplitReadOnlyStatements("-- only\n/* block */", 3); err == nil || !strings.Contains(err.Error(), "不能为空") {
+		t.Fatalf("comment only: %v", err)
+	}
+	if err := IsReadOnlySQL("(SELECT 1)"); err == nil || !strings.Contains(err.Error(), "禁止 DDL/DML") {
+		t.Fatalf("parenthesized select keeps the old error: %v", err)
+	}
+	if err := IsReadOnlySQL("SELECT a #> '{b}' FROM t"); err != nil {
+		t.Fatalf("json operator: %v", err)
+	}
 }

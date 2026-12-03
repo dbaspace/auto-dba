@@ -20,6 +20,52 @@ func sampleFlow() *store.ApprovalFlow {
 	}
 }
 
+func TestComplianceStagesSitAfterLibraryApproval(t *testing.T) {
+	stages, msg := assembleFlowStages(
+		[]string{"daiyong"},
+		[]store.ApproverStage{{Title: "业务负责人", Approvers: []string{"zhanghui"}}},
+		[]store.ApproverStage{
+			{Title: "DBA审批", Approvers: []string{"dba1"}},
+			{Title: "安全审批", Approvers: []string{"sec1"}},
+		},
+		[]string{"daiyong", "dba1", "sec1", "zhanghui"},
+	)
+	if msg != "" {
+		t.Fatal(msg)
+	}
+	got := make([]string, 0, len(stages))
+	for _, stage := range stages {
+		got = append(got, stage.Title+":"+stage.Assignee)
+	}
+	want := []string{"库审批:daiyong", "DBA审批:dba1", "安全审批:sec1", "业务负责人:zhanghui"}
+	if strings.Join(got, ",") != strings.Join(want, ",") {
+		t.Fatalf("order = %v", got)
+	}
+}
+
+func TestExistingComplianceStageStaysInPlace(t *testing.T) {
+	stages, msg := assembleFlowStages(
+		[]string{"daiyong"},
+		[]store.ApproverStage{
+			{Title: "业务负责人", Approvers: []string{"zhanghui"}},
+			{Title: "DBA审批", Approvers: []string{"dba-in-template"}},
+		},
+		[]store.ApproverStage{{Title: "安全审批", Approvers: []string{"sec1"}}},
+		[]string{"daiyong", "sec1", "zhanghui", "dba-in-template"},
+	)
+	if msg != "" {
+		t.Fatal(msg)
+	}
+	got := make([]string, 0, len(stages))
+	for _, stage := range stages {
+		got = append(got, stage.Title)
+	}
+	want := []string{"库审批", "安全审批", "业务负责人", "DBA审批"}
+	if strings.Join(got, ",") != strings.Join(want, ",") {
+		t.Fatalf("order = %v", got)
+	}
+}
+
 func TestAdvanceRejectAndTransfer(t *testing.T) {
 	flow := sampleFlow()
 	advanced, passed, nextTitle, nextAssignee, err := advanceApprovalFlow(flow, "admin")

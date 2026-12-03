@@ -1,15 +1,12 @@
 import React, { useEffect, useMemo, useState } from 'react'
 import { Button, Form, Input, InputNumber, Modal, Popover, Radio, Select, Space, Table, message } from 'antd'
-import { Link, useNavigate } from 'react-router-dom'
+import { Link } from 'react-router-dom'
 import api from '../../../api/request'
 import Auth from '../../../components/Auth'
 import { Perm, usePermission } from '../../../hooks/usePermission'
-import { useAppDispatch, useAppSelector } from '../../../store'
-import { openTab } from '../../../store/tabsSlice'
-import { cloudApplyPath, memoryText, storageLimitMessage } from './cloudCreate'
+import { memoryText, storageLimitMessage } from './cloudCreate'
 
 const actions = [
-  { value: 'create', label: '资源申请' },
   { value: 'scale_spec', label: '规格变配' },
   { value: 'scale_disk', label: '磁盘扩容' },
   { value: 'restart', label: '重启' },
@@ -142,9 +139,6 @@ function AccountCell({
 
 export default function CloudPostgres({ engine = 'postgres' }: { engine?: string }) {
   const title = titles[engine] || '云资源'
-  const navigate = useNavigate()
-  const dispatch = useAppDispatch()
-  const menus = useAppSelector((s) => s.auth.menus)
   const [rows, setRows] = useState<any[]>([])
   const [health, setHealth] = useState<any[]>([])
   const [queued, setQueued] = useState(0)
@@ -375,12 +369,6 @@ export default function CloudPostgres({ engine = 'postgres' }: { engine?: string
     }
   }
 
-  function openApply() {
-    const path = cloudApplyPath(engine)
-    dispatch(openTab({ path, menus }))
-    navigate(path)
-  }
-
   function allow(row: any, key: keyof Caps) {
     const c = caps[row?.vendor || 'tencent']
     if (!c) {
@@ -439,9 +427,6 @@ export default function CloudPostgres({ engine = 'postgres' }: { engine?: string
         >
           <Button loading={syncing}>立即同步</Button>
         </Popover>
-        <Auth urn={Perm.cloud.submit}>
-          {(caps.tencent?.create !== false) && <Button type="primary" onClick={openApply}>资源申请</Button>}
-        </Auth>
         {engine === 'postgres' && <Link to="/ops/sql-insight">慢日志见 SQL 洞察 · 云慢日志</Link>}
       </Space>
       <Space style={{ marginBottom: 12 }} wrap>

@@ -7,6 +7,7 @@ export type ExecProgress = {
   stmt_index?: number
   stmt_total?: number
   session_id?: number
+  instance_id?: string
   phase?: string
   env?: string
   executor?: string
@@ -56,4 +57,42 @@ export function ddlProgressView(p?: ExecProgress | null): ProgressView | null {
   const where = [p.env ? `环境 ${p.env}` : '', p.executor ? `执行器 ${p.executor}` : ''].filter(Boolean).join(' · ')
   if (where) sub = sub ? `${sub} · ${where}` : where
   return { title, indeterminate: false, percent, sub }
+}
+
+/** 详情页单独展示的正在执行的库。工单列表不使用这句话。 */
+export function currentExecLine(p?: ExecProgress | null): string {
+  if (!p || p.phase === 'preparing') return ''
+  const target = [p.current_instance, p.current_db].filter(Boolean).join(' / ')
+  const parts: string[] = []
+  if (target) parts.push(`正在执行 ${target}`)
+  if (Number(p.stmt_total || 0) > 0 || Number(p.stmt_index || 0) > 0) {
+    parts.push(`第 ${Number(p.stmt_index || 0)}/${Number(p.stmt_total || 0)} 条`)
+  }
+  if (p.session_id) parts.push(`会话 ${p.session_id}`)
+  if (p.env) parts.push(`环境 ${p.env}`)
+  return parts.join(' · ')
+}
+
+const terminalExecStatus = new Set(['success', 'failed', 'rolled_back', 'skipped'])
+
+/** 已经成功或失败、且不是当前实例的，从终止名单拿掉。 */
+export function finishedInstanceIDs(
+  records: { instance_id?: string; status?: string }[] | undefined,
+  currentInstanceID?: string,
+): Set<string> {
+  const byID = new Map<string, string[]>()
+  for (const record of records || []) {
+    const id = String(record?.instance_id || '').trim()
+    if (!id) continue
+    const list = byID.get(id) || []
+    list.push(String(record?.status || '').trim().toLowerCase())
+    byID.set(id, list)
+  }
+  const current = String(currentInstanceID || '').trim()
+  const done = new Set<string>()
+  for (const [id, statuses] of byID) {
+    if (id === current) continue
+    if (statuses.length > 0 && statuses.every((status) => terminalExecStatus.has(status))) done.add(id)
+  }
+  return done
 }

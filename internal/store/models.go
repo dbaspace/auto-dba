@@ -797,6 +797,7 @@ const (
 	IssueTypeSrCluster     = "sr_cluster"
 	IssueTypeDbDeploy      = "db_deploy"
 	IssueTypeResourceApply = "resource_apply" // 平台资源申请（库/域名/主机/集群）
+	IssueTypeCloudApply    = "cloud_apply"    // 审核人模版类型：云资产申请。工单本身仍是 cloud_*
 	IssueTypeK8sChange     = "k8s_change"     // K8s 生产变更（apply/删除/drain/缩零等）
 	IssueTypeDnsChange     = "dns_change"     // DNS 记录变更（需审批的解析域）
 	IssueTypeCloudPg       = "cloud_pg"       // 公有云 PostgreSQL 变更

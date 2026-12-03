@@ -28,7 +28,7 @@ import { useTicketSubmitFreeze } from '../../hooks/useTicketSubmitFreeze'
 import { useWorkOrderDraft } from '../../hooks/useWorkOrderDraft'
 import { matchDqlMask, needPlainApprovers, showEncryptSwitch } from './dqlMask'
 import ApprovalFlowFields from './ApprovalFlowFields'
-import { flowAssigneesReady, keptStageAssignees, mergeApproverHits, templateCompliance, type FlowStage } from '../../utils/approvalFlow'
+import { flowAssigneesReady, insertComplianceStages, keptStageAssignees, mergeApproverHits, retainStageAssignees, templateCompliance, type FlowStage } from '../../utils/approvalFlow'
 import './DqlExport.css'
 
 /** 导出 SQL 无 LIMIT 时自动追加的默认行数（前端常量，非全局参数） */
@@ -123,6 +123,7 @@ export default function DqlExport() {
   const [form, setForm] = useState(emptyForm())
   const formRef = useRef(form)
   formRef.current = form
+  const stagePickRef = useRef<{ title: string; assignee: string }[]>([])
   const [antdForm] = Form.useForm()
   const [saving, setSaving] = useState(false)
   const [instances, setInstances] = useState<any[]>([])
@@ -180,7 +181,7 @@ export default function DqlExport() {
     const extra: FlowStage[] = []
     if (!covered.dba) extra.push({ title: 'DBA审批', approvers: dbaApprovers })
     if (!covered.security) extra.push({ title: '安全审批', approvers: secApprovers })
-    return extra.length ? [...flowStages, ...extra] : flowStages
+    return insertComplianceStages(flowStages, extra)
   }, [flowStages, maskMatch.hit, maskMatch.pending, form.encrypt_export, rowCount, dbaApprovers, secApprovers])
   const flowNote = useMemo(() => {
     if (!flowStages.length) return ''
@@ -190,7 +191,7 @@ export default function DqlExport() {
     else if (maskMatch.hit && form.encrypt_export) lines.push(names.length ? `敏感列将导出为 ***：${names.join('、')}` : '敏感列将导出为 ***')
     else if (maskMatch.hit) lines.push(names.length ? `本次导出包含敏感列，未开启加密，将明文导出：${names.join('、')}` : '本次导出包含敏感列，未开启加密，将明文导出。')
     if (rowCount > 500) lines.push('导出超过 500 行')
-    if (shownStages.length > flowStages.length) lines.push('模版未包含的 DBA 审批、安全审批已补在流程末尾')
+    if (shownStages.length > flowStages.length) lines.push('模版未包含的 DBA 审批、安全审批已排在库审批之后')
     return lines.join(' ')
   }, [flowStages.length, maskMatch, form.encrypt_export, rowCount, shownStages.length])
 
@@ -426,6 +427,7 @@ export default function DqlExport() {
       setApprovers([])
       setFlowStages([])
       setFlowMessage('')
+      stagePickRef.current = []
       return
     }
     setApproverLoading(true)
@@ -437,7 +439,11 @@ export default function DqlExport() {
       setFlowStages(merged.active && !merged.mismatch ? merged.stages : [])
       setFlowName(merged.templateName)
       setFlowMessage(merged.message || merged.mismatch)
-      setStageAssignees((prev) => keptStageAssignees(prev, merged.stages))
+      setStageAssignees((prev) => {
+        const next = keptStageAssignees(prev, merged.stages)
+        stagePickRef.current = merged.stages.map((stage, index) => ({ title: stage.title, assignee: next[index] || '' }))
+        return next
+      })
       const list = (data.data || []).map((a: any) => a.name || a).filter(Boolean)
       setApprovers(list)
       if (!formRef.current.assigned_to && list[0]) {
@@ -446,6 +452,7 @@ export default function DqlExport() {
     } catch {
       setApprovers([])
       setFlowStages([])
+      stagePickRef.current = []
     } finally {
       setApproverLoading(false)
     }
@@ -672,17 +679,14 @@ export default function DqlExport() {
   }, [form.database_id, form.instance_id, form.db_name])
 
   useEffect(() => {
-    setStageAssignees((prev) => shownStages.map((stage, index) => {
-      const cur = String(prev[index] || '')
-      if (cur && stage.approvers.some((name) => name.toLowerCase() === cur.toLowerCase())) return cur
-      const saved = stage.title === 'DBA审批'
-        ? formRef.current.dba_assigned_to
-        : stage.title === '安全审批'
-          ? formRef.current.security_assigned_to
-          : ''
-      if (saved && stage.approvers.some((name) => name.toLowerCase() === String(saved).toLowerCase())) return saved
-      return ''
-    }))
+    setStageAssignees(() => {
+      const next = retainStageAssignees(stagePickRef.current, shownStages, {
+        DBA审批: formRef.current.dba_assigned_to,
+        安全审批: formRef.current.security_assigned_to,
+      })
+      stagePickRef.current = shownStages.map((stage, index) => ({ title: stage.title, assignee: next[index] || '' }))
+      return next
+    })
   }, [shownStages])
 
   return (
@@ -770,7 +774,11 @@ export default function DqlExport() {
                 loading={approverLoading}
                 assignees={stageAssignees}
                 onChange={(index, value) => {
-                  setStageAssignees((list) => shownStages.map((_, i) => (i === index ? value : list[i] || '')))
+                  setStageAssignees((list) => {
+                    const next = shownStages.map((_, i) => (i === index ? value : list[i] || ''))
+                    stagePickRef.current = shownStages.map((stage, i) => ({ title: stage.title, assignee: next[i] || '' }))
+                    return next
+                  })
                   const title = shownStages[index]?.title
                   if (title === 'DBA审批') patchForm({ dba_assigned_to: value })
                   if (title === '安全审批') patchForm({ security_assigned_to: value })

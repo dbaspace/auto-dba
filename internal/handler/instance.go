@@ -347,6 +347,51 @@ func writeListErr(c *gin.Context, err error) bool {
 	return true
 }
 
+func (h *InstanceHandler) VisibleTypes(c *gin.Context) {
+	allowed, catalog, err := h.Store.VisibleInstanceTypesForUser(middleware.UserID(c))
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"message": err.Error()})
+		return
+	}
+	if allowed == nil {
+		allowed = []store.InstanceTypeOption{}
+	}
+	if catalog == nil {
+		catalog = []store.InstanceTypeOption{}
+	}
+	c.JSON(http.StatusOK, gin.H{"data": allowed, "catalog": catalog})
+}
+
+// rejectUngrantedType 拦住实例管理里对未授权类型的写入。目录外的类型仍按原来的「其他」处理。
+func (h *InstanceHandler) rejectUngrantedType(c *gin.Context, dbType string) bool {
+	dbType = strings.TrimSpace(dbType)
+	if dbType == "" {
+		return false
+	}
+	allowed, catalog, err := h.Store.VisibleInstanceTypesForUser(middleware.UserID(c))
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"message": err.Error()})
+		return true
+	}
+	inCatalog := false
+	for _, t := range catalog {
+		if strings.EqualFold(t.Value, dbType) {
+			inCatalog = true
+			break
+		}
+	}
+	if !inCatalog {
+		return false
+	}
+	for _, t := range allowed {
+		if strings.EqualFold(t.Value, dbType) {
+			return false
+		}
+	}
+	c.JSON(http.StatusForbidden, gin.H{"message": "没有该实例类型的管理权限"})
+	return true
+}
+
 func (h *InstanceHandler) List(c *gin.Context) {
 	ctx := c.Request.Context()
 	tid := middleware.TenantID(c)
@@ -529,6 +574,9 @@ func (h *InstanceHandler) Create(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"message": "名称、域名、端口、类型必填"})
 		return
 	}
+	if h.rejectUngrantedType(c, it.DBType) {
+		return
+	}
 	if err := normalizeInstanceCloud(&it); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"message": err.Error()})
 		return
@@ -599,6 +647,9 @@ func (h *InstanceHandler) Create(c *gin.Context) {
 // 已存在的主机：区域和环境只补空的；标签按键合并，缺的补上，监控里变了的更新，主机独有的保留。
 // SSH 默认 sysadmin:22、私有可见（当前用户）。
 func (h *InstanceHandler) SyncHostsFromMonitor(c *gin.Context) {
+	if h.rejectUngrantedType(c, "host") {
+		return
+	}
 	hosts, err := collectMonitorHosts(h.Store)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"message": err.Error()})
@@ -1108,6 +1159,9 @@ func (h *InstanceHandler) Update(c *gin.Context) {
 	}
 	it.ID = exist.ID
 	it.TenantID = exist.TenantID
+	if h.rejectUngrantedType(c, exist.DBType) || h.rejectUngrantedType(c, it.DBType) {
+		return
+	}
 	it.Host = strings.TrimSpace(it.Host)
 	if it.Host == "" {
 		c.JSON(http.StatusBadRequest, gin.H{"message": "连接主机必填"})
