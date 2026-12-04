@@ -35,14 +35,18 @@ func browserQueryDeadline(rec *store.Database, dbType string) (stmt, wait time.D
 }
 
 func (h *DatabaseHandler) resolveVisibleDB(c *gin.Context, id string) (*store.Database, *store.Instance, string, error) {
-	rec, err := h.lookupQueryDatabase(c, id)
+	rec, acceptedTenant, err := h.lookupQueryDatabase(c, id)
 	if err != nil {
 		return nil, nil, "", err
 	}
 	if rec == nil {
 		return nil, nil, "", errQueryNotFound
 	}
-	inst, err := resolveParentInstance(h.Store, c, rec)
+	tenantID := middleware.TenantID(c)
+	if middleware.IsPATAuth(c) {
+		tenantID = queryInstanceTenant(tenantID, acceptedTenant)
+	}
+	inst, err := resolveParentInstanceForTenant(h.Store, c, rec, tenantID)
 	if err != nil {
 		return nil, nil, "", err
 	}
@@ -63,14 +67,26 @@ func (h *DatabaseHandler) resolveVisibleDB(c *gin.Context, id string) (*store.Da
 	return rec, inst, password, nil
 }
 
-func (h *DatabaseHandler) lookupQueryDatabase(c *gin.Context, id string) (*store.Database, error) {
+func (h *DatabaseHandler) lookupQueryDatabase(c *gin.Context, id string) (*store.Database, string, error) {
 	if platformAdminAuditing(h.Store, c) {
-		return h.Store.GetDatabase(id)
+		rec, err := h.Store.GetDatabase(id)
+		return rec, "", err
 	}
 	if middleware.IsPATAuth(c) {
 		return h.lookupPATQueryDatabase(c, id)
 	}
-	return h.lookupTenantQueryDatabase(c, id, middleware.TenantID(c))
+	tid := middleware.TenantID(c)
+	rec, err := h.lookupTenantQueryDatabase(c, id, tid)
+	return rec, tid, err
+}
+
+// queryInstanceTenant 决定取所属实例时用的租户。
+// PAT 已经用某个成员租户放行了库时，用这个租户；否则用请求上的租户。
+func queryInstanceTenant(requestTenant, acceptedTenant string) string {
+	if t := strings.TrimSpace(acceptedTenant); t != "" {
+		return t
+	}
+	return strings.TrimSpace(requestTenant)
 }
 
 func (h *DatabaseHandler) lookupTenantQueryDatabase(c *gin.Context, id, tenantID string) (*store.Database, error) {
@@ -86,29 +102,29 @@ func (h *DatabaseHandler) lookupTenantQueryDatabase(c *gin.Context, id, tenantID
 
 // lookupPATQueryDatabase 在该用户每个生效租户里查找同一条可见性规则。
 // 浏览器查询仍走 lookupTenantQueryDatabase，只看当前租户。
-func (h *DatabaseHandler) lookupPATQueryDatabase(c *gin.Context, id string) (*store.Database, error) {
+func (h *DatabaseHandler) lookupPATQueryDatabase(c *gin.Context, id string) (*store.Database, string, error) {
 	tenants, err := h.Store.ListUserTenants(middleware.UserID(c))
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	var denied error
 	for _, tid := range store.MemberTenantIDs(tenants, middleware.TenantID(c)) {
 		rec, err := h.Store.GetDatabaseVisible(id, tid, middleware.UserID(c))
 		if err != nil {
-			return nil, err
+			return nil, "", err
 		}
 		if rec == nil {
 			continue
 		}
 		if h.queryDatabaseAllowed(c, rec, tid) {
-			return rec, nil
+			return rec, tid, nil
 		}
 		denied = errQueryForbidden
 	}
 	if denied != nil {
-		return nil, denied
+		return nil, "", denied
 	}
-	return nil, nil
+	return nil, "", nil
 }
 
 func (h *DatabaseHandler) queryDatabaseAllowed(c *gin.Context, rec *store.Database, tenantID string) bool {

@@ -107,10 +107,14 @@ func parseAssignTenantID(db *store.DB, c *gin.Context) (string, bool) {
 }
 
 func resolveInstanceInTenant(db *store.DB, c *gin.Context, instanceID string) (*store.Instance, error) {
+	return resolveInstanceForTenant(db, c, instanceID, middleware.TenantID(c))
+}
+
+func resolveInstanceForTenant(db *store.DB, c *gin.Context, instanceID, tenantID string) (*store.Instance, error) {
 	if platformAdminAuditing(db, c) {
 		return db.GetInstance(instanceID)
 	}
-	tid := middleware.TenantID(c)
+	tid := strings.TrimSpace(tenantID)
 	it, err := db.GetInstanceInTenant(instanceID, tid)
 	if err != nil || it != nil {
 		return it, err
@@ -154,13 +158,19 @@ func resolveTaskInstance(db *store.DB, c *gin.Context, task *store.CDCTask, inst
 }
 
 func resolveParentInstance(db *store.DB, c *gin.Context, rec *store.Database) (*store.Instance, error) {
+	return resolveParentInstanceForTenant(db, c, rec, middleware.TenantID(c))
+}
+
+// resolveParentInstanceForTenant 用指定租户判断所属实例是否可见。
+// 浏览器传入当前租户。PAT 传入放行该库的成员租户。
+func resolveParentInstanceForTenant(db *store.DB, c *gin.Context, rec *store.Database, tenantID string) (*store.Instance, error) {
 	if rec == nil {
 		return nil, nil
 	}
 	if platformAdminAuditing(db, c) {
 		return db.GetInstance(rec.InstanceID)
 	}
-	tid := middleware.TenantID(c)
+	tid := strings.TrimSpace(tenantID)
 	if strings.TrimSpace(rec.TenantID) == tid {
 		return db.GetInstance(rec.InstanceID)
 	}
@@ -171,7 +181,7 @@ func resolveParentInstance(db *store.DB, c *gin.Context, rec *store.Database) (*
 	if ok {
 		return db.GetInstance(rec.InstanceID)
 	}
-	return resolveInstanceInTenant(db, c, rec.InstanceID)
+	return resolveInstanceForTenant(db, c, rec.InstanceID, tid)
 }
 
 func resolveSrClusterInTenant(db *store.DB, c *gin.Context, id string) (*store.SrCluster, error) {
