@@ -5,7 +5,7 @@ import "testing"
 func TestMergeQueryCatalogRespectsPermission(t *testing.T) {
 	viewer := Viewer{Username: "alice"}
 	owned := []catalogRow{
-		{db: Database{ID: "open", DBName: "open_db", InstanceID: "i1", Visibility: "global", Tags: []string{"idc=test"}}, inst: QueryCatalogInstance{ID: "i1", Name: "pg-a", DBType: "postgres", IDC: "test"}},
+		{db: Database{ID: "open", DBName: "open_db", InstanceID: "i1", Visibility: "global", Tags: []string{"idc=test"}, Domains: []string{"pg.example"}}, inst: QueryCatalogInstance{ID: "i1", Name: "pg-a", DBType: "postgres", IDC: "test"}},
 		{db: Database{ID: "secret", DBName: "secret_db", InstanceID: "i1", Visibility: "private", AccessUsers: []string{"bob"}}, inst: QueryCatalogInstance{ID: "i1", Name: "pg-a", DBType: "postgres", IDC: "test"}},
 	}
 	grant := []catalogRow{
@@ -35,11 +35,28 @@ func TestMergeQueryCatalogRespectsPermission(t *testing.T) {
 	if got["open"].Tags[0] != "idc=test" {
 		t.Fatalf("tags %+v", got["open"].Tags)
 	}
+	if len(got["open"].Domains) != 1 || got["open"].Domains[0] != "pg.example" {
+		t.Fatalf("domains %+v", got["open"].Domains)
+	}
 
 	admin := Viewer{Username: "admin", Privileged: true}
 	adminDBs, _ := mergeQueryCatalog(owned, admin)
 	if len(adminDBs) != 2 {
 		t.Fatalf("privileged user should see private registered db, got %+v", adminDBs)
+	}
+}
+
+func TestMemberTenantIDsKeepsOrder(t *testing.T) {
+	ids := MemberTenantIDs([]Tenant{{ID: "b"}, {ID: " a "}, {ID: "b"}, {ID: ""}}, "a")
+	if len(ids) != 2 || ids[0] != "b" || ids[1] != "a" {
+		t.Fatalf("ids %+v", ids)
+	}
+	ids = MemberTenantIDs(nil, " grant ")
+	if len(ids) != 1 || ids[0] != "grant" {
+		t.Fatalf("also %+v", ids)
+	}
+	if MemberTenantIDs(nil, " ") != nil {
+		t.Fatal("blank tenant should stay empty")
 	}
 }
 

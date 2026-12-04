@@ -179,6 +179,11 @@ func (d *DB) seedFast() error {
 	if err := d.ensureSchemaMetaTable(); err != nil {
 		return err
 	}
+	restoreGrants, err := d.freezeExistingRoleGrants()
+	if err != nil {
+		return err
+	}
+	defer restoreGrants()
 	if !forceBootstrap() {
 		cur, err := d.schemaMetaGet(metaSeedVersion)
 		if err != nil {

@@ -529,7 +529,41 @@ func (d *DB) EnsureMenu(m *Menu) error {
 	return d.UpdateMenu(exist)
 }
 
+// freezeExistingRoleGrants 在种子开始时调用。tbl_role_menus 已有记录时，本次启动不再自动勾菜单。
+// 表为空的首次安装不冻结。返回的函数在种子结束时恢复进入前的标记。
+func (d *DB) freezeExistingRoleGrants() (func(), error) {
+	var n int
+	if err := d.QueryRow(`SELECT COUNT(1) FROM tbl_role_menus`).Scan(&n); err != nil {
+		return nil, err
+	}
+	d.roleGrantMu.Lock()
+	prev := d.freezeRoleGrants
+	d.freezeRoleGrants = freezeRoleGrantsForCount(n)
+	d.roleGrantMu.Unlock()
+	return func() {
+		d.roleGrantMu.Lock()
+		d.freezeRoleGrants = prev
+		d.roleGrantMu.Unlock()
+	}, nil
+}
+
+func freezeRoleGrantsForCount(n int) bool {
+	return n > 0
+}
+
+func (d *DB) roleGrantsFrozen() bool {
+	if d == nil {
+		return false
+	}
+	d.roleGrantMu.Lock()
+	defer d.roleGrantMu.Unlock()
+	return d.freezeRoleGrants
+}
+
 func (d *DB) GrantMenuFollowingParent(menuID, parentID string) error {
+	if d.roleGrantsFrozen() {
+		return nil
+	}
 	if strings.TrimSpace(parentID) == "" {
 		return d.GrantMenuToAllRoles(menuID)
 	}
@@ -562,6 +596,9 @@ func (d *DB) GrantMenuFollowingParent(menuID, parentID string) error {
 }
 
 func (d *DB) GrantMenuToAllRoles(menuID string) error {
+	if d.roleGrantsFrozen() {
+		return nil
+	}
 	roles, err := d.ListRoles()
 	if err != nil {
 		return err

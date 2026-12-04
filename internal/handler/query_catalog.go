@@ -28,12 +28,24 @@ func (h *DatabaseHandler) QueryCatalog(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, gin.H{"message": "查询目录不可用"})
 		return
 	}
-	dbs, insts, err := h.Store.ListQueryCatalog(
-		middleware.TenantID(c),
-		middleware.UserID(c),
-		middleware.Username(c),
-		middleware.Role(c),
-	)
+	var dbs []store.QueryCatalogDB
+	var insts []store.QueryCatalogInstance
+	var err error
+	if middleware.IsPATAuth(c) {
+		dbs, insts, err = h.Store.ListQueryCatalogForMember(
+			middleware.UserID(c),
+			middleware.Username(c),
+			middleware.Role(c),
+			middleware.TenantID(c),
+		)
+	} else {
+		dbs, insts, err = h.Store.ListQueryCatalog(
+			middleware.TenantID(c),
+			middleware.UserID(c),
+			middleware.Username(c),
+			middleware.Role(c),
+		)
+	}
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"message": err.Error()})
 		return

@@ -24,6 +24,10 @@ type DB struct {
 
 	argCacheMu sync.Mutex
 	argCache   map[string]argCacheEntry
+
+	// roleGrantMu 保护 freezeRoleGrants。已有角色绑定时，本次种子不再插入 tbl_role_menus。
+	roleGrantMu      sync.Mutex
+	freezeRoleGrants bool
 }
 
 type argCacheEntry struct {

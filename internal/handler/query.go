@@ -35,34 +35,12 @@ func browserQueryDeadline(rec *store.Database, dbType string) (stmt, wait time.D
 }
 
 func (h *DatabaseHandler) resolveVisibleDB(c *gin.Context, id string) (*store.Database, *store.Instance, string, error) {
-	var rec *store.Database
-	var err error
-	if platformAdminAuditing(h.Store, c) {
-		rec, err = h.Store.GetDatabase(id)
-	} else {
-		rec, err = h.Store.GetDatabaseVisible(id, middleware.TenantID(c), middleware.UserID(c))
-	}
+	rec, err := h.lookupQueryDatabase(c, id)
 	if err != nil {
 		return nil, nil, "", err
 	}
 	if rec == nil {
 		return nil, nil, "", errQueryNotFound
-	}
-	granted := false
-	if !platformAdminAuditing(h.Store, c) {
-		tid := middleware.TenantID(c)
-		uid := middleware.UserID(c)
-		granted, _ = h.Store.HasResourceGrant(tid, uid, "database", rec.ID)
-		if !granted {
-			via, _ := h.Store.DatabaseVisibleViaInstanceAccess(tid, uid, rec)
-			granted = via
-		}
-	}
-	if !granted {
-		viewer := h.Store.ViewerOfInTenant(middleware.Username(c), middleware.Role(c), rec.TenantID)
-		if !rec.VisibleTo(viewer) {
-			return nil, nil, "", errQueryForbidden
-		}
 	}
 	inst, err := resolveParentInstance(h.Store, c, rec)
 	if err != nil {
@@ -83,6 +61,68 @@ func (h *DatabaseHandler) resolveVisibleDB(c *gin.Context, id string) (*store.Da
 		)
 	}
 	return rec, inst, password, nil
+}
+
+func (h *DatabaseHandler) lookupQueryDatabase(c *gin.Context, id string) (*store.Database, error) {
+	if platformAdminAuditing(h.Store, c) {
+		return h.Store.GetDatabase(id)
+	}
+	if middleware.IsPATAuth(c) {
+		return h.lookupPATQueryDatabase(c, id)
+	}
+	return h.lookupTenantQueryDatabase(c, id, middleware.TenantID(c))
+}
+
+func (h *DatabaseHandler) lookupTenantQueryDatabase(c *gin.Context, id, tenantID string) (*store.Database, error) {
+	rec, err := h.Store.GetDatabaseVisible(id, tenantID, middleware.UserID(c))
+	if err != nil || rec == nil {
+		return rec, err
+	}
+	if !h.queryDatabaseAllowed(c, rec, tenantID) {
+		return nil, errQueryForbidden
+	}
+	return rec, nil
+}
+
+// lookupPATQueryDatabase 在该用户每个生效租户里查找同一条可见性规则。
+// 浏览器查询仍走 lookupTenantQueryDatabase，只看当前租户。
+func (h *DatabaseHandler) lookupPATQueryDatabase(c *gin.Context, id string) (*store.Database, error) {
+	tenants, err := h.Store.ListUserTenants(middleware.UserID(c))
+	if err != nil {
+		return nil, err
+	}
+	var denied error
+	for _, tid := range store.MemberTenantIDs(tenants, middleware.TenantID(c)) {
+		rec, err := h.Store.GetDatabaseVisible(id, tid, middleware.UserID(c))
+		if err != nil {
+			return nil, err
+		}
+		if rec == nil {
+			continue
+		}
+		if h.queryDatabaseAllowed(c, rec, tid) {
+			return rec, nil
+		}
+		denied = errQueryForbidden
+	}
+	if denied != nil {
+		return nil, denied
+	}
+	return nil, nil
+}
+
+func (h *DatabaseHandler) queryDatabaseAllowed(c *gin.Context, rec *store.Database, tenantID string) bool {
+	uid := middleware.UserID(c)
+	granted, _ := h.Store.HasResourceGrant(tenantID, uid, "database", rec.ID)
+	if !granted {
+		via, _ := h.Store.DatabaseVisibleViaInstanceAccess(tenantID, uid, rec)
+		granted = via
+	}
+	if granted {
+		return true
+	}
+	viewer := h.Store.ViewerOfInTenant(middleware.Username(c), middleware.Role(c), rec.TenantID)
+	return rec.VisibleTo(viewer)
 }
 
 func (h *DatabaseHandler) auditSubmittedQuery(c *gin.Context, sql, target, msg string, inst *store.Instance, success bool, rows int, elapsed int64, reqID string) {

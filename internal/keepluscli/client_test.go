@@ -239,3 +239,49 @@ func TestResolveDuplicateName(t *testing.T) {
 		t.Fatalf("id %s err %v", id, err)
 	}
 }
+
+func TestResolveDatabaseByBoundDomain(t *testing.T) {
+	report := "dorisdb.report.bj.restosuite.cn"
+	member := "dorisdb.member.bj.restosuite.cn"
+	etl := "doris.etl.bj.restosuite.cn"
+	dbs := []Database{
+		{ID: "report-ods", DBName: "db_ods", Domains: []string{report}},
+		{ID: "report-ai", DBName: "db_ods_ai", Domains: []string{report}},
+		{ID: "member-ods", DBName: "db_ods", Domains: []string{member}},
+		{ID: "etl-ods", DBName: "db_ods", Domains: []string{etl}},
+		{ID: "only", DBName: "shop"},
+	}
+	id, err := ResolveDatabase(dbs, report+"/db_ods")
+	if err != nil || id != "report-ods" {
+		t.Fatalf("report ods %s err %v", id, err)
+	}
+	id, err = ResolveDatabase(dbs, report+"/db_ods_ai")
+	if err != nil || id != "report-ai" {
+		t.Fatalf("report ai %s err %v", id, err)
+	}
+	id, err = ResolveDatabase(dbs, member+"/DB_ODS")
+	if err != nil || id != "member-ods" {
+		t.Fatalf("member %s err %v", id, err)
+	}
+	if _, err = ResolveDatabase(dbs, report); err == nil || !strings.Contains(err.Error(), "db_ods") || !strings.Contains(err.Error(), "db_ods_ai") {
+		t.Fatalf("domain only err %v", err)
+	}
+	if _, err = ResolveDatabase(dbs, "db_ods"); err == nil || !strings.Contains(err.Error(), "不唯一") {
+		t.Fatalf("name only err %v", err)
+	}
+	id, err = ResolveDatabase(dbs, "shop")
+	if err != nil || id != "only" {
+		t.Fatalf("unique name %s err %v", id, err)
+	}
+	id, err = ResolveDatabase(dbs, "etl-ods")
+	if err != nil || id != "etl-ods" {
+		t.Fatalf("id %s err %v", id, err)
+	}
+	id, err = ResolveDatabase(dbs, etl)
+	if err != nil || id != "etl-ods" {
+		t.Fatalf("single domain %s err %v", id, err)
+	}
+	if _, err = ResolveDatabase(dbs, report+"/missing"); err == nil || !strings.Contains(err.Error(), "没有库") {
+		t.Fatalf("missing err %v", err)
+	}
+}

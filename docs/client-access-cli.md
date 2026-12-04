@@ -2,7 +2,7 @@
 
 管理员开通授权之后，用户自己签发个人访问令牌（PAT），CLI 用这枚令牌调用平台。登录 JWT 不能代替 PAT。浏览器登录不受影响。
 
-令牌以 `adba_pat_` 开头，只在签发成功时显示一次。平台用它识别用户，并按该用户在当前租户里已经能看见的库执行查询。CLI 拿不到平台登记的主机账号和密码。
+令牌以 `adba_pat_` 开头，只在签发成功时显示一次。平台用它识别用户，并按该用户已加入的每个租户里已经能看见的库执行查询。浏览器查询页仍只看当前租户。CLI 拿不到平台登记的主机账号和密码。
 
 ## 1. 管理员开通授权
 
@@ -51,7 +51,7 @@ curl -sS "$BASE/api/v1/query/catalog" \
   -H "X-Client-Type: cli"
 ```
 
-返回 `data.databases[]` 与 `data.instances[]`。查询时用库的 `id`，不是库名。目录不含主机、账号和密码。
+返回 `data.databases[]` 与 `data.instances[]`。每条库带 `domains`，即已登记库的绑定域名。查询时用库的 `id`；库名只有一个时也可以用库名。同名库用 `域名/库名`，例如 `dorisdb.report.bj.restosuite.cn/db_ods`。只给出域名且该域名下有多个库时列出库名，不挑选其中一条。目录不含主机、账号和密码。MCP 与 CLI 共用这份目录。
 
 ### 3.2 看表名（可选）
 
@@ -89,7 +89,7 @@ curl -sS "$BASE/api/v1/query" \
 
 | 方法 | 路径 | 用途 |
 |------|------|------|
-| GET | `/api/v1/query/catalog` | 当前用户可见的库 |
+| GET | `/api/v1/query/catalog` | 该用户已加入的每个租户里可见的库，含绑定域名 |
 | GET | `/api/v1/databases/:id/tables` | 该库的表名 |
 | POST | `/api/v1/query` | 执行只读 SQL |
 | POST | `/api/v1/query/table-info` | 按 SQL 里的第一张表取字段 |
@@ -134,7 +134,7 @@ keeplus auth login --url https://平台地址
 
 命令提示粘贴令牌，也可用 `--token`。验证 `GET /api/v1/query/catalog` 成功后，令牌写入 `~/.keeplus/config.yaml`（权限 0600）。Cursor 使用 `.cursor/rules/keeplus-query.mdc`。Codex 使用项目根目录 `AGENTS.md` 里 `<!-- keeplus-query -->` 到 `<!-- /keeplus-query -->` 这一段，文件中已有的其它说明会保留。验证失败不保存令牌，也不写这两份说明。从别的目录登录时用 `--workspace <工作区根目录>`。
 
-工作区可以另放 `.keeplus.yaml`，只写默认库，例如 `database: ods`。这个文件不读取其中的 `token`。
+工作区可以另放 `.keeplus.yaml`，只写默认库，例如 `database: ods` 或 `database: dorisdb.report.bj.restosuite.cn/db_ods`。这个文件不读取其中的 `token`。
 
 ```bash
 keeplus catalog
@@ -147,7 +147,7 @@ keeplus kafka messages --instance 日志 --topic orders --limit 20
 keeplus shell
 ```
 
-`SELECT` / `WITH` 仍须在语句末尾自带 `LIMIT`，命令不会改写 SQL。库名或实例名不唯一时，改用 id。`keeplus shell` 里用 `\mode sql|redis|kafka` 切换，`\q` 退出。
+`SELECT` / `WITH` 仍须在语句末尾自带 `LIMIT`，命令不会改写 SQL。`--database` 可以是库名、id 或 `域名/库名`。库名只有一个时仍直接用库名。库名不唯一时改用 id 或 `域名/库名`。只写域名且该域名下有多个库时，命令列出库名。实例名不唯一时改用 id。`keeplus catalog` 多一列 `domains`。`keeplus shell` 里用 `\mode sql|redis|kafka` 切换，`\q` 退出。
 
 登录成功后，在该项目窗口里用自然语言提问时，Cursor 和 Codex 都按写入的说明调用 `keeplus query` 执行只读 SQL，并把结果回答在对话里。
 

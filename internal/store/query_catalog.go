@@ -12,6 +12,7 @@ type QueryCatalogDB struct {
 	DBName     string   `json:"db_name"`
 	InstanceID string   `json:"instance_id"`
 	Tags       []string `json:"tags"`
+	Domains    []string `json:"domains"`
 }
 
 // QueryCatalogInstance 库树需要的实例字段。不含主机、账号和密码。
@@ -28,7 +29,7 @@ type catalogRow struct {
 }
 
 const catalogSelect = `SELECT d.id, COALESCE(d.tenant_id,''), d.instance_id, d.db_name,
-	COALESCE(d.visibility,''), COALESCE(d.access_users,''), COALESCE(d.role_ids,''), COALESCE(d.tags,''),
+	COALESCE(d.visibility,''), COALESCE(d.access_users,''), COALESCE(d.role_ids,''), COALESCE(d.tags,''), COALESCE(d.domains,''),
 	i.id, COALESCE(i.name,''), COALESCE(i.db_type,''), COALESCE(i.idc,'')`
 
 const catalogEngineSQL = ` AND lower(COALESCE(i.db_type,'')) NOT IN ('kafka','redis')`
@@ -127,6 +128,66 @@ func (d *DB) ListQueryCatalog(tenantID, userID, username, jwtRole string) ([]Que
 	return dbs, insts, nil
 }
 
+// MemberTenantIDs 按成员列表去重租户，并把本次请求选中的租户补在后面。
+func MemberTenantIDs(tenants []Tenant, also string) []string {
+	seen := map[string]struct{}{}
+	var ids []string
+	add := func(id string) {
+		id = strings.TrimSpace(id)
+		if id == "" {
+			return
+		}
+		if _, ok := seen[id]; ok {
+			return
+		}
+		seen[id] = struct{}{}
+		ids = append(ids, id)
+	}
+	for _, t := range tenants {
+		add(t.ID)
+	}
+	add(also)
+	return ids
+}
+
+// ListQueryCatalogForMember 合并该用户每个生效租户里可见的查询目录。
+// alsoTenant 是本次 PAT 选中的租户，成员列表里没有时也并入。浏览器查询页仍用 ListQueryCatalog。
+func (d *DB) ListQueryCatalogForMember(userID, username, jwtRole, alsoTenant string) ([]QueryCatalogDB, []QueryCatalogInstance, error) {
+	tenants, err := d.ListUserTenants(userID)
+	if err != nil {
+		return nil, nil, err
+	}
+	var dbs []QueryCatalogDB
+	instSeen := map[string]QueryCatalogInstance{}
+	dbSeen := map[string]struct{}{}
+	for _, tid := range MemberTenantIDs(tenants, alsoTenant) {
+		partDBs, partInsts, err := d.ListQueryCatalog(tid, userID, username, jwtRole)
+		if err != nil {
+			return nil, nil, err
+		}
+		for _, db := range partDBs {
+			if _, ok := dbSeen[db.ID]; ok {
+				continue
+			}
+			dbSeen[db.ID] = struct{}{}
+			dbs = append(dbs, db)
+		}
+		for _, inst := range partInsts {
+			if inst.ID != "" {
+				instSeen[inst.ID] = inst
+			}
+		}
+	}
+	insts := make([]QueryCatalogInstance, 0, len(instSeen))
+	for _, inst := range instSeen {
+		insts = append(insts, inst)
+	}
+	if dbs == nil {
+		dbs = []QueryCatalogDB{}
+	}
+	return dbs, insts, nil
+}
+
 func (d *DB) listCatalogRows(fromAndWhere string, args ...any) ([]catalogRow, error) {
 	rows, err := d.Query(catalogSelect+fromAndWhere, args...)
 	if err != nil {
@@ -136,10 +197,10 @@ func (d *DB) listCatalogRows(fromAndWhere string, args ...any) ([]catalogRow, er
 	var out []catalogRow
 	for rows.Next() {
 		var row catalogRow
-		var visibility, accessUsers, roleIDs, tags string
+		var visibility, accessUsers, roleIDs, tags, domains string
 		if err := rows.Scan(
 			&row.db.ID, &row.db.TenantID, &row.db.InstanceID, &row.db.DBName,
-			&visibility, &accessUsers, &roleIDs, &tags,
+			&visibility, &accessUsers, &roleIDs, &tags, &domains,
 			&row.inst.ID, &row.inst.Name, &row.inst.DBType, &row.inst.IDC,
 		); err != nil {
 			return nil, err
@@ -154,6 +215,7 @@ func (d *DB) listCatalogRows(fromAndWhere string, args ...any) ([]catalogRow, er
 		row.db.AccessUsers = decodeStringSlice(accessUsers)
 		row.db.RoleIDs = decodeStringSlice(roleIDs)
 		row.db.Tags = decodeStringSlice(tags)
+		row.db.Domains = decodeStringSlice(domains)
 		if row.db.InstanceID == "" {
 			row.db.InstanceID = row.inst.ID
 		}
@@ -179,8 +241,12 @@ func mergeQueryCatalog(owned []catalogRow, viewer Viewer, extras ...[]catalogRow
 		if tags == nil {
 			tags = []string{}
 		}
+		domains := row.db.Domains
+		if domains == nil {
+			domains = []string{}
+		}
 		dbs = append(dbs, QueryCatalogDB{
-			ID: id, DBName: row.db.DBName, InstanceID: row.db.InstanceID, Tags: tags,
+			ID: id, DBName: row.db.DBName, InstanceID: row.db.InstanceID, Tags: tags, Domains: domains,
 		})
 		if row.inst.ID != "" {
 			instSeen[row.inst.ID] = row.inst

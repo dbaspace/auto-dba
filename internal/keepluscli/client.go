@@ -32,9 +32,10 @@ type Catalog struct {
 
 // Database 是查询目录里的已登记库，不含账号。
 type Database struct {
-	ID         string `json:"id"`
-	DBName     string `json:"db_name"`
-	InstanceID string `json:"instance_id"`
+	ID         string   `json:"id"`
+	DBName     string   `json:"db_name"`
+	InstanceID string   `json:"instance_id"`
+	Domains    []string `json:"domains"`
 }
 
 // Instance 是目录里的实例摘要，不含主机、账号和密码。

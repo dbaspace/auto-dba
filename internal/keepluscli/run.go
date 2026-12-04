@@ -97,9 +97,9 @@ func cmdCatalog(args []string, out, errOut io.Writer) int {
 	}
 	rows := make([][]string, 0, len(cat.Databases))
 	for _, db := range cat.Databases {
-		rows = append(rows, []string{db.DBName, db.ID, db.InstanceID})
+		rows = append(rows, []string{db.DBName, db.ID, db.InstanceID, strings.Join(db.Domains, ",")})
 	}
-	res := Result{Columns: []string{"database", "id", "instance_id"}, Rows: rows}
+	res := Result{Columns: []string{"database", "id", "instance_id", "domains"}, Rows: rows}
 	if *jsonOut {
 		raw, err := client.do(context.Background(), "GET", "/query/catalog", nil)
 		if err != nil {
@@ -118,7 +118,7 @@ func cmdCatalog(args []string, out, errOut io.Writer) int {
 func cmdTables(args []string, out, errOut io.Writer) int {
 	fs := flag.NewFlagSet("tables", flag.ContinueOnError)
 	fs.SetOutput(errOut)
-	db := fs.String("database", "", "库名或 id")
+	db := fs.String("database", "", "库名、id 或 域名/库名")
 	jsonOut := fs.Bool("json", false, "输出接口原文")
 	url, token := authFlags(fs)
 	if err := fs.Parse(args); err != nil {
@@ -161,7 +161,7 @@ func cmdTables(args []string, out, errOut io.Writer) int {
 func cmdQuery(args []string, out, errOut io.Writer) int {
 	fs := flag.NewFlagSet("query", flag.ContinueOnError)
 	fs.SetOutput(errOut)
-	db := fs.String("database", "", "库名或 id")
+	db := fs.String("database", "", "库名、id 或 域名/库名")
 	sql := fs.String("sql", "", "只读 SQL")
 	file := fs.String("f", "", "SQL 文件")
 	jsonOut := fs.Bool("json", false, "输出接口原文")
@@ -366,7 +366,7 @@ func cmdKafkaMessages(args []string, out, errOut io.Writer) int {
 func cmdShell(args []string, in io.Reader, out, errOut io.Writer) int {
 	fs := flag.NewFlagSet("shell", flag.ContinueOnError)
 	fs.SetOutput(errOut)
-	db := fs.String("database", "", "库名或 id")
+	db := fs.String("database", "", "库名、id 或 域名/库名")
 	instance := fs.String("instance", "", "实例名或 id")
 	url, token := authFlags(fs)
 	if err := fs.Parse(args); err != nil {
@@ -455,8 +455,8 @@ const usageText = `keeplus 用个人访问令牌查询平台上已授权的库�
 
   keeplus auth login --url <平台地址>
   keeplus catalog
-  keeplus tables --database <库>
-  keeplus query --database <库> --sql "<只读 SQL>"
+  keeplus tables --database <库名、id 或 域名/库名>
+  keeplus query --database <库名、id 或 域名/库名> --sql "<只读 SQL>"
   keeplus instances --engine redis|kafka
   keeplus redis --instance <实例> --db 0 --command "GET k"
   keeplus kafka topics --instance <实例>

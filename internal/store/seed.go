@@ -12,6 +12,11 @@ import (
 )
 
 func (d *DB) seed() error {
+	restoreGrants, err := d.freezeExistingRoleGrants()
+	if err != nil {
+		return err
+	}
+	defer restoreGrants()
 	var n int
 	if err := d.QueryRow(`SELECT COUNT(1) FROM tbl_users`).Scan(&n); err != nil {
 		return err
@@ -1403,7 +1408,7 @@ func (d *DB) ensureAccessDomainsMenu(now string) error {
 	return nil
 }
 
-// ensureInstanceTypeMenus 为实例管理下每种类型补动作菜单。已有「实例管理」的角色一并获得，之后可在角色授权里单独收回。
+// ensureInstanceTypeMenus 为实例管理下每种类型补动作菜单。已有角色绑定的库不自动勾选，需在角色授权里手工勾。
 func (d *DB) ensureInstanceTypeMenus(now string) error {
 	if err := d.ensureDbConfigMenuTree(now); err != nil {
 		return err
@@ -1829,7 +1834,11 @@ func (d *DB) ensureClientAccessMenus(now string) error {
 }
 
 // grantMyAccessTokensToQueryRoles 给已经能查库的角色补上「我的访问令牌」。已有该菜单则跳过。
+// 角色菜单表已有记录时不再补，避免升级改掉已保存的勾选。
 func (d *DB) grantMyAccessTokensToQueryRoles() error {
+	if d.roleGrantsFrozen() {
+		return nil
+	}
 	rows, err := d.Query(`SELECT DISTINCT role_id FROM tbl_role_menus WHERE menu_id IN ('m-query', 'm-data-query')`)
 	if err != nil {
 		return err
@@ -1924,6 +1933,9 @@ func (d *DB) ensureUserPermissionMenus(now string) error {
 }
 
 func (d *DB) grantMenuToRoleCode(menuID, roleCode string) error {
+	if d.roleGrantsFrozen() {
+		return nil
+	}
 	r, err := d.GetRoleByCode(roleCode)
 	if err != nil || r == nil {
 		return err
@@ -2265,7 +2277,7 @@ func (d *DB) ensureTenantMenus(now string) error {
 		if err := d.EnsureMenu(m); err != nil {
 			return err
 		}
-		if admin != nil {
+		if admin != nil && !d.roleGrantsFrozen() {
 			if _, err := d.Exec(
 				`INSERT INTO tbl_role_menus(role_id, menu_id) VALUES(?,?) ON CONFLICT DO NOTHING`,
 				admin.ID, it.ID,
