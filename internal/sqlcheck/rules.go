@@ -531,14 +531,18 @@ func applyDDLRules(stmt, upper, kw, dbType string, byName map[string]Rule) []*ru
 		if enabled(byName, "DDLAddColumnNotNullRequireDefault") && reNotNull.MatchString(stmt) && !reDefault.MatchString(stmt) {
 			add(errID("DDLAddColumnNotNullRequireDefault", "ADD COLUMN NOT NULL 必须带 DEFAULT"))
 		}
-		if enabled(byName, "DDLAddColumnRequireDefault") && !reDefault.MatchString(stmt) {
-			add(errID("DDLAddColumnRequireDefault", "ALTER 加列必须有 DEFAULT"))
-		}
-		if (enabled(byName, "DDLCheckColumnNullable") || mysqlRequireNotNull(byName)) && !reNotNull.MatchString(stmt) {
-			add(errID("DDLCheckColumnNullable", ruleMsg(byName, "DDLCheckColumnNullable", "列必须为 NOT NULL")))
-		}
-		if enabled(byName, "DDLCheckColumnDefault") && !reDefault.MatchString(stmt) {
-			add(errID("DDLCheckColumnDefault", ruleMsg(byName, "DDLCheckColumnDefault", "列必须拥有 DEFAULT")))
+		if dbType == "starrocks" {
+			applyStarRocksAddColumnConstraints(stmt, byName, add)
+		} else {
+			if enabled(byName, "DDLAddColumnRequireDefault") && !reDefault.MatchString(stmt) {
+				add(errID("DDLAddColumnRequireDefault", "ALTER 加列必须有 DEFAULT"))
+			}
+			if (enabled(byName, "DDLCheckColumnNullable") || mysqlRequireNotNull(byName)) && !reNotNull.MatchString(stmt) {
+				add(errID("DDLCheckColumnNullable", ruleMsg(byName, "DDLCheckColumnNullable", "列必须为 NOT NULL")))
+			}
+			if enabled(byName, "DDLCheckColumnDefault") && !reDefault.MatchString(stmt) {
+				add(errID("DDLCheckColumnDefault", ruleMsg(byName, "DDLCheckColumnDefault", "列必须拥有 DEFAULT")))
+			}
 		}
 	}
 	if isCreate || isAddCol {
@@ -911,6 +915,48 @@ func rulePrefix(r Rule) string {
 	return s
 }
 
+// applyStarRocksAddColumnConstraints 按列检查加列约束。
+// ARRAY/MAP/STRUCT/JSON/BITMAP/HLL/PERCENTILE 不能写 DEFAULT 和 NOT NULL，这三条规则跳过它们。
+// 同一条 ALTER 里的普通列仍要 DEFAULT 和 NOT NULL。
+// DDLCheckColumnDefault 的文案是建表约束，StarRocks 加列只留 DDLAddColumnRequireDefault。
+func applyStarRocksAddColumnConstraints(stmt string, byName map[string]Rule, add func(*ruleHit)) {
+	defs := alterAddedColumnDefs(stmt)
+	needDefault := false
+	needNotNull := false
+	if len(defs) == 0 {
+		needDefault = !reDefault.MatchString(stmt)
+		needNotNull = !reNotNull.MatchString(stmt)
+	} else {
+		for _, def := range defs {
+			if isStarRocksComplexColumnDef(def) {
+				continue
+			}
+			if !reDefault.MatchString(def) {
+				needDefault = true
+			}
+			if !reNotNull.MatchString(def) {
+				needNotNull = true
+			}
+		}
+	}
+	if enabled(byName, "DDLAddColumnRequireDefault") && needDefault {
+		add(errID("DDLAddColumnRequireDefault", "ALTER 加列必须有 DEFAULT"))
+	}
+	if (enabled(byName, "DDLCheckColumnNullable") || mysqlRequireNotNull(byName)) && needNotNull {
+		add(errID("DDLCheckColumnNullable", ruleMsg(byName, "DDLCheckColumnNullable", "列必须为 NOT NULL")))
+	}
+}
+
+func isStarRocksComplexColumnDef(def string) bool {
+	rest := strings.TrimSpace(def)
+	name := reFirstIdent.FindString(rest)
+	if name == "" {
+		return false
+	}
+	rest = strings.TrimSpace(rest[len(name):])
+	return reSRComplexColType.MatchString(rest)
+}
+
 func isAlterAddColumn(upper string) bool {
 	if !reAlterAdd.MatchString(upper) {
 		return false
@@ -1204,6 +1250,7 @@ var (
 	reCluster          = regexp.MustCompile(`(?:^|;)\s*CLUSTER\b`)
 	reCommentMySQL     = regexp.MustCompile(`(?i)COMMENT\s+['"]`)
 	reCommentPG        = regexp.MustCompile(`(?i)COMMENT\s+ON\s+(TABLE|COLUMN|CONSTRAINT)\s+.+?\s+IS\s*['"]`)
+	reSRComplexColType = regexp.MustCompile(`(?i)^(ARRAY|MAP|STRUCT|JSON|BITMAP|HLL|PERCENTILE)\b`)
 	reNotNull          = regexp.MustCompile(`(?i)NOT\s+NULL`)
 	reDefault          = regexp.MustCompile(`(?i)DEFAULT\s+`)
 	reFloatDouble      = regexp.MustCompile(`\b(FLOAT|DOUBLE)\b`)

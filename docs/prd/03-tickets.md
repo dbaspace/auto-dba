@@ -52,7 +52,7 @@
 
 ## 规则
 
-- StarRocks 提交前按每个选中实例确认 ALTER、DROP、TRUNCATE 和 CREATE ROUTINE LOAD 的目标表存在。CREATE TABLE 不要求已存在。PostgreSQL 的 ALTER、DROP、TRUNCATE 同样确认目标表，schema 不拿来和所选库名比较。PAUSE、RESUME、STOP ROUTINE LOAD 可以提交，不查表。勾选分库或分表时仍跳过这次连库核对。语句里的库名和所选库不一致时不能提交。
+- StarRocks 提交前按每个选中实例确认 ALTER、DROP、TRUNCATE 和 CREATE ROUTINE LOAD 的目标表存在。CREATE TABLE 不要求已存在。PostgreSQL 的 ALTER、DROP、TRUNCATE 同样确认目标表，schema 不拿来和所选库名比较。PAUSE、RESUME、STOP ROUTINE LOAD 可以提交，不查表。勾选分库或分表时仍跳过这次连库核对。语句里的库名和所选库不一致时不能提交。StarRocks 加列时，ARRAY、MAP、STRUCT、JSON、BITMAP、HLL、PERCENTILE 不要求 DEFAULT 和 NOT NULL；同一条语句里的普通列仍要求。
 - DDL、DML、DQL 和闪回可以绑定审核人模版。第一级仍是库审核人。所选目标的模版不一致时不能提交。没绑模版时仍是原来的一级审核。未分类模版只覆盖这四种。云资产申请是单独类型，只绑在租户上，创建云资源时才读取。
 - 大批量执行结果按库汇总：失败全留，成功抽样，避免结果过大写不进元库。
 - 服务重启后，仍标执行中但进程已不在的工单会被回收。

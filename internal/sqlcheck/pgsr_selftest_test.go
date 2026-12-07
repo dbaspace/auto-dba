@@ -186,6 +186,7 @@ func TestPGSRTicketSelftest(t *testing.T) {
 		{name: "sr_ddl_create_db", db: "starrocks", typ: "ddl", sql: "CREATE DATABASE foo;", errRule: "DDLForbidCreateDatabase", rules: sr},
 		{name: "sr_ddl_grant", db: "starrocks", typ: "ddl", sql: "GRANT SELECT ON t TO u;", errRule: "DDLForbidGrant", rules: sr},
 		{name: "sr_ddl_add_col_no_default", db: "starrocks", typ: "ddl", sql: "ALTER TABLE t ADD COLUMN name varchar(20);", errRule: "DDLAddColumnRequireDefault", rules: sr},
+		{name: "sr_ddl_add_array", db: "starrocks", typ: "ddl", sql: "alter table ods_tbl_customer_order add column customer_identities array< int > comment '顾客身份类型值' after app_id;", wantOK: true, rules: sr},
 		{name: "sr_ddl_float", db: "starrocks", typ: "ddl", sql: `ALTER TABLE t ADD COLUMN x float NOT NULL DEFAULT "1";`, errRule: "DDLColumnTypeDisallow", rules: sr},
 		{name: "sr_ddl_no_key", db: "starrocks", typ: "ddl", sql: `CREATE TABLE t (id int NOT NULL DEFAULT "0", name varchar(20) NOT NULL DEFAULT "");`, errRule: "DDLEnablePrimaryKey", rules: sr},
 		{name: "sr_ddl_modify_type_warn", db: "starrocks", typ: "ddl", sql: `ALTER TABLE t MODIFY COLUMN name INT NOT NULL DEFAULT "0"`, wantOK: true, warnRule: "DDLColumnTypeChange", rules: sr},
@@ -205,5 +206,33 @@ func TestPGSRTicketSelftest(t *testing.T) {
 				t.Fatalf("warns 应含 %s: %+v", c.warnRule, res.Statements)
 			}
 		})
+	}
+}
+
+func TestStarRocksAddColumnComplexType(t *testing.T) {
+	rules := configuredSRRules()
+	arraySQL := "alter table ods_tbl_customer_order add column customer_identities array< int > comment '顾客身份类型值' after app_id;"
+	arrayRes := CheckTicketWithRules(arraySQL, "ddl", "starrocks", rules)
+	if !arrayRes.OK {
+		t.Fatalf("ARRAY 加列应通过: %+v", arrayRes.Statements)
+	}
+	for _, id := range []string{"DDLAddColumnRequireDefault", "DDLCheckColumnNullable", "DDLCheckColumnDefault"} {
+		if hasRuleID(arrayRes, id) {
+			t.Fatalf("ARRAY 加列不应命中 %s", id)
+		}
+	}
+
+	varcharRes := CheckTicketWithRules("ALTER TABLE t ADD COLUMN name varchar(20);", "ddl", "starrocks", rules)
+	if varcharRes.OK || !hasRuleID(varcharRes, "DDLAddColumnRequireDefault") {
+		t.Fatalf("普通加列缺 DEFAULT 应失败: %+v", varcharRes.Statements)
+	}
+	if hasRuleID(varcharRes, "DDLCheckColumnDefault") {
+		t.Fatalf("StarRocks 加列不应再报建表 DEFAULT: %+v", varcharRes.Statements)
+	}
+
+	mixed := "ALTER TABLE t ADD COLUMN ids ARRAY<INT> COMMENT 'ids', ADD COLUMN name varchar(20) COMMENT 'n';"
+	mixedRes := CheckTicketWithRules(mixed, "ddl", "starrocks", rules)
+	if mixedRes.OK || !hasRuleID(mixedRes, "DDLAddColumnRequireDefault") {
+		t.Fatalf("混合加列的普通列仍应要求 DEFAULT: %+v", mixedRes.Statements)
 	}
 }
