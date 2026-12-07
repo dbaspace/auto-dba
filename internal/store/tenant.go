@@ -736,6 +736,45 @@ func (d *DB) ListTenantMembers(tenantID string) ([]TenantMember, error) {
 	return out, rows.Err()
 }
 
+// UserTenantMembership 用户在某个生效租户里的角色。
+type UserTenantMembership struct {
+	UserID     string   `json:"user_id"`
+	TenantID   string   `json:"tenant_id"`
+	TenantName string   `json:"tenant_name"`
+	RoleIDs    []string `json:"role_ids"`
+}
+
+// ListActiveTenantMemberships 返回全部生效成员。停用的成员和停用的租户不出现。
+func (d *DB) ListActiveTenantMemberships() ([]UserTenantMembership, error) {
+	rows, err := d.Query(`SELECT m.user_id, m.tenant_id, COALESCE(t.name,''), m.role_ids
+		FROM tbl_tenant_members m
+		INNER JOIN tbl_tenants t ON t.id = m.tenant_id
+		INNER JOIN tbl_users u ON u.id = m.user_id
+		WHERE m.status=? AND t.status=?
+		ORDER BY t.code, u.username`, MemberStatusActive, TenantStatusActive)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []UserTenantMembership
+	for rows.Next() {
+		var it UserTenantMembership
+		var roleIDs string
+		if err := rows.Scan(&it.UserID, &it.TenantID, &it.TenantName, &roleIDs); err != nil {
+			return nil, err
+		}
+		it.RoleIDs = decodeRoleIDs(roleIDs)
+		if it.RoleIDs == nil {
+			it.RoleIDs = []string{}
+		}
+		out = append(out, it)
+	}
+	if out == nil {
+		out = []UserTenantMembership{}
+	}
+	return out, rows.Err()
+}
+
 func (d *DB) ListUserTenants(userID string) ([]Tenant, error) {
 	userID = strings.TrimSpace(userID)
 	rows, err := d.Query(`SELECT t.id, t.code, t.name, t.status, t.plan, t.description, t.created_at, t.updated_at

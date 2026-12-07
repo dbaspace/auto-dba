@@ -285,6 +285,7 @@ func Init(e *gin.Engine, d Deps) {
 	secured.POST("/user-registrations/:id/reject", d.Auth.RejectUserRegistration)
 
 	secured.GET("/users", d.RBAC.ListUsers)
+	secured.GET("/users/tenant-memberships", d.RBAC.ListUserTenantMemberships)
 	secured.POST("/users", requireURN(store.URNUsersCreate), d.RBAC.CreateUser)
 	secured.POST("/users/lark-sync", requireURN(store.URNUsersEdit), d.RBAC.SyncLarkUsers)
 	secured.PUT("/users/:id", requireURN(store.URNUsersEdit), d.RBAC.UpdateUser)

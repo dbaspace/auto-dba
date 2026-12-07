@@ -345,6 +345,26 @@ func (h *RBACHandler) ListRoleOptions(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{"data": list})
 }
 
+func viewerCanSeeAllTenantRoles(username, role string) bool {
+	if strings.EqualFold(strings.TrimSpace(username), "admin") {
+		return true
+	}
+	return middleware.IsAdminRole(role)
+}
+
+func (h *RBACHandler) ListUserTenantMemberships(c *gin.Context) {
+	if !viewerCanSeeAllTenantRoles(middleware.Username(c), middleware.Role(c)) {
+		c.JSON(http.StatusForbidden, gin.H{"message": "仅管理员可查看全部租户角色"})
+		return
+	}
+	list, err := h.Store.ListActiveTenantMemberships()
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"message": err.Error()})
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"data": list})
+}
+
 func (h *RBACHandler) ListUsers(c *gin.Context) {
 	list, err := h.Store.ListUsers()
 	if err != nil {

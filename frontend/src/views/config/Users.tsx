@@ -7,6 +7,7 @@ import { Perm, usePermission } from '../../hooks/usePermission'
 import { useAppDispatch, useAppSelector } from '../../store'
 import { clearAuth } from '../../store/authSlice'
 import { resetTabs } from '../../store/tabsSlice'
+import { tenantRoleCell, type TenantMembership } from './tenantRoleCell'
 
 function renderRoleTags(ids: string[], names: Record<string, string>, fallback?: string) {
   if (!ids.length) return fallback || '-'
@@ -94,10 +95,12 @@ export default function Users() {
   const authUser = useAppSelector((s) => s.auth.user)
   const currentTenantId =
     (authUser as { current_tenant?: { id?: string } })?.current_tenant?.id || ''
+  const loginName = String((authUser as { username?: string } | null)?.username || '')
   const [rows, setRows] = useState<any[]>([])
   const [roles, setRoles] = useState<any[]>([])
   /** 当前租户成员 role_ids：user_id → role_ids */
   const [tenantRoleMap, setTenantRoleMap] = useState<Record<string, string[]>>({})
+  const [allMemberships, setAllMemberships] = useState<TenantMembership[]>([])
   const [visible, setVisible] = useState(false)
   const [pwdOpen, setPwdOpen] = useState(false)
   const [pwdTarget, setPwdTarget] = useState<any>(null)
@@ -110,6 +113,7 @@ export default function Users() {
   const [page, setPage] = useState(1)
   const [pageSize, setPageSize] = useState(10)
   const { isAdmin, hasUrn } = usePermission()
+  const seeAllTenantRoles = isAdmin || loginName.toLowerCase() === 'admin'
   const canManageMembers = hasUrn(Perm.tenants.members)
   const [pending, setPending] = useState<any[]>([])
   const [reviewingId, setReviewingId] = useState('')
@@ -161,6 +165,16 @@ export default function Users() {
       }
     } else {
       setTenantRoleMap({})
+    }
+    if (seeAllTenantRoles) {
+      try {
+        const { data } = await api.get('/users/tenant-memberships', { silent: true })
+        setAllMemberships(Array.isArray(data?.data) ? data.data : [])
+      } catch {
+        setAllMemberships([])
+      }
+    } else {
+      setAllMemberships([])
     }
     if (isAdmin) {
       try {
@@ -215,6 +229,17 @@ export default function Users() {
     }
     return m
   }, [roles])
+
+  const membershipsByUser = useMemo(() => {
+    const map: Record<string, TenantMembership[]> = {}
+    for (const item of allMemberships) {
+      const uid = String(item.user_id || '').trim()
+      if (!uid) continue
+      map[uid] = map[uid] || []
+      map[uid].push(item)
+    }
+    return map
+  }, [allMemberships])
 
   function open(row?: any) {
     const ids =
@@ -361,7 +386,7 @@ export default function Users() {
 
   useEffect(() => {
     load()
-  }, [currentTenantId])
+  }, [currentTenantId, seeAllTenantRoles])
 
   return (
     <div className="ops-page">
@@ -485,9 +510,30 @@ export default function Users() {
                     title: '租户角色',
                     width: 280,
                     render: (_: unknown, row: any) => {
-                      const ids = tenantRoleMap[row.id] || []
-                      if (!ids.length) return <span style={{ color: '#999' }}>非本租户成员</span>
-                      return renderRoleTags(ids, names)
+                      const inCurrent = Object.prototype.hasOwnProperty.call(tenantRoleMap, row.id)
+                      const view = tenantRoleCell({
+                        privileged: seeAllTenantRoles,
+                        inCurrentTenant: inCurrent,
+                        currentRoleIds: tenantRoleMap[row.id] || [],
+                        others: membershipsByUser[row.id] || [],
+                      })
+                      if (view.kind === 'current' || view.kind === 'single') {
+                        return renderRoleTags(view.roleIds, names)
+                      }
+                      if (view.kind === 'groups') {
+                        return (
+                          <Space direction="vertical" size={4}>
+                            {view.groups.map((group) => (
+                              <span key={group.tenantId}>
+                                <span style={{ marginRight: 6, color: '#667085' }}>{group.tenantName}</span>
+                                {renderRoleTags(group.roleIds, names)}
+                              </span>
+                            ))}
+                          </Space>
+                        )
+                      }
+                      if (view.kind === 'empty') return <span style={{ color: '#999' }}>-</span>
+                      return <span style={{ color: '#999' }}>非本租户成员</span>
                     },
                   },
                 ]
