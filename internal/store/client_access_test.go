@@ -26,6 +26,27 @@ func TestPATGrantQuotaDefaults(t *testing.T) {
 	}
 }
 
+func TestFilterAllowedTenantsAndPATExpiry(t *testing.T) {
+	all := []string{"a", "b"}
+	if got := FilterAllowedTenants(all, nil); len(got) != 2 {
+		t.Fatalf("empty allow list should keep members: %v", got)
+	}
+	got := FilterAllowedTenants(all, []string{"b", "c"})
+	if len(got) != 1 || got[0] != "b" {
+		t.Fatalf("intersection: %v", got)
+	}
+	now := time.Date(2026, 12, 8, 0, 0, 0, 0, time.UTC)
+	exp := ClampNewPATExpiry("", 0, now)
+	if exp != now.Add(90*24*time.Hour).Format(time.RFC3339) {
+		t.Fatalf("default expiry %s", exp)
+	}
+	far := now.Add(365 * 24 * time.Hour).Format(time.RFC3339)
+	capped := ClampNewPATExpiry(far, 0, now)
+	if capped != now.Add(MaxNewPATLifetime).Format(time.RFC3339) {
+		t.Fatalf("capped %s", capped)
+	}
+}
+
 func TestNormalizeClientScopes(t *testing.T) {
 	if got := NormalizeClientScopes(""); got != ClientScopeQuery {
 		t.Fatalf("empty -> %q", got)

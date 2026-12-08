@@ -4,7 +4,7 @@ import { Alert, AutoComplete, Button, Checkbox, Form, Input, Select, Space, mess
 import api from '../../api/request'
 import DatabasePicker from '../../components/DatabasePicker'
 import { dbLabel } from '../../utils/db'
-import { sourceSearchText } from '../../utils/keywordMatch'
+import { domainOptionSearch, domainSelectFilter } from '../../utils/keywordMatch'
 import { filterPermissions, permissionOptions, previewStarRocksGrantSql } from '../../utils/dbPermissions'
 import {
   filterAccessDomainsByGroup,
@@ -469,10 +469,11 @@ export default function DclGrants() {
               value={sourceSelectValue}
               onChange={(v) => onSourceChange(v || '')}
               optionFilterProp="search"
+              filterOption={domainSelectFilter}
               options={sourceOptions.map((s) => ({
                 value: s.key,
                 label: sourcePrimaryLabel(s),
-                search: sourceSearchText(s),
+                search: domainOptionSearch(s),
               }))}
               optionRender={(opt) => (
                 <div className="ds-opt">

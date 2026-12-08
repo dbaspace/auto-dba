@@ -19,7 +19,12 @@ var (
 	rePATMySQLUser  = regexp.MustCompile(`(?i)(^|[^a-z0-9_])mysql\s*\.\s*user([^a-z0-9_]|$)`)
 	rePATMetaTable  = regexp.MustCompile(`(?i)(^|[^a-z0-9_])(tbl_users|tbl_instances|tbl_db_accounts|tbl_client_pats|tbl_global_args|tbl_nacos_admin|tbl_oss_settings)([^a-z0-9_]|$)`)
 	rePATShowWrite  = regexp.MustCompile(`(?i)(^|[^a-z0-9_])(into|outfile|dumpfile)([^a-z0-9_]|$)`)
+	rePATExport     = regexp.MustCompile(`(?i)(^|[^a-z0-9_])(copy|outfile|dumpfile|lo_export|lo_import|export)([^a-z0-9_]|$)`)
+	rePATExportTo   = regexp.MustCompile(`(?i)(^|[^a-z0-9_])to[[:space:]]+(stdout|program)([^a-z0-9_]|$)`)
+	rePATIntoFiles  = regexp.MustCompile(`(?i)(^|[^a-z0-9_])into[[:space:]]+files([^a-z0-9_]|$)`)
 )
+
+const patExportHint = "PAT 查询不允许把结果导出到文件"
 
 type patShowClass int
 
@@ -71,6 +76,9 @@ func patQueryBlockReason(stmt string) string {
 	}
 	if rePATSecretRead.MatchString(scanned) || rePATMySQLUser.MatchString(scanned) {
 		return patSecretReadHint
+	}
+	if rePATExport.MatchString(scanned) || rePATExportTo.MatchString(scanned) || rePATIntoFiles.MatchString(scanned) {
+		return patExportHint
 	}
 	switch classifyPATShow(body) {
 	case patShowDeny:

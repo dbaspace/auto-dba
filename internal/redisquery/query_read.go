@@ -12,6 +12,76 @@ import (
 	"auto-dba/internal/rediscmd"
 )
 
+// PATExportDenied 是 PAT 固定拒绝的导出和复制命令，即使以后被标成只读也不放行。
+func PATExportDenied(command string) bool {
+	parts, err := rediscmd.SplitArgs(command)
+	if err != nil || len(parts) == 0 {
+		return false
+	}
+	switch strings.ToUpper(parts[0]) {
+	case "COPY", "DUMP", "MIGRATE", "RESTORE", "BGSAVE":
+		return true
+	default:
+		return false
+	}
+}
+
+// PATDangerDenied 是 PAT 固定拒绝的危险命令。返回命令名。
+// 与查询页的检查分开：以后查询页放宽时，PAT 仍拒绝这份名单，包含 KEYS。
+func PATDangerDenied(command string) (string, bool) {
+	parts, err := rediscmd.SplitArgs(command)
+	if err != nil || len(parts) == 0 {
+		return "", false
+	}
+	cmd := strings.ToUpper(parts[0])
+	if rediscmd.IsDangerousCommand(cmd) {
+		return cmd, true
+	}
+	return "", false
+}
+
+// PATFullScanDenied 拒绝没有具体前缀的 SCAN。
+// 不写 MATCH、MATCH 为空，或模式以 *、?、[ 开头（如 *、?*）都拒绝。
+// SCAN 0 MATCH user: COUNT 100 这种带字面前缀的仍允许。HSCAN、SSCAN、ZSCAN、HKEYS 不在此列。
+func PATFullScanDenied(command string) bool {
+	parts, err := rediscmd.SplitArgs(command)
+	if err != nil || len(parts) == 0 {
+		return false
+	}
+	if !strings.EqualFold(parts[0], "SCAN") {
+		return false
+	}
+	match, ok := lastScanMatch(parts)
+	if !ok || !scanMatchHasPrefix(match) {
+		return true
+	}
+	return false
+}
+
+func lastScanMatch(parts []string) (string, bool) {
+	found := false
+	match := ""
+	for i := 1; i+1 < len(parts); i++ {
+		if strings.EqualFold(parts[i], "MATCH") {
+			found = true
+			match = parts[i+1]
+		}
+	}
+	return match, found
+}
+
+func scanMatchHasPrefix(pattern string) bool {
+	pattern = strings.TrimSpace(pattern)
+	if pattern == "" {
+		return false
+	}
+	c := pattern[0]
+	if c == '\\' {
+		return len(pattern) > 1
+	}
+	return c != '*' && c != '?' && c != '['
+}
+
 // CheckQueryCommand 在连接 Redis 之前判断查询页能否执行该命令。
 // 危险命令、写命令和目录外命令在这里拒绝。
 func CheckQueryCommand(command string) error {

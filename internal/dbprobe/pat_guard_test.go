@@ -80,7 +80,6 @@ func TestPATStarRocksShow(t *testing.T) {
 		t.Fatal("SHOW TABLES is not starrocks-only")
 	}
 	denied := []string{
-		"SHOW TABLET FROM t INTO OUTFILE '/tmp/a'",
 		"SHOW REPOSITORIES",
 		"SHOW CREATE STORAGE VOLUME v",
 		"SHOW STORAGE VOLUMES",
@@ -90,10 +89,21 @@ func TestPATStarRocksShow(t *testing.T) {
 		"SHOW AUTHENTICATION",
 		"SHOW WHITELIST",
 		"SHOW SQLBLACKLIST",
-		"ADMIN SHOW CONFIG INTO OUTFILE '/tmp/a'",
 	}
 	for _, sql := range denied {
 		if _, msg, blocked := PATQueryBlocked([]string{sql}); !blocked || msg != patShowDeniedHint {
+			t.Fatalf("%s got blocked=%v msg=%q", sql, blocked, msg)
+		}
+	}
+	for _, sql := range []string{
+		"SHOW TABLET FROM t INTO OUTFILE '/tmp/a'",
+		"ADMIN SHOW CONFIG INTO OUTFILE '/tmp/a'",
+		"COPY t TO STDOUT",
+		"COPY (SELECT id FROM t) TO PROGRAM 'cat'",
+		"SELECT lo_export(1, '/tmp/a')",
+	} {
+		_, msg, blocked := PATQueryBlocked([]string{sql})
+		if !blocked || (msg != patExportHint && msg != patSecretReadHint) {
 			t.Fatalf("%s got blocked=%v msg=%q", sql, blocked, msg)
 		}
 	}

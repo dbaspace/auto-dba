@@ -20,6 +20,7 @@ var (
 )
 
 const patSelectLimitHint = "PAT 查询的 SELECT 必须在语句末尾写 LIMIT，例如 LIMIT 100"
+const patOffsetHint = "PAT 查询不允许使用 OFFSET 翻页"
 
 // EnsureQueryLimitResult 改写后的 SQL 与生效行数上限。
 type EnsureQueryLimitResult struct {
@@ -87,6 +88,44 @@ func PATSelectLimitMessage(idx, total int) string {
 		return fmt.Sprintf("第 %d 条 SQL：%s", idx+1, patSelectLimitHint)
 	}
 	return patSelectLimitHint
+}
+
+// PATNonZeroOffset 返回第一条用非零偏移翻页的 SELECT/WITH。LIMIT n 和 LIMIT n OFFSET 0 放行。
+func PATNonZeroOffset(stmts []string) (idx int, bad bool) {
+	for i, stmt := range stmts {
+		body := strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(stmt), ";"))
+		switch firstSQLKeyword(body) {
+		case "SELECT", "WITH":
+		default:
+			continue
+		}
+		if off, ok := parseTailOffset(body); ok && off > 0 {
+			return i, true
+		}
+	}
+	return 0, false
+}
+
+func PATOffsetMessage(idx, total int) string {
+	if total > 1 {
+		return fmt.Sprintf("第 %d 条 SQL：%s", idx+1, patOffsetHint)
+	}
+	return patOffsetHint
+}
+
+func parseTailOffset(body string) (n int, ok bool) {
+	if m := reTailLimitOffset.FindStringSubmatch(body); m != nil {
+		n, _ = strconv.Atoi(m[2])
+		return n, true
+	}
+	if m := reTailLimitComma.FindStringSubmatch(body); m != nil {
+		n, _ = strconv.Atoi(m[1])
+		return n, true
+	}
+	if reTailLimitNum.MatchString(body) {
+		return 0, true
+	}
+	return 0, false
 }
 
 // parsePositiveTailLimit 解析语句末尾的行数上限。LIMIT n OFFSET m 取 n，LIMIT offset, count 取 count。

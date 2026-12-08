@@ -85,6 +85,9 @@ func (d *DB) migrateFast() error {
 			if err := d.ensureIssueExecProgressColumn(); err != nil {
 				return err
 			}
+			if err := d.ensureIssueTenantCreatedIndex(); err != nil {
+				return err
+			}
 			if err := d.ensureCloudSchema(); err != nil {
 				return err
 			}
@@ -150,6 +153,9 @@ func (d *DB) migrateFast() error {
 				return err
 			}
 			if err := d.ensureApproverTemplateSchema(); err != nil {
+				return err
+			}
+			if err := d.ensureClientAccessSchema(); err != nil {
 				return err
 			}
 			log.Printf("migrate: skip (schema_version=%s) in %s", SchemaVersion, time.Since(t0).Round(time.Millisecond))

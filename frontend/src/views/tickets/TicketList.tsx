@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from 'react'
 import { useNavigate, useSearchParams } from 'react-router-dom'
-import { Button, Input, Progress, Select, Space, Tag } from 'antd'
+import { Button, Input, Pagination, Progress, Select, Space, Tag } from 'antd'
 import ResponsiveTable from '../../components/ResponsiveTable'
 import api from '../../api/request'
 import { navigateToWorkOrderCreate } from '../../utils/workOrderDraft'
@@ -101,13 +101,20 @@ export default function TicketList() {
   const [loading, setLoading] = useState(false)
   const [page, setPage] = useState(1)
   const [pageSize, setPageSize] = useState(20)
+  const [total, setTotal] = useState(0)
+  const [serverPaged, setServerPaged] = useState(false)
 
-  async function load(next = filters) {
+  async function load(next = filters, pageNo = 1, size = pageSize) {
     setLoading(true)
-    setPage(1)
     try {
-      const { data } = await api.get('/tickets', { params: next })
-      setRows(data.data || [])
+      const { data } = await api.get('/tickets', { params: { ...next, page: pageNo, page_size: size } })
+      const list = data.data || []
+      const paged = Boolean(data.paged)
+      setRows(list)
+      setServerPaged(paged)
+      setTotal(paged ? Number(data.total || 0) : list.length)
+      setPage(paged ? pageNo : 1)
+      setPageSize(size)
     } finally {
       setLoading(false)
     }
@@ -128,13 +135,18 @@ export default function TicketList() {
   useEffect(() => {
     if (!hasRunning) return
     const timer = window.setInterval(() => {
+      const params = serverPaged ? { ...filters, page, page_size: pageSize } : filters
       api
-        .get('/tickets', { params: filters, silent: true })
-        .then(({ data }) => setRows(data.data || []))
+        .get('/tickets', { params, silent: true })
+        .then(({ data }) => {
+          const list = data.data || []
+          setRows(list)
+          if (data.paged) setTotal(Number(data.total || 0))
+        })
         .catch(() => undefined)
     }, 3000)
     return () => window.clearInterval(timer)
-  }, [hasRunning, filters])
+  }, [hasRunning, filters, serverPaged, page, pageSize])
 
   return (
     <div className="ops-page" style={{ overflow: 'auto' }}>
@@ -159,7 +171,7 @@ export default function TicketList() {
         />
         <span>关键词：</span>
         <Input
-          placeholder="请输入单号/库名"
+          placeholder="单号/库名/SQL 内容"
           style={{ width: 180 }}
           value={filters.q}
           onChange={(e) => setFilters((f) => ({ ...f, q: e.target.value }))}
@@ -183,7 +195,7 @@ export default function TicketList() {
         size="small"
         bordered
         scroll={{ x: 1100 }}
-        pagination={{
+        pagination={serverPaged ? false : {
           current: page,
           pageSize,
           total: rows.length,
@@ -265,6 +277,20 @@ export default function TicketList() {
           },
         ]}
       />
+      {serverPaged ? (
+        <Pagination
+          style={{ marginTop: 12, textAlign: 'right' }}
+          current={page}
+          pageSize={pageSize}
+          total={total}
+          showSizeChanger
+          pageSizeOptions={['10', '20', '50', '100']}
+          showTotal={(t) => `共 ${t} 条`}
+          onChange={(p, ps) => {
+            void load(filters, p, ps)
+          }}
+        />
+      ) : null}
     </div>
   )
 }

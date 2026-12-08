@@ -150,6 +150,30 @@ func MemberTenantIDs(tenants []Tenant, also string) []string {
 	return ids
 }
 
+// FilterAllowedTenants 授权未填可访问租户时保持原列表。填了之后只留下交集。
+func FilterAllowedTenants(ids, allowed []string) []string {
+	if len(allowed) == 0 {
+		return ids
+	}
+	set := map[string]struct{}{}
+	for _, id := range allowed {
+		id = strings.TrimSpace(id)
+		if id != "" {
+			set[id] = struct{}{}
+		}
+	}
+	if len(set) == 0 {
+		return ids
+	}
+	out := make([]string, 0, len(ids))
+	for _, id := range ids {
+		if _, ok := set[id]; ok {
+			out = append(out, id)
+		}
+	}
+	return out
+}
+
 // ListQueryCatalogForMember 合并该用户每个生效租户里可见的查询目录。
 // alsoTenant 是本次 PAT 选中的租户，成员列表里没有时也并入。浏览器查询页仍用 ListQueryCatalog。
 func (d *DB) ListQueryCatalogForMember(userID, username, jwtRole, alsoTenant string) ([]QueryCatalogDB, []QueryCatalogInstance, error) {
@@ -157,10 +181,15 @@ func (d *DB) ListQueryCatalogForMember(userID, username, jwtRole, alsoTenant str
 	if err != nil {
 		return nil, nil, err
 	}
+	return d.ListQueryCatalogForTenants(MemberTenantIDs(tenants, alsoTenant), userID, username, jwtRole)
+}
+
+// ListQueryCatalogForTenants 合并给定租户里可见的查询目录。调用方已经按授权收过租户。
+func (d *DB) ListQueryCatalogForTenants(tenantIDs []string, userID, username, jwtRole string) ([]QueryCatalogDB, []QueryCatalogInstance, error) {
 	var dbs []QueryCatalogDB
 	instSeen := map[string]QueryCatalogInstance{}
 	dbSeen := map[string]struct{}{}
-	for _, tid := range MemberTenantIDs(tenants, alsoTenant) {
+	for _, tid := range tenantIDs {
 		partDBs, partInsts, err := d.ListQueryCatalog(tid, userID, username, jwtRole)
 		if err != nil {
 			return nil, nil, err

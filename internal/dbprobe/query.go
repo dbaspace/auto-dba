@@ -652,7 +652,9 @@ func queryMySQL(ctx context.Context, host string, port int, user, password, dbNa
 	}
 	if readOnlySession(ctx) {
 		if _, err := db.ExecContext(ctx, "SET SESSION transaction_read_only = 1"); err != nil {
-			return nil, fmt.Errorf("设置 transaction_read_only: %w", err)
+			if normType(dbType) != "starrocks" {
+				return nil, fmt.Errorf("设置 transaction_read_only: %w", err)
+			}
 		}
 	}
 	if err := setMySQLStatementTimeout(ctx, db, dbType, stmtTimeout); err != nil {

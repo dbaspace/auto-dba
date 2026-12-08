@@ -40,6 +40,19 @@ func maskQueryResult(raw string, res *dbprobe.QueryResult) {
 	}
 	colmask.Apply(res, cfg.Columns)
 }
+
+// configuredMaskColumns 返回已配置的脱敏列。开关关闭时 PAT 仍按这些列名拒绝明文。
+func configuredMaskColumns(st *store.DB) []string {
+	if st == nil {
+		return nil
+	}
+	raw, err := st.GetGlobalArg(ArgQueryDataMaskColumns)
+	if err != nil || strings.TrimSpace(raw) == "" {
+		return nil
+	}
+	return loadQueryMask(raw).Columns
+}
+
 func loadQueryMask(raw string) queryMaskConfig {
 	raw = strings.TrimSpace(raw)
 	if raw == "" {

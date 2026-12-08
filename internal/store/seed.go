@@ -64,6 +64,7 @@ func (d *DB) seed() error {
 		{Key: "login_idle_timeout_min", Value: "30", Description: "登录闲置超时（分钟），无操作自动退出；0 表示关闭"},
 		{Key: ArgQueryDefaultLimit, Value: "1000", Description: "数据库查询默认条数限制：SQL 无 limit 时自动追加"},
 		{Key: ArgQueryMaxLimit, Value: "10000", Description: "数据库查询最大条数限制：用户 limit 不得超过此值"},
+		{Key: ArgPATQueryMaxLimit, Value: "500", Description: "PAT 查询最大条数：只钳制个人访问令牌，不改变浏览器查询上限"},
 		{Key: "query_data_mask_columns", Value: "", Description: "数据库查询结果脱敏列名：逗号分隔或 JSON 数组，命中列值显示为 ***"},
 		{Key: "migration_approval_enabled", Value: "true", Description: "数据迁移是否走审批"},
 		{Key: "migration_approver_user_ids", Value: "admin", Description: "数据迁移审核人登录名，逗号分隔"},

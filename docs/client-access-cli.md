@@ -73,9 +73,9 @@ curl -sS "$BASE/api/v1/query" \
 
 成功时 `data.columns` 是列名，`data.rows` 是行。一次最多 3 条语句，语句之间用分号分开。
 
-`SELECT` 和 `WITH` 必须在语句末尾自带正数 `LIMIT`，例如 `LIMIT 100`、`LIMIT 100 OFFSET 20` 或 `LIMIT 20, 100`（逗号形式里后面的数字是条数）。只写在子查询里不算。`LIMIT 0` 会被拒绝。`EXPLAIN`、`DESC` 以及允许的 `SHOW` 不要求 `LIMIT`。请求体里的 `limit` 字段不能代替 SQL 末尾的 `LIMIT`。令牌只放在 `Authorization` 头里，不要放进 URL。
+`SELECT` 和 `WITH` 必须在语句末尾自带正数 `LIMIT`，例如 `LIMIT 100`。只写在子查询里不算。`LIMIT 0`、非零 `OFFSET` 和 `LIMIT 20, 100` 这种带偏移的写法会被拒绝。单次行数再被 PAT 上限钳住，默认 500，不改变浏览器查询上限。`EXPLAIN`、`DESC` 以及允许的 `SHOW` 不要求 `LIMIT`。请求体里的 `limit` 字段不能代替 SQL 末尾的 `LIMIT`。令牌只放在 `Authorization` 头里，不要放进 URL。新签发的令牌最长 90 天；已经签发且没有到期时间的令牌仍可使用。
 
-允许的语句是 `SELECT`、`WITH`、`EXPLAIN`、`DESC`、`DESCRIBE`，以及 `SHOW TABLES`、`SHOW DATABASES`、`SHOW SCHEMAS`、`SHOW COLUMNS`、`SHOW FIELDS`、`SHOW CREATE TABLE`、`SHOW CREATE VIEW`、`SHOW INDEX`、`SHOW KEYS`。语句里不能出现 `pg_authid`、`pg_shadow`、`mysql.user`、`pg_read_file`、`LOAD_FILE`、`dblink`，也不能查询 `tbl_users`、`tbl_instances`、`tbl_db_accounts`、`tbl_client_pats`、`tbl_global_args`、`tbl_nacos_admin`、`tbl_oss_settings`。`SELECT` 正文里再出现 `INSERT`、`UPDATE`、`DELETE`、`MERGE`、`TRUNCATE`、`CREATE`、`DROP`、`ALTER`、`GRANT`、`COPY`、`INTO` 会被拒绝。`SHOW` 里出现 `INTO`、`OUTFILE`、`DUMPFILE` 会被拒绝。PostgreSQL、MySQL、TiDB 还会强制会话只读。
+允许的语句是 `SELECT`、`WITH`、`EXPLAIN`、`DESC`、`DESCRIBE`，以及 `SHOW TABLES`、`SHOW DATABASES`、`SHOW SCHEMAS`、`SHOW COLUMNS`、`SHOW FIELDS`、`SHOW CREATE TABLE`、`SHOW CREATE VIEW`、`SHOW INDEX`、`SHOW KEYS`。语句里不能出现 `pg_authid`、`pg_shadow`、`mysql.user`、`pg_read_file`、`LOAD_FILE`、`dblink`，也不能查询 `tbl_users`、`tbl_instances`、`tbl_db_accounts`、`tbl_client_pats`、`tbl_global_args`、`tbl_nacos_admin`、`tbl_oss_settings`。`SELECT` 正文里再出现 `INSERT`、`UPDATE`、`DELETE`、`MERGE`、`TRUNCATE`、`CREATE`、`DROP`、`ALTER`、`GRANT`、`COPY`、`INTO` 会被拒绝。`COPY`、`INTO OUTFILE`、`DUMPFILE`、`lo_export`、`lo_import` 和 StarRocks `EXPORT` 也会被拒绝。已配置脱敏列时，别名、表达式、`SELECT *` 或无法确认的选择列表会被拒绝，即使关掉了「启用脱敏」。PostgreSQL、MySQL、TiDB 和 StarRocks 会尝试把会话设成只读；StarRocks 不支持时，已经通过只读检查的语句仍可执行。
 
 目标库是 StarRocks 时，除下一句列出的语句外，其余 `SHOW` 都可以查询，包括 `SHOW SESSION VARIABLES`、`SHOW GLOBAL VARIABLES`、`SHOW STATS META`、`SHOW HISTOGRAM META`。`ADMIN SHOW` 也可以查询，例如 `ADMIN SHOW CONFIG`、`ADMIN SHOW REPLICA STATUS`。`ADMIN SET` 会改配置，仍然拒绝。其它引擎执行这些 StarRocks 语句会返回「仅 StarRocks 可以执行该 SHOW」。
 
@@ -89,12 +89,12 @@ curl -sS "$BASE/api/v1/query" \
 
 | 方法 | 路径 | 用途 |
 |------|------|------|
-| GET | `/api/v1/query/catalog` | 该用户已加入的每个租户里可见的库，含绑定域名 |
+| GET | `/api/v1/query/catalog` | 授权允许的已加入租户里可见的库，含绑定域名。授权未填可访问租户时仍是全部生效成员 |
 | GET | `/api/v1/databases/:id/tables` | 该库的表名 |
 | POST | `/api/v1/query` | 执行只读 SQL |
 | POST | `/api/v1/query/table-info` | 按 SQL 里的第一张表取字段 |
-| GET | `/api/v1/query/favorites`、`/history` | 该用户的收藏和历史 |
-| POST | `/api/v1/instances/:id/redis/execute` | Redis 只读命令 |
+| GET | `/api/v1/query/favorites`、`/history` | 该用户的收藏和历史。PAT 不返回 SQL 正文 |
+| POST | `/api/v1/instances/:id/redis/execute` | Redis 只读命令。PAT 不能执行 `KEYS` 等危险命令，也不能执行没有具体前缀的 `SCAN` |
 | GET | `/api/v1/instances/:id/kafka/topics` | Kafka 主题 |
 | GET | `/api/v1/instances/:id/kafka/topics/:topic/messages` | Kafka 消息 |
 
@@ -148,6 +148,8 @@ keeplus shell
 ```
 
 `SELECT` / `WITH` 仍须在语句末尾自带 `LIMIT`，命令不会改写 SQL。`--database` 可以是库名、id 或 `域名/库名`。库名只有一个时仍直接用库名。库名不唯一时改用 id 或 `域名/库名`。只写域名且该域名下有多个库时，命令列出库名。实例名不唯一时改用 id。`keeplus catalog` 多一列 `domains`。`keeplus shell` 里用 `\mode sql|redis|kafka` 切换，`\q` 退出。
+
+`keeplus redis` 只能执行只读命令。PAT 不能执行 `KEYS`，也不能执行 `FLUSHALL`、`CONFIG` 等同一份危险命令。`SCAN` 必须带具体前缀，例如 `SCAN 0 MATCH user: COUNT 100`；不写 `MATCH`、`MATCH *`、`MATCH ?*` 会被拒绝。`HKEYS` 和带前缀的 `SCAN` 仍可执行，`COUNT` 超过 1000 仍收成 1000。浏览器查询页的 `SCAN` 不按这条限制。
 
 登录成功后，在该项目窗口里用自然语言提问时，Cursor 和 Codex 都按写入的说明调用 `keeplus query` 执行只读 SQL，并把结果回答在对话里。
 

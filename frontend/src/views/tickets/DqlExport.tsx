@@ -23,7 +23,7 @@ import {
   type DomainSource,
 } from '../../utils/instanceSource'
 import DbTypeIcon from '../../components/DbTypeIcon'
-import { sourceSearchText } from '../../utils/keywordMatch'
+import { domainOptionSearch, domainSelectFilter } from '../../utils/keywordMatch'
 import { useTicketSubmitFreeze } from '../../hooks/useTicketSubmitFreeze'
 import { useWorkOrderDraft } from '../../hooks/useWorkOrderDraft'
 import { matchDqlMask, needPlainApprovers, showEncryptSwitch } from './dqlMask'
@@ -296,7 +296,7 @@ export default function DqlExport() {
     const opts = dataSourceOptions.map((i) => ({
       value: i.key,
       label: sourcePrimaryLabel(i),
-      search: sourceSearchText(i),
+      search: domainOptionSearch(i),
     }))
     if (selectedSourceKey && form.domain && !opts.some((o) => o.value === selectedSourceKey)) {
       opts.unshift({ value: selectedSourceKey, label: form.domain, search: form.domain })
@@ -734,6 +734,7 @@ export default function DqlExport() {
               showSearch
               allowClear
               optionFilterProp="search"
+              filterOption={domainSelectFilter}
               disabled={!form.env || !form.db_type}
               placeholder={!form.env ? '请先选择环境' : !form.db_type ? '请先选择数据库类型' : '请选择数据源（域名）'}
               value={selectedSourceKey}

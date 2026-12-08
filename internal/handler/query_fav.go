@@ -18,6 +18,11 @@ func (h *DatabaseHandler) ListQueryFavorites(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, gin.H{"message": err.Error()})
 		return
 	}
+	if middleware.IsPATAuth(c) {
+		for i := range list {
+			list[i].SQL = ""
+		}
+	}
 	c.JSON(http.StatusOK, gin.H{"data": list})
 }
 
@@ -123,6 +128,11 @@ func (h *DatabaseHandler) ListMyQueryHistory(c *gin.Context) {
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"message": err.Error()})
 		return
+	}
+	if middleware.IsPATAuth(c) {
+		for i := range list {
+			list[i].Statement = ""
+		}
 	}
 	c.JSON(http.StatusOK, gin.H{"data": list})
 }

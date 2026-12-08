@@ -153,6 +153,18 @@ func TestMissingPATSelectLimit(t *testing.T) {
 	if !strings.Contains(PATSelectLimitMessage(1, 2), "第 2 条") {
 		t.Fatal(PATSelectLimitMessage(1, 2))
 	}
+	if _, bad := PATNonZeroOffset([]string{"SELECT * FROM t LIMIT 10"}); bad {
+		t.Fatal("LIMIT without offset should pass")
+	}
+	if _, bad := PATNonZeroOffset([]string{"SELECT * FROM t LIMIT 10 OFFSET 0"}); bad {
+		t.Fatal("OFFSET 0 should pass")
+	}
+	if _, bad := PATNonZeroOffset([]string{"SELECT * FROM t LIMIT 10 OFFSET 5"}); !bad {
+		t.Fatal("non-zero OFFSET should be rejected")
+	}
+	if _, bad := PATNonZeroOffset([]string{"SELECT * FROM t LIMIT 20, 5"}); !bad {
+		t.Fatal("LIMIT offset, count should be rejected")
+	}
 }
 
 func TestRequireExportSQLLimit(t *testing.T) {

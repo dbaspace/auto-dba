@@ -16,6 +16,7 @@ import (
 	"github.com/gin-gonic/gin"
 	"golang.org/x/sync/errgroup"
 
+	"auto-dba/internal/colmask"
 	"auto-dba/internal/dbprobe"
 	kquery "auto-dba/internal/kafka"
 	"auto-dba/internal/middleware"
@@ -1500,6 +1501,19 @@ func (h *InstanceHandler) QueryKafkaTopicMessages(c *gin.Context) {
 	if list == nil {
 		list = []kquery.KafkaMessage{}
 	}
+	if middleware.IsPATAuth(c) {
+		cols := configuredMaskColumns(h.Store)
+		if colmask.TopicCarriesSensitiveName(topic, cols) {
+			for i := range list {
+				list[i].Value = ""
+			}
+		} else {
+			for i := range list {
+				list[i].Value = colmask.MaskJSONText(list[i].Value, cols)
+				list[i].Key = colmask.MaskJSONText(list[i].Key, cols)
+			}
+		}
+	}
 	c.JSON(http.StatusOK, gin.H{"data": list})
 }
 
@@ -1587,6 +1601,29 @@ func (h *InstanceHandler) ExecuteRedis(c *gin.Context) {
 	if cmd == "" {
 		cmd = strings.TrimSpace(req.SQLContent)
 	}
+	if middleware.IsPATAuth(c) {
+		rejectPAT := func(msg string) {
+			it := &store.QueryAudit{
+				Kind: "redis", Target: strings.TrimSpace(req.DBName), Statement: cmd,
+				Success: false, Message: msg,
+			}
+			fillInstanceAudit(it, inst)
+			recordQueryAudit(h.Store, c, it)
+			c.JSON(http.StatusBadRequest, gin.H{"message": msg})
+		}
+		if name, denied := redisquery.PATDangerDenied(cmd); denied {
+			rejectPAT(fmt.Sprintf("PAT 不允许执行危险命令: %s", name))
+			return
+		}
+		if redisquery.PATExportDenied(cmd) {
+			rejectPAT("PAT 不允许执行 COPY、DUMP、MIGRATE、RESTORE 或 BGSAVE")
+			return
+		}
+		if redisquery.PATFullScanDenied(cmd) {
+			rejectPAT("PAT 不允许执行没有具体前缀的 SCAN")
+			return
+		}
+	}
 	dbName := strings.TrimSpace(req.DBName)
 	ctx, cancel := context.WithTimeout(c.Request.Context(), 20*time.Second)
 	defer cancel()
@@ -1616,6 +1653,11 @@ func (h *InstanceHandler) ExecuteRedis(c *gin.Context) {
 	}
 	fillInstanceAudit(it, inst)
 	recordQueryAudit(h.Store, c, it)
+	if middleware.IsPATAuth(c) && res != nil {
+		cols := configuredMaskColumns(h.Store)
+		colmask.MaskTabular(res.Columns, res.Rows, cols)
+		res.Raw = colmask.MaskJSONText(res.Raw, cols)
+	}
 	c.JSON(http.StatusOK, res)
 }
 
@@ -2070,6 +2112,7 @@ func (h *DatabaseHandler) Update(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"message": "实例未登记，请先在配置中创建实例"})
 		return
 	}
+	it.Domains, it.Tags = store.AlignDatabaseDomainBinding(exist.Tags, it.Tags, it.Domains)
 	bound, err := store.ValidateDatabaseDomains(inst, it.Domains)
 	if err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"message": err.Error()})

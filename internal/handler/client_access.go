@@ -30,6 +30,7 @@ type createGrantReq struct {
 	Days             int    `json:"days"` // >0 时按天计算过期
 	QueryConcurrency int    `json:"query_concurrency"`
 	QueryTimeoutSec  int    `json:"query_timeout_sec"`
+	AllowedTenants   string `json:"allowed_tenant_ids"`
 }
 
 func (h *ClientAccessHandler) ListGrants(c *gin.Context) {
@@ -97,6 +98,7 @@ func (h *ClientAccessHandler) CreateGrant(c *gin.Context) {
 		SourceCIDRs:      sources,
 		QueryConcurrency: req.QueryConcurrency,
 		QueryTimeoutSec:  req.QueryTimeoutSec,
+		AllowedTenants:   req.AllowedTenants,
 	}
 	if err := h.Store.CreateClientAccessGrant(it); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"message": err.Error()})
@@ -110,9 +112,10 @@ func (h *ClientAccessHandler) UpdateGrantSources(c *gin.Context) {
 		return
 	}
 	var req struct {
-		SourceCIDRs      string `json:"source_cidrs"`
-		QueryConcurrency *int   `json:"query_concurrency"`
-		QueryTimeoutSec  *int   `json:"query_timeout_sec"`
+		SourceCIDRs      string  `json:"source_cidrs"`
+		QueryConcurrency *int    `json:"query_concurrency"`
+		QueryTimeoutSec  *int    `json:"query_timeout_sec"`
+		AllowedTenants   *string `json:"allowed_tenant_ids"`
 	}
 	if err := c.ShouldBindJSON(&req); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"message": err.Error()})
@@ -122,7 +125,7 @@ func (h *ClientAccessHandler) UpdateGrantSources(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"message": "查询配额和语句超时不能为负数"})
 		return
 	}
-	if err := h.Store.UpdateClientAccessGrantSettings(c.Param("id"), req.SourceCIDRs, req.QueryConcurrency, req.QueryTimeoutSec); err != nil {
+	if err := h.Store.UpdateClientAccessGrantSettings(c.Param("id"), req.SourceCIDRs, req.QueryConcurrency, req.QueryTimeoutSec, req.AllowedTenants); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"message": err.Error()})
 		return
 	}
@@ -184,10 +187,7 @@ func (h *ClientAccessHandler) CreateMyPAT(c *gin.Context) {
 	}
 	var req createPATReq
 	_ = c.ShouldBindJSON(&req)
-	expires := strings.TrimSpace(req.ExpiresAt)
-	if expires == "" && req.Days > 0 {
-		expires = time.Now().UTC().Add(time.Duration(req.Days) * 24 * time.Hour).Format(time.RFC3339)
-	}
+	expires := store.ClampNewPATExpiry(req.ExpiresAt, req.Days, time.Now().UTC())
 	raw, prefix, err := store.GenerateClientPATRaw()
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"message": err.Error()})

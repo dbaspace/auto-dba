@@ -40,6 +40,21 @@ func TestUserOnDQLReviewListIgnoresTenant(t *testing.T) {
 	}
 }
 
+func TestUserCanReviewDQLWithUsesGivenLists(t *testing.T) {
+	raw := `{"dba_assigned_to":"dba1","security_assigned_to":"sec1","dql_approval_phase":"dba"}`
+	it := &Issue{IssueType: IssueTypeDQL, Status: StatusPending, NeedRollback: raw, AssignedTo: "dba1"}
+	if !UserCanReviewDQLWith(it, "dingyi", []string{"DingYi"}, []string{"sec1"}) {
+		t.Fatal("dba list member should pass without another lookup")
+	}
+	if UserCanReviewDQLWith(it, "other", []string{"DingYi"}, []string{"sec1"}) {
+		t.Fatal("name outside the list should fail")
+	}
+	it.Status = StatusCanceled
+	if UserCanReviewDQLWith(it, "dingyi", []string{"DingYi"}, []string{"sec1"}) {
+		t.Fatal("closed ticket should fail")
+	}
+}
+
 func TestParseDQLApproverNames(t *testing.T) {
 	got := parseDQLApproverNames(`["dingyi","wangxiaotai","dingyi"]`)
 	if len(got) != 2 || got[0] != "dingyi" || got[1] != "wangxiaotai" {

@@ -14,7 +14,7 @@ import {
   type AccessDomainRow,
   type DomainSource,
 } from '../../utils/instanceSource'
-import { sourceSearchText } from '../../utils/keywordMatch'
+import { domainOptionSearch, domainSelectFilter } from '../../utils/keywordMatch'
 import {
   envCodeForSource,
   filterAccessDomainsByGroup,
@@ -444,10 +444,11 @@ export default function CreateDb() {
                   resetCheck()
                 }}
                 optionFilterProp="search"
+                filterOption={domainSelectFilter}
                 options={dataSourceOptions.map((s) => ({
                   value: s.key,
                   label: sourcePrimaryLabel(s),
-                  search: sourceSearchText(s),
+                  search: domainOptionSearch(s),
                 }))}
                 optionRender={(opt) => {
                   const s = dataSourceOptions.find((x) => x.key === opt.value)

@@ -305,6 +305,21 @@ func (d *DB) ensureBusinessTenantIDColumns() error {
 	if issueTables == 0 {
 		return nil
 	}
+	return d.ensureIssueTenantCreatedIndex()
+}
+
+// ensureIssueTenantCreatedIndex 工单列表按租户和创建时间取最近一页。
+func (d *DB) ensureIssueTenantCreatedIndex() error {
+	var n int
+	if err := d.db.QueryRow(`
+		SELECT COUNT(1) FROM information_schema.tables
+		WHERE table_schema = 'public' AND table_name = 'tbl_issues'
+	`).Scan(&n); err != nil {
+		return err
+	}
+	if n == 0 {
+		return nil
+	}
 	return d.ensureIndexIfMissing("idx_issues_tenant_created",
 		`CREATE INDEX IF NOT EXISTS idx_issues_tenant_created ON tbl_issues(tenant_id, created_at DESC)`)
 }

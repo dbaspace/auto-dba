@@ -32,11 +32,16 @@ func (h *DatabaseHandler) QueryCatalog(c *gin.Context) {
 	var insts []store.QueryCatalogInstance
 	var err error
 	if middleware.IsPATAuth(c) {
-		dbs, insts, err = h.Store.ListQueryCatalogForMember(
+		ids, terr := h.patVisibleTenantIDs(c)
+		if terr != nil {
+			c.JSON(http.StatusInternalServerError, gin.H{"message": terr.Error()})
+			return
+		}
+		dbs, insts, err = h.Store.ListQueryCatalogForTenants(
+			ids,
 			middleware.UserID(c),
 			middleware.Username(c),
 			middleware.Role(c),
-			middleware.TenantID(c),
 		)
 	} else {
 		dbs, insts, err = h.Store.ListQueryCatalog(

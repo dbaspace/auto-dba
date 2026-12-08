@@ -29,6 +29,7 @@ const (
 	CtxClientType    = "client_type" // mcp | cli | local_ai | browser | machine
 	CtxGrantID       = "grant_id"
 	CtxPATScopes     = "pat_scopes"
+	CtxPATDataTenant = "pat_data_tenant" // PAT 放行该库的成员租户，查询审计用它而不是授权租户
 	HeaderTenantID   = "X-Tenant-Id"
 	HeaderClientType = "X-Client-Type"
 )

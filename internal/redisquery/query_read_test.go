@@ -59,6 +59,68 @@ func TestExecuteRejectsKeysBeforeDial(t *testing.T) {
 	}
 }
 
+func TestPATDangerDenied(t *testing.T) {
+	denied := []struct {
+		line string
+		name string
+	}{
+		{"KEYS *", "KEYS"},
+		{"keys prefix*", "KEYS"},
+		{"CONFIG GET maxmemory", "CONFIG"},
+		{"FLUSHALL", "FLUSHALL"},
+		{"BGSAVE", "BGSAVE"},
+	}
+	for _, tc := range denied {
+		name, ok := PATDangerDenied(tc.line)
+		if !ok || name != tc.name {
+			t.Errorf("%q: got %q %v", tc.line, name, ok)
+		}
+	}
+	allowed := []string{"GET k", "HKEYS h", "SCAN 0 MATCH user: COUNT 100", "SET k v"}
+	for _, line := range allowed {
+		if name, ok := PATDangerDenied(line); ok {
+			t.Errorf("%q denied as %s", line, name)
+		}
+	}
+}
+
+func TestPATFullScanDenied(t *testing.T) {
+	denied := []string{
+		"SCAN 0",
+		"SCAN 0 COUNT 100",
+		"SCAN 0 MATCH *",
+		"SCAN 0 MATCH * COUNT 100",
+		"SCAN 0 MATCH ?* COUNT 10",
+		"SCAN 0 MATCH *user*",
+		`SCAN 0 MATCH ""`,
+		"scan 0 match user: MATCH *",
+	}
+	for _, line := range denied {
+		if !PATFullScanDenied(line) {
+			t.Errorf("want deny %q", line)
+		}
+	}
+	allowed := []string{
+		"SCAN 0 MATCH user: COUNT 100",
+		"SCAN 0 MATCH user:* COUNT 100",
+		"SCAN 0 MATCH a* COUNT 100",
+		"SCAN 0 COUNT 100 MATCH user:",
+		"HKEYS h",
+		"HSCAN h 0 COUNT 100",
+		"SSCAN s 0 MATCH *",
+		"GET k",
+		"KEYS *",
+	}
+	for _, line := range allowed {
+		if PATFullScanDenied(line) {
+			t.Errorf("want allow %q", line)
+		}
+	}
+	if err := CheckQueryCommand("SCAN 0 MATCH * COUNT 100"); err != nil {
+		t.Fatalf("browser scan: %v", err)
+	}
+}
+
 func TestCapScanCount(t *testing.T) {
 	got := capScanCount([]string{"HSCAN", "h", "0", "COUNT", "5000", "MATCH", "a*"})
 	if got[4] != "1000" {

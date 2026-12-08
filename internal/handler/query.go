@@ -10,6 +10,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 
+	"auto-dba/internal/colmask"
 	"auto-dba/internal/dbprobe"
 	"auto-dba/internal/middleware"
 	"auto-dba/internal/secret"
@@ -103,12 +104,12 @@ func (h *DatabaseHandler) lookupTenantQueryDatabase(c *gin.Context, id, tenantID
 // lookupPATQueryDatabase 在该用户每个生效租户里查找同一条可见性规则。
 // 浏览器查询仍走 lookupTenantQueryDatabase，只看当前租户。
 func (h *DatabaseHandler) lookupPATQueryDatabase(c *gin.Context, id string) (*store.Database, string, error) {
-	tenants, err := h.Store.ListUserTenants(middleware.UserID(c))
+	ids, err := h.patVisibleTenantIDs(c)
 	if err != nil {
 		return nil, "", err
 	}
 	var denied error
-	for _, tid := range store.MemberTenantIDs(tenants, middleware.TenantID(c)) {
+	for _, tid := range ids {
 		rec, err := h.Store.GetDatabaseVisible(id, tid, middleware.UserID(c))
 		if err != nil {
 			return nil, "", err
@@ -117,6 +118,7 @@ func (h *DatabaseHandler) lookupPATQueryDatabase(c *gin.Context, id string) (*st
 			continue
 		}
 		if h.queryDatabaseAllowed(c, rec, tid) {
+			c.Set(middleware.CtxPATDataTenant, tid)
 			return rec, tid, nil
 		}
 		denied = errQueryForbidden
@@ -125,6 +127,20 @@ func (h *DatabaseHandler) lookupPATQueryDatabase(c *gin.Context, id string) (*st
 		return nil, "", denied
 	}
 	return nil, "", nil
+}
+
+// patVisibleTenantIDs 是该用户生效成员租户。授权填了可访问租户时只留这些；没填则全部。
+func (h *DatabaseHandler) patVisibleTenantIDs(c *gin.Context) ([]string, error) {
+	tenants, err := h.Store.ListUserTenants(middleware.UserID(c))
+	if err != nil {
+		return nil, err
+	}
+	ids := store.MemberTenantIDs(tenants, middleware.TenantID(c))
+	grant, err := h.Store.ActiveClientAccessGrantForUser(middleware.UserID(c))
+	if err != nil {
+		return nil, err
+	}
+	return store.FilterAllowedTenants(ids, grant.AllowedTenantIDs()), nil
 }
 
 func (h *DatabaseHandler) queryDatabaseAllowed(c *gin.Context, rec *store.Database, tenantID string) bool {
@@ -266,6 +282,20 @@ func (h *DatabaseHandler) Query(c *gin.Context) {
 			c.JSON(http.StatusBadRequest, gin.H{"message": msg})
 			return
 		}
+		if idx, bad := dbprobe.PATNonZeroOffset(stmts); bad {
+			msg := dbprobe.PATOffsetMessage(idx, len(stmts))
+			h.auditSubmittedQuery(c, req.SQL, strings.TrimSpace(req.DatabaseID), msg, nil, false, 0, 0, reqID)
+			c.JSON(http.StatusBadRequest, gin.H{"message": msg})
+			return
+		}
+		if idx, msg, blocked := colmask.PATSensitiveBlocked(stmts, configuredMaskColumns(h.Store)); blocked {
+			if len(stmts) > 1 {
+				msg = fmt.Sprintf("第 %d 条 SQL：%s", idx+1, msg)
+			}
+			h.auditSubmittedQuery(c, req.SQL, strings.TrimSpace(req.DatabaseID), msg, nil, false, 0, 0, reqID)
+			c.JSON(http.StatusBadRequest, gin.H{"message": msg})
+			return
+		}
 	}
 	rec, inst, password, err := h.resolveVisibleDB(c, strings.TrimSpace(req.DatabaseID))
 	if err != nil {
@@ -289,6 +319,12 @@ func (h *DatabaseHandler) Query(c *gin.Context) {
 	if h.Store != nil {
 		defLimit = h.Store.QueryDefaultLimit()
 		maxLimit = h.Store.QueryMaxLimit()
+	}
+	if middleware.IsPATAuth(c) && h.Store != nil {
+		maxLimit = h.Store.PATQueryMaxLimit()
+		if defLimit > maxLimit {
+			defLimit = maxLimit
+		}
 	}
 	qctx := c.Request.Context()
 	wait := 25 * time.Second

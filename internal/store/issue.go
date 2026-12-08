@@ -11,6 +11,12 @@ import (
 	"github.com/google/uuid"
 )
 
+// issueKeywordSQL 工单关键词：单号、库名、申请原因保持原有大小写敏感匹配，SQL 正文不区分大小写。
+func issueKeywordSQL(prefix string) string {
+	p := prefix
+	return `(` + p + `ticket_no LIKE ? OR ` + p + `db_name LIKE ? OR ` + p + `description LIKE ? OR ` + p + `sql_content ILIKE ?)`
+}
+
 func ValidIssueType(t string) bool {
 	switch t {
 	case IssueTypeDDL, IssueTypeDML, IssueTypeDCL, IssueTypeDQL, IssueTypeKafka,
@@ -131,8 +137,8 @@ func (d *DB) ListIssuesInTenant(tenantID, issueType, status, q, viewer string, v
 	}
 	if q != "" {
 		like := "%" + q + "%"
-		query += ` AND (ticket_no LIKE ? OR db_name LIKE ? OR description LIKE ?)`
-		args = append(args, like, like, like)
+		query += ` AND ` + issueKeywordSQL("")
+		args = append(args, like, like, like, like)
 	}
 	if !viewAll && viewer != "" {
 		query += ` AND (submitter=? OR assigned_to=?)`
@@ -175,6 +181,12 @@ type issueSummaryFilter struct {
 	Assignee             string
 	ExcludeCDC           bool
 	ExcludeResourceApply bool
+	// CrossTenantAssignee 在已限定租户时，再并上指派给该用户的其它租户工单。
+	CrossTenantAssignee string
+	// RunningProgressOnly 非执行中的行不读取 exec_progress。
+	RunningProgressOnly bool
+	Limit               int
+	Offset              int
 }
 
 // ListIssueSummariesInTenant 工单列表用，不含 SQL 正文。环境、库类型来自关联实例。
@@ -203,15 +215,95 @@ func (d *DB) ListIssueSummariesAssignedToAcrossTenants(assignee, issueType, stat
 	})
 }
 
+// ListMemberIssueSummaries 当前成员租户的工单列表，按页返回。
+// 同时带上指派给 viewer 的其它租户工单。不读非执行中的进度。
+func (d *DB) ListMemberIssueSummaries(tenantID, issueType, status, q, viewer string, viewAll bool, limit, offset int) ([]Issue, int, error) {
+	if limit <= 0 {
+		limit = 20
+	}
+	if offset < 0 {
+		offset = 0
+	}
+	return d.listIssueSummariesCounted(issueSummaryFilter{
+		TenantID: tenantID, IssueType: issueType, Status: status, Q: q, Viewer: viewer, ViewAll: viewAll,
+		ExcludeCDC: true, CrossTenantAssignee: viewer, RunningProgressOnly: true,
+		Limit: limit, Offset: offset,
+	}, true)
+}
+
 func (d *DB) listIssueSummaries(f issueSummaryFilter) ([]Issue, error) {
-	query := `SELECT i.id, i.ticket_no, i.issue_type, i.instance_id, COALESCE(i.domain,''), i.database_id, i.db_name, i.description, i.status, i.submitter, i.assigned_to, i.reject_reason, i.need_rollback, i.scheduled_at, i.created_at, i.updated_at, COALESCE(i.tenant_id,''), COALESCE(i.exec_progress,''), COALESCE(inst.idc,''), COALESCE(inst.db_type,'')
-		FROM tbl_issues i LEFT JOIN tbl_instances inst ON inst.id = i.instance_id WHERE 1=1`
+	items, _, err := d.listIssueSummariesCounted(f, false)
+	return items, err
+}
+
+func (d *DB) listIssueSummariesCounted(f issueSummaryFilter, withTotal bool) ([]Issue, int, error) {
+	from, args := d.issueSummaryFrom(f)
+	total := 0
+	if withTotal {
+		if err := d.QueryRow(`SELECT COUNT(1) `+from, args...).Scan(&total); err != nil {
+			return nil, 0, err
+		}
+	}
+	progressExpr := `COALESCE(i.exec_progress,'')`
+	if f.RunningProgressOnly {
+		progressExpr = `CASE WHEN i.status='running' THEN COALESCE(i.exec_progress,'') ELSE '' END`
+	}
+	query := `SELECT i.id, i.ticket_no, i.issue_type, i.instance_id, COALESCE(i.domain,''), i.database_id, i.db_name, i.description, i.status, i.submitter, i.assigned_to, i.reject_reason, i.need_rollback, i.scheduled_at, i.created_at, i.updated_at, COALESCE(i.tenant_id,''), ` + progressExpr + `, COALESCE(inst.idc,''), COALESCE(inst.db_type,'') ` + from + ` ORDER BY i.created_at DESC`
+	qargs := append([]any{}, args...)
+	if f.Limit > 0 {
+		query += ` LIMIT ? OFFSET ?`
+		qargs = append(qargs, f.Limit, f.Offset)
+	}
+	rows, err := d.Query(query, qargs...)
+	if err != nil {
+		return nil, 0, err
+	}
+	defer rows.Close()
+	var out []Issue
+	for rows.Next() {
+		var it Issue
+		var tid string
+		var prog sql.NullString
+		if err := rows.Scan(
+			&it.ID, &it.TicketNo, &it.IssueType, &it.InstanceID, &it.Domain, &it.DatabaseID, &it.DBName, &it.Description,
+			&it.Status, &it.Submitter, &it.AssignedTo, &it.RejectReason, &it.NeedRollback, &it.ScheduledAt, &it.CreatedAt, &it.UpdatedAt, &tid, &prog,
+			&it.Env, &it.DBType,
+		); err != nil {
+			return nil, 0, err
+		}
+		it.TenantID = strings.TrimSpace(tid)
+		it.Env = strings.TrimSpace(it.Env)
+		it.DBType = strings.TrimSpace(it.DBType)
+		it.Type = it.IssueType
+		it.ExecProgressRaw = prog.String
+		it.ExecProgress = ParseExecProgress(prog.String)
+		out = append(out, it)
+	}
+	if out == nil {
+		out = []Issue{}
+	}
+	return out, total, rows.Err()
+}
+
+func (d *DB) issueSummaryFrom(f issueSummaryFilter) (string, []any) {
+	query := `FROM tbl_issues i LEFT JOIN tbl_instances inst ON inst.id = i.instance_id WHERE 1=1`
 	var args []any
 	if assignee := strings.TrimSpace(f.Assignee); assignee != "" {
 		query += ` AND LOWER(i.assigned_to)=LOWER(?)`
 		args = append(args, assignee)
 	}
-	if tid := strings.TrimSpace(f.TenantID); tid != "" {
+	tid := strings.TrimSpace(f.TenantID)
+	cross := strings.TrimSpace(f.CrossTenantAssignee)
+	if tid != "" && cross != "" {
+		viewer := strings.TrimSpace(f.Viewer)
+		if !f.ViewAll && viewer != "" && strings.TrimSpace(f.Assignee) == "" {
+			query += ` AND ((i.tenant_id=? AND (i.submitter=? OR i.assigned_to=?)) OR (LOWER(i.assigned_to)=LOWER(?) AND i.tenant_id<>?))`
+			args = append(args, tid, viewer, viewer, cross, tid)
+		} else {
+			query += ` AND (i.tenant_id=? OR LOWER(i.assigned_to)=LOWER(?))`
+			args = append(args, tid, cross)
+		}
+	} else if tid != "" {
 		query += ` AND i.tenant_id=?`
 		args = append(args, tid)
 	}
@@ -231,43 +323,14 @@ func (d *DB) listIssueSummaries(f issueSummaryFilter) ([]Issue, error) {
 	}
 	if q := strings.TrimSpace(f.Q); q != "" {
 		like := "%" + q + "%"
-		query += ` AND (i.ticket_no LIKE ? OR i.db_name LIKE ? OR i.description LIKE ?)`
-		args = append(args, like, like, like)
+		query += ` AND ` + issueKeywordSQL("i.")
+		args = append(args, like, like, like, like)
 	}
-	if !f.ViewAll && strings.TrimSpace(f.Viewer) != "" && strings.TrimSpace(f.Assignee) == "" {
+	if cross == "" && !f.ViewAll && strings.TrimSpace(f.Viewer) != "" && strings.TrimSpace(f.Assignee) == "" {
 		query += ` AND (i.submitter=? OR i.assigned_to=?)`
 		args = append(args, f.Viewer, f.Viewer)
 	}
-	query += ` ORDER BY i.created_at DESC`
-	rows, err := d.Query(query, args...)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var out []Issue
-	for rows.Next() {
-		var it Issue
-		var tid string
-		var prog sql.NullString
-		if err := rows.Scan(
-			&it.ID, &it.TicketNo, &it.IssueType, &it.InstanceID, &it.Domain, &it.DatabaseID, &it.DBName, &it.Description,
-			&it.Status, &it.Submitter, &it.AssignedTo, &it.RejectReason, &it.NeedRollback, &it.ScheduledAt, &it.CreatedAt, &it.UpdatedAt, &tid, &prog,
-			&it.Env, &it.DBType,
-		); err != nil {
-			return nil, err
-		}
-		it.TenantID = strings.TrimSpace(tid)
-		it.Env = strings.TrimSpace(it.Env)
-		it.DBType = strings.TrimSpace(it.DBType)
-		it.Type = it.IssueType
-		it.ExecProgressRaw = prog.String
-		it.ExecProgress = ParseExecProgress(prog.String)
-		out = append(out, it)
-	}
-	if out == nil {
-		out = []Issue{}
-	}
-	return out, rows.Err()
+	return query, args
 }
 
 // ListIssueSQLPrefixes 只取仍缺展示字段的工单正文前 4096 个字符。
@@ -351,8 +414,8 @@ func (d *DB) listIssuesAssignedToAcrossTenants(assignee, issueType, status, q st
 	}
 	if q != "" {
 		like := "%" + q + "%"
-		query += ` AND (ticket_no LIKE ? OR db_name LIKE ? OR description LIKE ?)`
-		args = append(args, like, like, like)
+		query += ` AND ` + issueKeywordSQL("")
+		args = append(args, like, like, like, like)
 	}
 	query += ` ORDER BY created_at DESC`
 	rows, err := d.Query(query, args...)

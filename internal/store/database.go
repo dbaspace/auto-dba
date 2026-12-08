@@ -40,6 +40,102 @@ func validateDatabaseQueryTimeout(sec int) error {
 	return nil
 }
 
+// tagDomainValues 取出标签里的 domain= 值，忽略空值，大小写不同视为同一个。
+func tagDomainValues(tags []string) []string {
+	seen := map[string]struct{}{}
+	out := make([]string, 0)
+	for _, raw := range tags {
+		t := strings.TrimSpace(raw)
+		i := strings.Index(t, "=")
+		if i <= 0 {
+			continue
+		}
+		if !strings.EqualFold(strings.TrimSpace(t[:i]), "domain") {
+			continue
+		}
+		v := strings.TrimSpace(t[i+1:])
+		if v == "" {
+			continue
+		}
+		key := strings.ToLower(v)
+		if _, ok := seen[key]; ok {
+			continue
+		}
+		seen[key] = struct{}{}
+		out = append(out, v)
+	}
+	return out
+}
+
+func sameDomainSet(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	seen := map[string]struct{}{}
+	for _, s := range a {
+		seen[strings.ToLower(strings.TrimSpace(s))] = struct{}{}
+	}
+	for _, s := range b {
+		if _, ok := seen[strings.ToLower(strings.TrimSpace(s))]; !ok {
+			return false
+		}
+	}
+	return true
+}
+
+// AlignDatabaseDomainBinding 让标签 domain= 和 domains 落库后仍是同一组地址。
+// 标签里的 domain= 变了：从 domains 去掉被换掉的旧地址，再写入新的 domain=。
+// 标签里的 domain= 没变：把 domain= 改写成当前 domains，其它标签不动。
+func AlignDatabaseDomainBinding(oldTags, newTags, domains []string) (outDomains, outTags []string) {
+	prev := tagDomainValues(oldTags)
+	next := tagDomainValues(newTags)
+	if sameDomainSet(prev, next) {
+		return uniqueTrimmed(domains), rewriteDomainTags(newTags, domains)
+	}
+	drop := map[string]struct{}{}
+	keep := map[string]struct{}{}
+	for _, d := range next {
+		keep[strings.ToLower(d)] = struct{}{}
+	}
+	for _, d := range prev {
+		if _, ok := keep[strings.ToLower(d)]; !ok {
+			drop[strings.ToLower(d)] = struct{}{}
+		}
+	}
+	kept := make([]string, 0, len(domains)+len(next))
+	for _, d := range domains {
+		d = strings.TrimSpace(d)
+		if d == "" {
+			continue
+		}
+		if _, ok := drop[strings.ToLower(d)]; ok {
+			continue
+		}
+		kept = append(kept, d)
+	}
+	kept = append(kept, next...)
+	return uniqueTrimmed(kept), uniqueTrimmed(newTags)
+}
+
+func rewriteDomainTags(tags, domains []string) []string {
+	out := make([]string, 0, len(tags)+len(domains))
+	for _, raw := range tags {
+		t := strings.TrimSpace(raw)
+		if t == "" {
+			continue
+		}
+		i := strings.Index(t, "=")
+		if i > 0 && strings.EqualFold(strings.TrimSpace(t[:i]), "domain") {
+			continue
+		}
+		out = append(out, t)
+	}
+	for _, d := range uniqueTrimmed(domains) {
+		out = append(out, "domain="+d)
+	}
+	return uniqueTrimmed(out)
+}
+
 func normalizeDatabase(it *Database) {
 	if it.Approvers == nil {
 		it.Approvers = []string{}

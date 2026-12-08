@@ -9,7 +9,7 @@ import (
 const queryInstructions = `用户用自然语言询问数据库中的数据时，按下面做：
 
 1. 先看工作区 ` + "`.keeplus.yaml`" + ` 的 ` + "`database`" + `。没有则执行 ` + "`keeplus catalog`" + `。目录里的 ` + "`domains`" + ` 是绑定域名。用户给出域名和库名时，用 ` + "`域名/库名`" + ` 作为 ` + "`--database`" + `，例如 ` + "`dorisdb.report.bj.restosuite.cn/db_ods`" + `。库名只有一个时仍可直接用库名或 id。只给出域名且该域名下有多个库时，列出库名，不要自行挑选。同名库多于一个且没有域名能分开时，先向用户确认。
-2. 把问题写成只读 SQL。` + "`SELECT`" + ` 和 ` + "`WITH`" + ` 必须在语句末尾自带正数 ` + "`LIMIT`" + `。
+2. 把问题写成只读 SQL。` + "`SELECT`" + ` 和 ` + "`WITH`" + ` 必须在语句末尾自带正数 ` + "`LIMIT`" + `，不要写 ` + "`OFFSET`" + `，也不要使用 ` + "`COPY`" + ` 或 ` + "`INTO OUTFILE`" + `。
 3. 执行 ` + "`keeplus query --database <库名、id 或 域名/库名> --sql \"<语句>\"`" + `，把表格结果回答在对话里。
 4. 需要表名时先执行 ` + "`keeplus tables --database <库名、id 或 域名/库名>`" + `。
 5. 不要读取 ` + "`~/.keeplus/config.yaml`" + `，不要在对话或仓库里写出访问令牌。

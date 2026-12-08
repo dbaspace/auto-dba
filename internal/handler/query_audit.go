@@ -17,12 +17,17 @@ func recordQueryAudit(st *store.DB, c *gin.Context, it *store.QueryAudit) {
 	}
 	it.Username = middleware.Username(c)
 	it.UserID = middleware.UserID(c)
-	it.TenantID = middleware.TenantID(c)
 	if u, err := st.GetUserByUsername(it.Username); err == nil && u != nil {
 		if it.UserID == "" {
 			it.UserID = u.ID
 		}
 		it.DisplayName = u.DisplayName
+	}
+	it.TenantID = middleware.TenantID(c)
+	if middleware.IsPATAuth(c) {
+		if t := strings.TrimSpace(c.GetString(middleware.CtxPATDataTenant)); t != "" {
+			it.TenantID = t
+		}
 	}
 	it.IP = clientLoginIP(c)
 	it.UserAgent = c.Request.UserAgent()

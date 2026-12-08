@@ -32,11 +32,13 @@ const ArgTicketDDLConstraintCheckEnabled = "ticket_ddl_constraint_check_enabled"
 const ArgTicketDMLLockTimeoutSeconds = "ticket_dml_lock_timeout_seconds"
 const ArgQueryDefaultLimit = "query_default_limit"
 const ArgQueryMaxLimit = "query_max_limit"
+const ArgPATQueryMaxLimit = "pat_query_max_limit"
 const ArgSlotMonitorCollectIntervalSec = "slot_monitor_collect_interval_sec"
 
 const (
 	defaultQueryDefaultLimit = 1000
 	defaultQueryMaxLimit     = 10000
+	defaultPATQueryMaxLimit  = 500
 	queryLimitSanityMax      = 100000
 )
 
@@ -232,6 +234,18 @@ func (d *DB) QueryDefaultLimit() int {
 	}
 	if n > max {
 		n = max
+	}
+	return n
+}
+
+// PATQueryMaxLimit 是 PAT 单次查询行数硬顶，默认 500。不改变浏览器的 QueryMaxLimit。
+func (d *DB) PATQueryMaxLimit() int {
+	n := d.intArg(ArgPATQueryMaxLimit, defaultPATQueryMaxLimit)
+	if n < 1 {
+		n = defaultPATQueryMaxLimit
+	}
+	if n > queryLimitSanityMax {
+		n = queryLimitSanityMax
 	}
 	return n
 }

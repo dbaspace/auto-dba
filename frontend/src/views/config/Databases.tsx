@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react'
+import React, { useEffect, useMemo, useRef, useState } from 'react'
 import { Alert, Button, Checkbox, Dropdown, Input, InputNumber, Modal, Pagination, Popover, Radio, Select, Space, Tabs, Tag, message } from 'antd'
 import { SettingOutlined } from '@ant-design/icons'
 import type { ColumnsType } from 'antd/es/table'
@@ -255,6 +255,8 @@ export default function Databases() {
   const [showSystemDb, setShowSystemDb] = useState(false)
   const [dbSearch, setDbSearch] = useState('')
   const [userOptions, setUserOptions] = useState<string[]>(['admin'])
+  const [aclLoading, setAclLoading] = useState(false)
+  const aclReq = useRef(0)
   const [roles, setRoles] = useState<RoleRow[]>([])
   const [usedTags, setUsedTags] = useState<string[]>([])
   const [saving, setSaving] = useState(false)
@@ -587,29 +589,15 @@ export default function Databases() {
 
   async function open(row?: DatabaseRow) {
     setDbSearch('')
+    const req = ++aclReq.current
     if (row) {
       const inst = instances.find((i) => i.id === row.instance_id)
       const tid = row.tenant_id || inst?.tenant_id || currentTenantId
-      let members: string[] = []
-      try {
-        const { data } = await api.get('/tenant-acl-options', aclParams(tid))
-        applyAclOptions(data.data || {})
-        members = ((data.data || {}).users || []).map((u: any) => u.username || u.name).filter(Boolean)
-      } catch {
-        members = []
-      }
-      const ap = filterNamesByMembers(row.approvers, members)
-      const au = filterNamesByMembers(row.access_users, members)
-      const dropped = [...new Set([...ap.dropped, ...au.dropped])]
-      if (dropped.length) {
-        message.warning(`已忽略非本租户成员：${dropped.join('、')}（保存后从名单去掉；设置其它人会追加到现有合法审核人）`)
-      }
-      void loadTemplates(tid)
       setForm({
         ...emptyMeta(),
         ...row,
-        approvers: ap.kept,
-        access_users: au.kept,
+        approvers: [...(row.approvers || [])],
+        access_users: [...(row.access_users || [])],
         role_ids: [...(row.role_ids || [])],
         tags: [...(row.tags || [])],
         domains: [...(row.domains || [])],
@@ -617,16 +605,46 @@ export default function Databases() {
       })
       setLiveDbs([])
       setLiveHint('')
-    } else {
-      setForm({
-        instance_id: '',
-        db_names: [],
-        approvers: defaultApprovers(),
-        ...emptyMeta(),
-      })
-      void loadAclOptions(currentTenantId)
-      loadLiveDbs()
+      setVisible(true)
+      setAclLoading(true)
+      void loadTemplates(tid)
+      try {
+        const { data } = await api.get('/tenant-acl-options', aclParams(tid))
+        if (aclReq.current !== req) return
+        applyAclOptions(data.data || {})
+        const members = ((data.data || {}).users || []).map((u: any) => u.username || u.name).filter(Boolean)
+        const ap = filterNamesByMembers(row.approvers, members)
+        const au = filterNamesByMembers(row.access_users, members)
+        const dropped = [...new Set([...ap.dropped, ...au.dropped])]
+        if (dropped.length) {
+          message.warning(`已忽略非本租户成员：${dropped.join('、')}（保存后从名单去掉；设置其它人会追加到现有合法审核人）`)
+        }
+        setForm((f) => (f.id === row.id ? { ...f, approvers: ap.kept, access_users: au.kept } : f))
+      } catch {
+        if (aclReq.current !== req) return
+        const ap = filterNamesByMembers(row.approvers, [])
+        const au = filterNamesByMembers(row.access_users, [])
+        const dropped = [...new Set([...ap.dropped, ...au.dropped])]
+        if (dropped.length) {
+          message.warning(`已忽略非本租户成员：${dropped.join('、')}（保存后从名单去掉；设置其它人会追加到现有合法审核人）`)
+        }
+        setUserOptions([])
+        setRoles([])
+        setForm((f) => (f.id === row.id ? { ...f, approvers: ap.kept, access_users: au.kept } : f))
+      } finally {
+        if (aclReq.current === req) setAclLoading(false)
+      }
+      return
     }
+    setAclLoading(false)
+    setForm({
+      instance_id: '',
+      db_names: [],
+      approvers: defaultApprovers(),
+      ...emptyMeta(),
+    })
+    void loadAclOptions(currentTenantId)
+    loadLiveDbs()
     setVisible(true)
   }
 
@@ -1913,6 +1931,7 @@ export default function Databases() {
                 <label>可访问用户</label>
                 <Select
                   mode="multiple"
+                  loading={aclLoading}
                   value={form.access_users || []}
                   showSearch
                   maxTagCount="responsive"
@@ -1927,6 +1946,7 @@ export default function Databases() {
                 <label>绑定角色</label>
                 <Select
                   mode="multiple"
+                  loading={aclLoading}
                   value={form.role_ids || []}
                   showSearch
                   maxTagCount="responsive"
@@ -1958,6 +1978,7 @@ export default function Databases() {
             <div className="fi-body">
               <Select
                 mode="multiple"
+                loading={aclLoading}
                 value={form.approvers || []}
                 showSearch
                 maxTagCount="responsive"

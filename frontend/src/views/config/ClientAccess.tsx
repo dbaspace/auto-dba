@@ -20,6 +20,7 @@ interface GrantRow {
   source_cidrs?: string
   query_concurrency?: number
   query_timeout_sec?: number
+  allowed_tenant_ids?: string
   created_at?: string
 }
 
@@ -60,8 +61,10 @@ function GrantsPanel() {
   const [formSources, setFormSources] = useState('')
   const [formConcurrency, setFormConcurrency] = useState<number | null>(0)
   const [formTimeout, setFormTimeout] = useState<number | null>(0)
+  const [formTenants, setFormTenants] = useState('')
   const [editID, setEditID] = useState('')
   const [editSources, setEditSources] = useState('')
+  const [editTenants, setEditTenants] = useState('')
   const [editConcurrency, setEditConcurrency] = useState<number | null>(0)
   const [editTimeout, setEditTimeout] = useState<number | null>(0)
   const [userOptionsLoading, setUserOptionsLoading] = useState(false)
@@ -130,6 +133,7 @@ function GrantsPanel() {
     setFormRemark('')
     setFormDays(90)
     setFormSources('')
+    setFormTenants('')
     setFormConcurrency(0)
     setFormTimeout(0)
     setOpen(true)
@@ -155,6 +159,7 @@ function GrantsPanel() {
         source_cidrs: formSources.trim(),
         query_concurrency: formConcurrency || 0,
         query_timeout_sec: formTimeout || 0,
+        allowed_tenant_ids: formTenants.trim(),
       })
       message.success('已开通授权，请对方登录后在「我的访问令牌」中自行签发')
       setOpen(false)
@@ -178,6 +183,7 @@ function GrantsPanel() {
         source_cidrs: editSources.trim(),
         query_concurrency: editConcurrency || 0,
         query_timeout_sec: editTimeout || 0,
+        allowed_tenant_ids: editTenants.trim(),
       })
       message.success('已更新授权')
       setEditID('')
@@ -292,6 +298,7 @@ function GrantsPanel() {
                       setEditSources(r.source_cidrs || '')
                       setEditConcurrency(r.query_concurrency || 0)
                       setEditTimeout(r.query_timeout_sec || 0)
+                      setEditTenants(r.allowed_tenant_ids || '')
                     }}
                   >
                     修改
@@ -362,6 +369,12 @@ function GrantsPanel() {
             onChange={(e) => setFormSources(e.target.value)}
             rows={3}
           />
+          <Input.TextArea
+            placeholder={'可访问租户 ID，逗号或换行分隔。留空仍可查询该用户已加入的全部租户'}
+            value={formTenants}
+            onChange={(e) => setFormTenants(e.target.value)}
+            rows={2}
+          />
           <InputNumber
             style={{ width: '100%' }}
             min={0}
@@ -387,6 +400,12 @@ function GrantsPanel() {
             value={editSources}
             onChange={(e) => setEditSources(e.target.value)}
             rows={4}
+          />
+          <Input.TextArea
+            placeholder={'可访问租户 ID，逗号或换行分隔。留空仍可查询该用户已加入的全部租户'}
+            value={editTenants}
+            onChange={(e) => setEditTenants(e.target.value)}
+            rows={2}
           />
           <InputNumber
             style={{ width: '100%' }}

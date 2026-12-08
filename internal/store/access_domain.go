@@ -342,6 +342,8 @@ func (d *DB) ListGrantedAccessDomains(toTenantID, toUserID, dbType, envCode, q s
 	return d.ListGrantedAccessDomainsContext(context.Background(), toTenantID, toUserID, dbType, envCode, q)
 }
 
+// ListGrantedAccessDomainsContext 返回授给该租户或用户的域名。
+// 域名授权仍按资源 id 精确匹配。已登记库、实例授权不升成实例级可见库，只补上该实例里仍归属授权方的域名，供工单数据源下拉选中地址。
 func (d *DB) ListGrantedAccessDomainsContext(ctx context.Context, toTenantID, toUserID, dbType, envCode, q string) ([]AccessDomain, error) {
 	if ctx == nil {
 		ctx = context.Background()
@@ -353,58 +355,154 @@ func (d *DB) ListGrantedAccessDomainsContext(ctx context.Context, toTenantID, to
 	dbType = NormalizeEngineType(dbType)
 	envCode = strings.TrimSpace(envCode)
 	q = strings.TrimSpace(q)
-	var ids []string
-	seenID := map[string]struct{}{}
+	var domainIDs, dbIDs, instIDs []string
 	for _, g := range gs {
-		if g.ResourceType != "domain" {
-			continue
-		}
 		id := strings.TrimSpace(g.ResourceID)
 		if id == "" {
 			continue
 		}
-		if _, ok := seenID[id]; ok {
-			continue
+		switch g.ResourceType {
+		case "domain":
+			domainIDs = append(domainIDs, id)
+		case "database":
+			dbIDs = append(dbIDs, id)
+		case "instance":
+			instIDs = append(instIDs, id)
 		}
-		seenID[id] = struct{}{}
-		ids = append(ids, id)
 	}
-	found, err := d.getAccessDomainsByIDs(ctx, ids)
+	found, err := d.getAccessDomainsByIDs(ctx, domainIDs)
+	if err != nil {
+		return nil, err
+	}
+	dbs, err := d.getDatabasesByIDs(ctx, dbIDs)
+	if err != nil {
+		return nil, err
+	}
+	insts, err := d.getInstancesByIDs(ctx, instanceCols, instIDs)
+	if err != nil {
+		return nil, err
+	}
+	owners := map[string]map[string]struct{}{}
+	addOwner := func(instanceID, tenantID string) {
+		instanceID = strings.TrimSpace(instanceID)
+		tenantID = strings.TrimSpace(tenantID)
+		if instanceID == "" || tenantID == "" {
+			return
+		}
+		m := owners[instanceID]
+		if m == nil {
+			m = map[string]struct{}{}
+			owners[instanceID] = m
+		}
+		m[tenantID] = struct{}{}
+	}
+	for _, g := range gs {
+		from := strings.TrimSpace(g.FromTenantID)
+		switch g.ResourceType {
+		case "database":
+			db := dbs[strings.TrimSpace(g.ResourceID)]
+			if db == nil || from != strings.TrimSpace(db.TenantID) {
+				continue
+			}
+			addOwner(db.InstanceID, from)
+		case "instance":
+			inst := insts[strings.TrimSpace(g.ResourceID)]
+			if inst == nil || from != strings.TrimSpace(inst.TenantID) {
+				continue
+			}
+			addOwner(inst.ID, from)
+		}
+	}
+	ownerInst := make([]string, 0, len(owners))
+	for id := range owners {
+		ownerInst = append(ownerInst, id)
+	}
+	viaInst, err := d.listAccessDomainsByInstanceIDs(ctx, ownerInst)
 	if err != nil {
 		return nil, err
 	}
 	var out []AccessDomain
 	seen := map[string]struct{}{}
+	appendVisible := func(it *AccessDomain) {
+		if it == nil || !grantedAccessDomainVisible(it, dbType, envCode, q) {
+			return
+		}
+		if _, ok := seen[it.ID]; ok {
+			return
+		}
+		seen[it.ID] = struct{}{}
+		out = append(out, *it)
+	}
 	for _, g := range gs {
 		if g.ResourceType != "domain" {
 			continue
 		}
 		it := found[strings.TrimSpace(g.ResourceID)]
-		if it == nil {
+		if it == nil || strings.TrimSpace(g.FromTenantID) != strings.TrimSpace(it.TenantID) {
 			continue
 		}
-		if _, ok := seen[it.ID]; ok {
+		appendVisible(it)
+	}
+	for i := range viaInst {
+		it := &viaInst[i]
+		tenants := owners[strings.TrimSpace(it.InstanceID)]
+		if _, ok := tenants[strings.TrimSpace(it.TenantID)]; !ok {
 			continue
 		}
-		if strings.TrimSpace(g.FromTenantID) != strings.TrimSpace(it.TenantID) {
-			continue
+		appendVisible(it)
+	}
+	return out, nil
+}
+
+func grantedAccessDomainVisible(it *AccessDomain, dbType, envCode, q string) bool {
+	if it == nil || strings.TrimSpace(it.ID) == "" {
+		return false
+	}
+	if dbType != "" && NormalizeEngineType(it.DBType) != dbType {
+		return false
+	}
+	if envCode != "" && it.EnvCode != envCode {
+		return false
+	}
+	if q == "" {
+		return true
+	}
+	ql := strings.ToLower(q)
+	return strings.Contains(strings.ToLower(it.Domain), ql) ||
+		strings.Contains(strings.ToLower(it.EnvCode), ql) ||
+		strings.Contains(strings.ToLower(it.InstanceID), ql)
+}
+
+func (d *DB) listAccessDomainsByInstanceIDs(ctx context.Context, instanceIDs []string) ([]AccessDomain, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	var out []AccessDomain
+	for _, part := range chunkStrings(uniqueTrimmed(instanceIDs), idQueryChunk) {
+		if err := ctx.Err(); err != nil {
+			return nil, err
 		}
-		if dbType != "" && NormalizeEngineType(it.DBType) != dbType {
-			continue
+		args := make([]any, len(part))
+		for i, id := range part {
+			args[i] = id
 		}
-		if envCode != "" && it.EnvCode != envCode {
-			continue
+		rows, err := d.QueryContext(ctx, `SELECT `+accessDomainCols+` FROM tbl_access_domains WHERE instance_id IN (?`+strings.Repeat(",?", len(part)-1)+`)`, args...)
+		if err != nil {
+			return nil, err
 		}
-		if q != "" {
-			ql := strings.ToLower(q)
-			if !strings.Contains(strings.ToLower(it.Domain), ql) &&
-				!strings.Contains(strings.ToLower(it.EnvCode), ql) &&
-				!strings.Contains(strings.ToLower(it.InstanceID), ql) {
-				continue
+		for rows.Next() {
+			it, err := scanAccessDomain(rows)
+			if err != nil {
+				rows.Close()
+				return nil, err
 			}
+			out = append(out, *it)
 		}
-		seen[it.ID] = struct{}{}
-		out = append(out, *it)
+		err = rows.Err()
+		rows.Close()
+		if err != nil {
+			return nil, err
+		}
 	}
 	return out, nil
 }

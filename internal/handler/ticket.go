@@ -1241,10 +1241,51 @@ func applyIssueListPrefix(it *store.Issue, raw string) {
 	}
 }
 
+func ticketListPage(c *gin.Context) (page, size int) {
+	page, size = 1, 20
+	if n, err := strconv.Atoi(strings.TrimSpace(c.Query("page"))); err == nil && n > 0 {
+		page = n
+	}
+	if n, err := strconv.Atoi(strings.TrimSpace(c.Query("page_size"))); err == nil && n > 0 {
+		size = n
+	}
+	if size > 100 {
+		size = 100
+	}
+	return page, size
+}
+
+func (h *TicketHandler) listMemberTickets(c *gin.Context, tid, user string, viewAll bool) {
+	page, size := ticketListPage(c)
+	list, total, err := h.Store.ListMemberIssueSummaries(tid, c.Query("type"), c.Query("status"), c.Query("q"), user, viewAll, size, (page-1)*size)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"message": err.Error()})
+		return
+	}
+	if list == nil {
+		list = []store.Issue{}
+	}
+	names := tenantNameMap(h.Store)
+	for i := range list {
+		if n := names[list[i].TenantID]; n != "" {
+			list[i].TenantName = n
+		}
+		list[i].SQLContent = ""
+	}
+	c.JSON(http.StatusOK, gin.H{
+		"data": list, "total": total, "page": page, "page_size": size, "paged": true,
+	})
+}
+
 func (h *TicketHandler) List(c *gin.Context) {
 	role := middleware.Role(c)
 	user := middleware.Username(c)
+	auditing := platformAdminAuditing(h.Store, c)
 	tid := effectiveListTenantID(h.Store, c)
+	if !auditing {
+		h.listMemberTickets(c, tid, user, middleware.IsPrivileged(role))
+		return
+	}
 	list, err := h.Store.ListIssueSummariesInTenant(tid, c.Query("type"), c.Query("status"), c.Query("q"), user, middleware.IsPrivileged(role))
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"message": err.Error()})
@@ -1293,9 +1334,13 @@ func (h *TicketHandler) List(c *gin.Context) {
 		st := strings.TrimSpace(c.Query("status"))
 		if st == "" || st == store.StatusPending {
 			if extra, e2 := h.Store.ListIssueSummariesInTenant("", store.IssueTypeDQL, store.StatusPending, c.Query("q"), "", true); e2 == nil {
+				dba, sec, nerr := h.Store.ActiveDQLApproverNames()
+				if nerr != nil {
+					dba, sec = nil, nil
+				}
 				kept := make([]store.Issue, 0, len(extra))
 				for i := range extra {
-					if h.Store.UserCanReviewDQLPhase(&extra[i], user) {
+					if store.UserCanReviewDQLWith(&extra[i], user, dba, sec) {
 						kept = append(kept, extra[i])
 					}
 				}

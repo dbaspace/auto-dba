@@ -1,6 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react'
 import { useLocation, useNavigate, useParams } from 'react-router-dom'
-import { Alert, Avatar, Button, Checkbox, Descriptions, Input, Modal, Progress, Select, Tag, message } from 'antd'
+import { Alert, Avatar, Button, Checkbox, Descriptions, Input, Modal, Progress, Select, Spin, Tag, message } from 'antd'
 import ResponsiveTable from '../../components/ResponsiveTable'
 import api from '../../api/request'
 import { useAppDispatch, useAppSelector } from '../../store'
@@ -468,7 +468,7 @@ export default function TicketDetail() {
   const [envByInstanceId, setEnvByInstanceId] = useState<Record<string, string>>({})
   const [envByHost, setEnvByHost] = useState<Record<string, string>>({})
   const [accessDomains, setAccessDomains] = useState<AccessDomainRow[]>([])
-  const [loading, setLoading] = useState(false)
+  const [loading, setLoading] = useState(true)
   const [loadError, setLoadError] = useState('')
   const [acting, setActing] = useState(false)
   const [downloading, setDownloading] = useState(false)
@@ -1744,6 +1744,11 @@ export default function TicketDetail() {
           ← 返回工单列表
         </button>
       </div>
+      {!item && loading ? (
+        <div style={{ padding: '48px 0', textAlign: 'center' }}>
+          <Spin />
+        </div>
+      ) : null}
       {!item && !loading && loadError ? (
         <Alert
           type="warning"

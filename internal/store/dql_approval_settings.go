@@ -147,15 +147,23 @@ func (d *DB) filterActiveUsernames(names []string) ([]string, error) {
 
 // UserCanReviewDQLPhase 当前用户是否能审批这张导出单的 DBA 关或安全关。不看租户成员。
 func (d *DB) UserCanReviewDQLPhase(it *Issue, username string) bool {
-	if d == nil || it == nil || it.IssueType != IssueTypeDQL || it.Status != StatusPending {
-		return false
-	}
-	phase := DQLReviewPhase(it.NeedRollback, it.AssignedTo, it.Status)
-	if phase != "dba" && phase != "security" {
+	if d == nil {
 		return false
 	}
 	dba, sec, err := d.ActiveDQLApproverNames()
 	if err != nil {
+		return false
+	}
+	return UserCanReviewDQLWith(it, username, dba, sec)
+}
+
+// UserCanReviewDQLWith 用已经取到的审批人名单判断，避免列表里每张单再查一次。
+func UserCanReviewDQLWith(it *Issue, username string, dba, sec []string) bool {
+	if it == nil || it.IssueType != IssueTypeDQL || it.Status != StatusPending {
+		return false
+	}
+	phase := DQLReviewPhase(it.NeedRollback, it.AssignedTo, it.Status)
+	if phase != "dba" && phase != "security" {
 		return false
 	}
 	return UserOnDQLReviewList(phase, username, dba, sec)

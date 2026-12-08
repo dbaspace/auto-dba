@@ -22,10 +22,11 @@ func normType(dbType string) string {
 	}
 }
 
-// ForcePATReadOnlySession 这些引擎在 PAT 查询时强制会话只读。StarRocks 不在其中。
+// ForcePATReadOnlySession 这些引擎在 PAT 查询时强制会话只读。
+// StarRocks 不支持该设置时仍执行已经通过只读检查的语句。
 func ForcePATReadOnlySession(dbType string) bool {
 	switch normType(dbType) {
-	case "postgres", "mysql", "tidb":
+	case "postgres", "mysql", "tidb", "starrocks":
 		return true
 	default:
 		return false
