@@ -60,8 +60,12 @@ func ClientAccessGate(db *store.DB) gin.HandlerFunc {
 			denyClientAccess(db, c, start, http.StatusForbidden, "machine channel requires PAT", "本地 AI/CLI/MCP 请使用个人访问令牌(PAT)，勿使用登录 JWT", "client_access_pat_required")
 			return
 		}
-		if isPAT && !clientaccess.SourceAllows(grant.SourceCIDRs, observedClientIP(db, c)) {
-			denyClientAccess(db, c, start, http.StatusForbidden, "source not allowed", "当前来源地址不在授权范围内", "client_access_source")
+		if ip := observedClientIP(db, c); isPAT && !clientaccess.SourceAllows(grant.SourceCIDRs, ip) {
+			seen := strings.TrimSpace(ip)
+			if seen == "" {
+				seen = "unknown"
+			}
+			denyClientAccess(db, c, start, http.StatusForbidden, "source not allowed: "+seen, sourceDeniedMessage(ip), "client_access_source")
 			return
 		}
 		scopes := c.GetString(CtxPATScopes)
@@ -161,6 +165,15 @@ func patScriptUpload(c *gin.Context) bool {
 		return true
 	}
 	return clientaccess.ScriptFileName(c.GetHeader("Content-Disposition"))
+}
+
+// sourceDeniedMessage 写明服务端看到的客户端地址。来源为空或无法解析时，门禁同样拒绝。
+func sourceDeniedMessage(ip string) string {
+	ip = strings.TrimSpace(ip)
+	if ip == "" {
+		return "当前来源地址不在授权范围内：未识别到来源地址"
+	}
+	return "当前来源地址不在授权范围内：" + ip
 }
 
 func denyClientAccess(db *store.DB, c *gin.Context, start time.Time, status int, auditMsg, userMsg, code string) {

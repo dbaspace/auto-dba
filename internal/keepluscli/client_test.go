@@ -104,6 +104,22 @@ func TestHTTPPrintsPlatformMessage(t *testing.T) {
 	}
 }
 
+func TestQueryPrintsDenyCodeAndMessage(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusForbidden)
+		_, _ = w.Write([]byte(`{"message":"当前来源地址不在授权范围内：203.0.113.8","code":"client_access_source"}`))
+	}))
+	defer srv.Close()
+	c, err := NewHTTP(srv.URL, "adba_pat_test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = c.Catalog(context.Background())
+	if err == nil || err.Error() != "当前来源地址不在授权范围内：203.0.113.8（client_access_source）" {
+		t.Fatalf("err %v", err)
+	}
+}
+
 func TestQueryPrintsSensitiveColumnReason(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusBadRequest)

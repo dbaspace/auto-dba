@@ -39,6 +39,9 @@ func SourceAllows(raw, ip string) bool {
 		return false
 	}
 	for _, p := range parts {
+		if anySource(p) {
+			return true
+		}
 		n, err := parseSourceNet(p)
 		if err != nil {
 			continue
@@ -102,6 +105,16 @@ func canonicalSource(raw string) (string, error) {
 		return "", err
 	}
 	return n.String(), nil
+}
+
+// anySource 为单独的 0.0.0.0。它放行任意已识别的客户端地址，不表示主机 0.0.0.0。
+func anySource(raw string) bool {
+	ip := net.ParseIP(strings.TrimSpace(raw))
+	if ip == nil {
+		return false
+	}
+	v4 := ip.To4()
+	return v4 != nil && v4.Equal(net.IPv4zero)
 }
 
 func parseSourceNet(raw string) (*net.IPNet, error) {

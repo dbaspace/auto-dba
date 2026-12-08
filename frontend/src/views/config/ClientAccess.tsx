@@ -364,7 +364,7 @@ function GrantsPanel() {
           />
           <Input.TextArea placeholder="备注" value={formRemark} onChange={(e) => setFormRemark(e.target.value)} rows={2} />
           <Input.TextArea
-            placeholder={'来源地址，每行一个 IP 或网段\n例如 61.49.49.50 或 10.0.0.0/8'}
+            placeholder={'来源地址，每行一个 IP 或网段\n例如 61.49.49.50 或 10.0.0.0/8\n0.0.0.0 表示任意来源'}
             value={formSources}
             onChange={(e) => setFormSources(e.target.value)}
             rows={3}
@@ -396,7 +396,7 @@ function GrantsPanel() {
       <Modal title="修改授权" open={!!editID} onCancel={() => setEditID('')} onOk={saveSources} okText="保存">
         <Space direction="vertical" style={{ width: '100%' }} size="middle">
           <Input.TextArea
-            placeholder={'每行一个 IP 或网段\n例如 61.49.49.50 或 10.0.0.0/8'}
+            placeholder={'每行一个 IP 或网段\n例如 61.49.49.50 或 10.0.0.0/8\n0.0.0.0 表示任意来源'}
             value={editSources}
             onChange={(e) => setEditSources(e.target.value)}
             rows={4}

@@ -58,16 +58,25 @@ type Result struct {
 type APIError struct {
 	Status  int
 	Message string
+	Code    string
 }
 
 func (e *APIError) Error() string {
 	if e == nil {
 		return ""
 	}
-	if strings.TrimSpace(e.Message) != "" {
-		return e.Message
+	msg := strings.TrimSpace(e.Message)
+	code := strings.TrimSpace(e.Code)
+	switch {
+	case msg != "" && code != "":
+		return msg + "（" + code + "）"
+	case msg != "":
+		return msg
+	case code != "":
+		return code
+	default:
+		return fmt.Sprintf("请求失败（%d）", e.Status)
 	}
-	return fmt.Sprintf("请求失败（%d）", e.Status)
 }
 
 // HTTP 用个人访问令牌调用平台白名单。
@@ -232,29 +241,30 @@ func (h *HTTP) do(ctx context.Context, method, path string, body any) (json.RawM
 		return nil, err
 	}
 	if resp.StatusCode >= 300 {
-		return nil, &APIError{Status: resp.StatusCode, Message: messageOf(payload)}
+		msg, code := messageOf(payload)
+		return nil, &APIError{Status: resp.StatusCode, Message: msg, Code: code}
 	}
 	return json.RawMessage(payload), nil
 }
 
-func messageOf(payload []byte) string {
+func messageOf(payload []byte) (string, string) {
 	var wrap struct {
 		Message           string `json:"message"`
 		DiagnosticMessage string `json:"diagnostic_message"`
+		Code              string `json:"code"`
 	}
-	if json.Unmarshal(payload, &wrap) == nil {
-		if strings.TrimSpace(wrap.Message) != "" {
-			return wrap.Message
+	if json.Unmarshal(payload, &wrap) == nil && (wrap.Message != "" || wrap.DiagnosticMessage != "" || wrap.Code != "") {
+		msg := strings.TrimSpace(wrap.Message)
+		if msg == "" {
+			msg = strings.TrimSpace(wrap.DiagnosticMessage)
 		}
-		if strings.TrimSpace(wrap.DiagnosticMessage) != "" {
-			return wrap.DiagnosticMessage
-		}
+		return msg, strings.TrimSpace(wrap.Code)
 	}
 	text := strings.TrimSpace(string(payload))
 	if text == "" {
-		return "请求失败"
+		return "请求失败", ""
 	}
-	return text
+	return text, ""
 }
 
 func decodeCatalog(raw json.RawMessage) (Catalog, error) {

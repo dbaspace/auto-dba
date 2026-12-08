@@ -495,6 +495,23 @@ func TenantGuard(db *store.DB, skipPrefixes ...string) gin.HandlerFunc {
 	}
 }
 
+// tenantMemberDenied 说明成员校验失败。浏览器仍返回原来的句子。
+// PAT 写明校验的是访问授权绑定的租户，CLI 不必传 X-Tenant-Id。
+func tenantMemberDenied(c *gin.Context) (string, string) {
+	const code = "tenant_member_required"
+	if c == nil || !IsPATAuth(c) {
+		return "无权访问该租户", code
+	}
+	label := TenantCode(c)
+	if label == "" {
+		label = TenantID(c)
+	}
+	if label == "" {
+		label = "未知"
+	}
+	return "无权访问授权绑定的租户 " + label + "。CLI 不需要传 X-Tenant-Id", code
+}
+
 // TenantRequired 要求 JWT 含 tid，且用户为该租户有效成员（或平台 impersonate）。
 // X-Tenant-Id 仅校验一致性，不能覆盖 JWT.tid。
 func TenantRequired(db *store.DB) gin.HandlerFunc {
@@ -547,7 +564,8 @@ func TenantRequired(db *store.DB) gin.HandlerFunc {
 			return
 		}
 		if !ok {
-			c.JSON(http.StatusForbidden, gin.H{"message": "无权访问该租户"})
+			msg, code := tenantMemberDenied(c)
+			c.JSON(http.StatusForbidden, gin.H{"message": msg, "code": code})
 			c.Abort()
 			return
 		}

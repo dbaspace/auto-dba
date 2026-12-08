@@ -35,6 +35,19 @@ func TestSourceAllows(t *testing.T) {
 	if !SourceAllows("10.1.1.1", "::ffff:10.1.1.1") {
 		t.Fatal("v4-mapped")
 	}
+	if !SourceAllows("0.0.0.0", "203.0.113.8") || !SourceAllows("0.0.0.0", "2001:db8::1") {
+		t.Fatal("0.0.0.0 allows any recognized address")
+	}
+	if SourceAllows("0.0.0.0", "not-an-ip") {
+		t.Fatal("unrecognized client still denied")
+	}
+	if SourceAllows("0.0.0.0/32", "203.0.113.8") {
+		t.Fatal("0.0.0.0/32 is a single address")
+	}
+	got, err := NormalizeSourceCIDRs("0.0.0.0")
+	if err != nil || got != "0.0.0.0" {
+		t.Fatalf("normalize zero %q %v", got, err)
+	}
 }
 
 func TestObservedClientIP(t *testing.T) {
