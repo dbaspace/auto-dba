@@ -1,6 +1,8 @@
 package middleware
 
 import (
+	"bytes"
+	"encoding/json"
 	"log"
 	"net"
 	"net/http"
@@ -13,6 +15,9 @@ import (
 	"auto-dba/internal/notify"
 	"auto-dba/internal/store"
 )
+
+// ClientAPIAuditRecorderForTest 仅测试使用，收下门禁放行后准备写入接口审计的状态和说明。
+var ClientAPIAuditRecorderForTest func(status int, msg string)
 
 // ClientAccessGate 机器通道（MCP/CLI/本地 AI）门禁：
 // - 浏览器 JWT（无机器 Client-Type）一律放行，不改变现网；
@@ -74,9 +79,66 @@ func ClientAccessGate(db *store.DB) gin.HandlerFunc {
 			return
 		}
 		c.Set(CtxGrantID, grant.ID)
-		c.Next()
-		writeClientAPIAudit(db, c, start, c.Writer.Status(), "")
+		captureClientResult(db, c, start)
 	}
+}
+
+// CaptureClientResultForTest 供查询处理函数测试复用门禁放行后的审计采集。
+func CaptureClientResultForTest(db *store.DB, c *gin.Context) {
+	captureClientResult(db, c, time.Now())
+}
+
+// captureClientResult 在门禁放行后执行处理函数。4xx/5xx 把响应 JSON 的 message 写入接口审计；2xx 说明留空。
+func captureClientResult(db *store.DB, c *gin.Context, start time.Time) {
+	capw := &auditBodyWriter{ResponseWriter: c.Writer}
+	c.Writer = capw
+	c.Next()
+	status := c.Writer.Status()
+	msg := clientAuditMessage(status, capw.buf.Bytes())
+	if ClientAPIAuditRecorderForTest != nil {
+		ClientAPIAuditRecorderForTest(status, msg)
+	}
+	writeClientAPIAudit(db, c, start, status, msg)
+}
+
+type auditBodyWriter struct {
+	gin.ResponseWriter
+	buf bytes.Buffer
+}
+
+func (w *auditBodyWriter) Write(p []byte) (int, error) {
+	const maxCapture = 4096
+	if w.buf.Len() < maxCapture {
+		remain := maxCapture - w.buf.Len()
+		if len(p) > remain {
+			_, _ = w.buf.Write(p[:remain])
+		} else {
+			_, _ = w.buf.Write(p)
+		}
+	}
+	return w.ResponseWriter.Write(p)
+}
+
+func (w *auditBodyWriter) WriteString(s string) (int, error) {
+	return w.Write([]byte(s))
+}
+
+// clientAuditMessage 从 4xx/5xx 的 JSON 正文取出 message。成功响应和无法解析的正文留空，不记录 SQL。
+func clientAuditMessage(status int, body []byte) string {
+	if status < http.StatusBadRequest {
+		return ""
+	}
+	body = bytes.TrimSpace(body)
+	if len(body) == 0 || body[0] != '{' {
+		return ""
+	}
+	var wrap struct {
+		Message string `json:"message"`
+	}
+	if json.Unmarshal(body, &wrap) != nil {
+		return ""
+	}
+	return store.TruncateQueryAuditStatement(wrap.Message)
 }
 
 func observedClientIP(db *store.DB, c *gin.Context) string {

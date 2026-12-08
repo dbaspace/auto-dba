@@ -167,7 +167,7 @@ func TestLoginWritesConfigOnlyAfterCatalog(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if strings.Contains(string(rule), "adba_pat_ok") || !strings.Contains(string(rule), "keeplus query") {
+	if strings.Contains(string(rule), "adba_pat_ok") || !strings.Contains(string(rule), "keeplus query") || !strings.Contains(string(rule), "已经写明列的子查询") {
 		t.Fatalf("rule %s", rule)
 	}
 	agents, err := os.ReadFile(filepath.Join(ws, "AGENTS.md"))

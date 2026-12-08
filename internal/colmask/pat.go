@@ -8,7 +8,8 @@ import (
 const patSensitiveHint = "PAT 查询可能带出敏感列明文"
 
 // PATSensitiveBlocked 在已配置脱敏列时，拒绝 PAT 里可能把这些列以明文带出的 SELECT/WITH。
-// 别名、表达式、SELECT * 和无法解析的选择列表都拒绝。其它语句不在这里判断。
+// 直接从基表写出的星号、无法解析的选择列表，以及列名或表达式里出现脱敏列，都会拒绝。
+// 不引用这些列的函数、计算，以及只包一层已列明列的派生表的星号，可以执行。其它语句不在这里判断。
 func PATSensitiveBlocked(stmts, columns []string) (idx int, msg string, blocked bool) {
 	want := maskNameSet(columns)
 	if len(want) == 0 {
@@ -24,24 +25,229 @@ func PATSensitiveBlocked(stmts, columns []string) (idx int, msg string, blocked 
 
 func patSensitiveStmt(stmt string, want map[string]struct{}) bool {
 	body := strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(stmt), ";"))
+	if inner, ok := derivedStarInner(body); ok {
+		body = strings.TrimSpace(inner)
+	}
 	switch strings.ToUpper(firstWord(body)) {
 	case "SELECT", "WITH":
 	default:
 		return false
 	}
-	items, ok := parseOuterSelectItems(body)
+	return patSelectListBlocked(body, want)
+}
+
+// patSelectListBlocked 只看最外层选择列表。WHERE、JOIN 和子查询里的列名不在这里判断。
+func patSelectListBlocked(sql string, want map[string]struct{}) bool {
+	list, ok := outerSelectList(sql)
 	if !ok {
 		return true
 	}
-	for _, it := range items {
+	parts := splitSelectList(list)
+	if len(parts) == 0 {
+		return true
+	}
+	for _, part := range parts {
+		it := classifySelectItem(part)
 		switch it.kind {
-		case "star", "expr":
+		case "star":
 			return true
 		case "col":
 			if _, hit := want[it.name]; hit {
 				return true
 			}
+		default:
+			if exprHitsMask(stripSelectAlias(part), want) {
+				return true
+			}
 		}
+	}
+	return false
+}
+
+// derivedStarInner 只看穿一层 `SELECT * FROM (子查询) 别名`。基表星号、t.* 和联表不看穿。
+func derivedStarInner(sql string) (string, bool) {
+	list, ok := outerSelectList(sql)
+	if !ok || strings.TrimSpace(list) != "*" {
+		return "", false
+	}
+	rest, ok := afterOuterFrom(sql)
+	if !ok {
+		return "", false
+	}
+	rest = strings.TrimSpace(rest)
+	if rest == "" || rest[0] != '(' {
+		return "", false
+	}
+	inner, tail, ok := splitBalancedParen(rest)
+	if !ok {
+		return "", false
+	}
+	tail = skipDerivedAlias(tail)
+	if !singleDerivedTail(tail) {
+		return "", false
+	}
+	inner = strings.TrimSpace(inner)
+	if inner == "" {
+		return "", false
+	}
+	return inner, true
+}
+
+func afterOuterFrom(sql string) (string, bool) {
+	s := sql
+	n := len(s)
+	depth := 0
+	for i := 0; i < n; {
+		i = skipSQLGap(s, i)
+		if i >= n {
+			break
+		}
+		if s[i] == '\'' || s[i] == '"' || s[i] == '`' {
+			i = skipSQLQuote(s, i)
+			continue
+		}
+		if s[i] == '(' {
+			depth++
+			i++
+			continue
+		}
+		if s[i] == ')' {
+			if depth > 0 {
+				depth--
+			}
+			i++
+			continue
+		}
+		if depth == 0 && matchSQLWord(s, i, "from") {
+			return s[i+len("from"):], true
+		}
+		i++
+	}
+	return "", false
+}
+
+func splitBalancedParen(s string) (inner, rest string, ok bool) {
+	if s == "" || s[0] != '(' {
+		return "", "", false
+	}
+	depth := 0
+	for i := 0; i < len(s); {
+		i = skipSQLGap(s, i)
+		if i >= len(s) {
+			break
+		}
+		if s[i] == '\'' || s[i] == '"' || s[i] == '`' {
+			i = skipSQLQuote(s, i)
+			continue
+		}
+		if s[i] == '(' {
+			depth++
+			i++
+			continue
+		}
+		if s[i] == ')' {
+			depth--
+			i++
+			if depth == 0 {
+				return s[1 : i-1], s[i:], true
+			}
+			continue
+		}
+		i++
+	}
+	return "", "", false
+}
+
+func skipDerivedAlias(s string) string {
+	s = strings.TrimSpace(s)
+	if matchSQLWord(s, 0, "as") {
+		s = strings.TrimSpace(s[len("as"):])
+	}
+	if s == "" || derivedTailKeyword(s) {
+		return s
+	}
+	_, end, ok := readSQLIdent(s, 0)
+	if !ok {
+		return s
+	}
+	return strings.TrimSpace(s[end:])
+}
+
+func derivedTailKeyword(s string) bool {
+	for _, word := range []string{"where", "order", "limit", "offset", "fetch", "group", "having", "join", "union", "except", "intersect", "inner", "left", "right", "cross", "full"} {
+		if matchSQLWord(s, 0, word) {
+			return true
+		}
+	}
+	return false
+}
+
+func singleDerivedTail(rest string) bool {
+	s := strings.TrimSpace(rest)
+	depth := 0
+	seenClause := false
+	for i := 0; i < len(s); {
+		i = skipSQLGap(s, i)
+		if i >= len(s) {
+			break
+		}
+		if s[i] == '\'' || s[i] == '"' || s[i] == '`' {
+			i = skipSQLQuote(s, i)
+			continue
+		}
+		if s[i] == '(' {
+			depth++
+			i++
+			continue
+		}
+		if s[i] == ')' {
+			if depth > 0 {
+				depth--
+			}
+			i++
+			continue
+		}
+		if depth == 0 && s[i] == ',' && !seenClause {
+			return false
+		}
+		if depth == 0 && (matchSQLWord(s, i, "join") || matchSQLWord(s, i, "union") || matchSQLWord(s, i, "except") || matchSQLWord(s, i, "intersect")) {
+			return false
+		}
+		if depth == 0 && (matchSQLWord(s, i, "where") || matchSQLWord(s, i, "order") || matchSQLWord(s, i, "limit") || matchSQLWord(s, i, "offset") || matchSQLWord(s, i, "fetch") || matchSQLWord(s, i, "group") || matchSQLWord(s, i, "having")) {
+			seenClause = true
+		}
+		i++
+	}
+	return true
+}
+
+func exprHitsMask(expr string, want map[string]struct{}) bool {
+	for i := 0; i < len(expr); {
+		i = skipSQLGap(expr, i)
+		if i >= len(expr) {
+			break
+		}
+		if expr[i] == '\'' {
+			i = skipSQLQuote(expr, i)
+			continue
+		}
+		if expr[i] == '"' || expr[i] == '`' || isIdentStart(expr[i]) {
+			raw, end, ok := readSQLIdent(expr, i)
+			if !ok {
+				i++
+				continue
+			}
+			name := strings.ToLower(raw)
+			if unquoted, ok := unquoteIdent(raw); ok {
+				name = strings.ToLower(unquoted)
+			}
+			if _, hit := want[name]; hit {
+				return true
+			}
+			i = end
+			continue
+		}
+		i++
 	}
 	return false
 }

@@ -462,7 +462,7 @@ function ApiAuditsPanel() {
 
   return (
     <>
-      <p className="hint">记录本地 AI / CLI / MCP 通道的接口访问（含拒绝）。查询 SQL 明细见「查询审计」。</p>
+      <p className="hint">记录本地 AI / CLI / MCP 通道的接口访问（含拒绝）。处理函数返回的拒绝原因写在说明里。查询 SQL 明细见「查询审计」。</p>
       <div className="toolbar">
         <Input allowClear placeholder="用户名" value={username} onChange={(e) => setUsername(e.target.value)} style={{ width: 160 }} />
         <Select
