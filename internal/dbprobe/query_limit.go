@@ -55,6 +55,40 @@ func EnsureExportLimit(raw string, defaultN, maxN int) EnsureQueryLimitResult {
 	return ensureSelectLimit(raw, defaultN, maxN, exportLimitSanityMax)
 }
 
+// RewriteTailLimit 只改写语句末尾已有的 LIMIT 行数。没有末尾 LIMIT 时不追加，避免变成两个 LIMIT。
+func RewriteTailLimit(raw string, n int) (string, bool) {
+	if n <= 0 {
+		n = 1
+	}
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return s, false
+	}
+	semi := strings.HasSuffix(s, ";")
+	body := strings.TrimSpace(strings.TrimSuffix(s, ";"))
+	switch {
+	case reTailLimitOffset.MatchString(body):
+		m := reTailLimitOffset.FindStringSubmatch(body)
+		off := m[2]
+		body = strings.TrimSpace(reTailLimitOffset.ReplaceAllString(body, ""))
+		body = fmt.Sprintf("%s limit %d offset %s", body, n, off)
+	case reTailLimitComma.MatchString(body):
+		m := reTailLimitComma.FindStringSubmatch(body)
+		off := m[1]
+		body = strings.TrimSpace(reTailLimitComma.ReplaceAllString(body, ""))
+		body = fmt.Sprintf("%s limit %s, %d", body, off, n)
+	case reTailLimitNum.MatchString(body):
+		body = strings.TrimSpace(reTailLimitNum.ReplaceAllString(body, ""))
+		body = fmt.Sprintf("%s limit %d", body, n)
+	default:
+		return s, false
+	}
+	if semi {
+		body += ";"
+	}
+	return body, true
+}
+
 // ParseSQLTailLimit 解析语句尾部行数上限。LIMIT n OFFSET m 取 n，LIMIT offset, count 取 count；无则 ok=false。
 func ParseSQLTailLimit(raw string) (n int, ok bool) {
 	s := strings.TrimSpace(raw)

@@ -104,6 +104,22 @@ func TestHTTPPrintsPlatformMessage(t *testing.T) {
 	}
 }
 
+func TestQueryPrintsSensitiveColumnReason(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = w.Write([]byte(`{"message":"触发敏感数据脱敏：mobile"}`))
+	}))
+	defer srv.Close()
+	c, err := NewHTTP(srv.URL, "adba_pat_test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = c.Query(context.Background(), "db1", "select * from t limit 100")
+	if err == nil || err.Error() != "触发敏感数据脱敏：mobile" {
+		t.Fatalf("err %v", err)
+	}
+}
+
 func TestWorkspaceFileIgnoresToken(t *testing.T) {
 	root := t.TempDir()
 	sub := filepath.Join(root, "svc", "api")

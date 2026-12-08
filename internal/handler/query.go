@@ -270,7 +270,9 @@ func (h *DatabaseHandler) Query(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"message": err.Error()})
 		return
 	}
+	var maskCols []string
 	if middleware.IsPATAuth(c) {
+		maskCols = configuredMaskColumns(h.Store)
 		if _, msg, blocked := dbprobe.PATQueryBlocked(stmts); blocked {
 			h.auditSubmittedQuery(c, req.SQL, strings.TrimSpace(req.DatabaseID), msg, nil, false, 0, 0, reqID)
 			c.JSON(http.StatusBadRequest, gin.H{"message": msg})
@@ -288,7 +290,7 @@ func (h *DatabaseHandler) Query(c *gin.Context) {
 			c.JSON(http.StatusBadRequest, gin.H{"message": msg})
 			return
 		}
-		if idx, msg, blocked := colmask.PATSensitiveBlocked(stmts, configuredMaskColumns(h.Store)); blocked {
+		if idx, msg, blocked := colmask.PATSensitiveBlocked(stmts, maskCols); blocked {
 			if len(stmts) > 1 {
 				msg = fmt.Sprintf("第 %d 条 SQL：%s", idx+1, msg)
 			}
@@ -386,6 +388,38 @@ func (h *DatabaseHandler) Query(c *gin.Context) {
 	totalRows := 0
 	var totalMS int64
 	for _, stmt := range stmts {
+		if middleware.IsPATAuth(c) && len(maskCols) > 0 {
+			if _, need := colmask.PATNeedsColumnProbe([]string{stmt}); need {
+				probeSQL, ok := dbprobe.RewriteTailLimit(stmt, 1)
+				if !ok {
+					msg := dbprobe.PATSelectLimitMessage(0, 1)
+					h.auditSubmittedQuery(c, req.SQL, rec.DBName, msg, inst, false, 0, 0, reqID)
+					writeQueryJSON(c, http.StatusBadRequest, gin.H{"message": msg})
+					return
+				}
+				probed, qerr := dbprobe.ExecQuery(ctx, inst, password, rec.DBName, probeSQL, 1)
+				if qerr != nil {
+					msg := explainQueryErr(qerr, shown)
+					if respondInteractiveQueryErr(c, qerr) {
+						h.auditSubmittedQuery(c, req.SQL, rec.DBName, "查询已终止", inst, false, 0, 0, reqID)
+						return
+					}
+					h.auditSubmittedQuery(c, req.SQL, rec.DBName, msg, inst, false, 0, 0, reqID)
+					writeQueryJSON(c, http.StatusBadRequest, gin.H{"message": msg})
+					return
+				}
+				var probeCols []string
+				if probed != nil {
+					probeCols = probed.Columns
+				}
+				if hits := colmask.HitMaskColumns(probeCols, maskCols); len(hits) > 0 {
+					msg := colmask.SensitiveColumnMessage(hits)
+					h.auditSubmittedQuery(c, req.SQL, rec.DBName, msg, inst, false, 0, 0, reqID)
+					writeQueryJSON(c, http.StatusBadRequest, gin.H{"message": msg})
+					return
+				}
+			}
+		}
 		ens := dbprobe.EnsureQueryLimit(stmt, defLimit, maxLimit)
 		res, qerr := dbprobe.ExecQuery(ctx, inst, password, rec.DBName, ens.SQL, ens.AppliedLimit)
 		if qerr != nil {

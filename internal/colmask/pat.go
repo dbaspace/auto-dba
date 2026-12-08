@@ -5,25 +5,62 @@ import (
 	"strings"
 )
 
-const patSensitiveHint = "PAT 查询可能带出敏感列明文"
+// SensitiveColumnMessage 写明命中的脱敏列，供 PAT 和 CLI 直接展示。
+func SensitiveColumnMessage(names []string) string {
+	return "触发敏感数据脱敏：" + strings.Join(names, "、")
+}
 
-// PATSensitiveBlocked 在已配置脱敏列时，拒绝 PAT 里可能把这些列以明文带出的 SELECT/WITH。
-// 直接从基表写出的星号、无法解析的选择列表，以及列名或表达式里出现脱敏列，都会拒绝。
-// 不引用这些列的函数、计算，以及只包一层已列明列的派生表的星号，可以执行。其它语句不在这里判断。
+// HitMaskColumns 按结果列名对照脱敏配置，返回配置里的写法。大小写不敏感，同名只保留一次。
+func HitMaskColumns(names, columns []string) []string {
+	display := maskDisplay(columns)
+	if len(display) == 0 {
+		return nil
+	}
+	var out []string
+	seen := map[string]struct{}{}
+	for _, name := range names {
+		key := strings.ToLower(strings.TrimSpace(name))
+		show, ok := display[key]
+		if !ok {
+			continue
+		}
+		if _, dup := seen[key]; dup {
+			continue
+		}
+		seen[key] = struct{}{}
+		out = append(out, show)
+	}
+	return out
+}
+
+// PATSensitiveBlocked 在已写明的列名或表达式命中脱敏配置时拒绝。星号不在这里拒绝，交给探测拿结果列名。
+// 只看最外层选择列表。WHERE、JOIN 和子查询里的列名不在这里判断。只包一层已列明列的派生表星号可以放过。
 func PATSensitiveBlocked(stmts, columns []string) (idx int, msg string, blocked bool) {
-	want := maskNameSet(columns)
-	if len(want) == 0 {
+	display := maskDisplay(columns)
+	if len(display) == 0 {
 		return 0, "", false
 	}
 	for i, stmt := range stmts {
-		if patSensitiveStmt(stmt, want) {
-			return i, patSensitiveHint, true
+		hits, _ := patInspect(stmt, display)
+		if len(hits) > 0 {
+			return i, SensitiveColumnMessage(hits), true
 		}
 	}
 	return 0, "", false
 }
 
-func patSensitiveStmt(stmt string, want map[string]struct{}) bool {
+// PATNeedsColumnProbe 选择列表仍有星号或无法解析时，需要先执行一次以读取结果列名。
+func PATNeedsColumnProbe(stmts []string) (idx int, need bool) {
+	for i, stmt := range stmts {
+		_, star := patInspect(stmt, nil)
+		if star {
+			return i, true
+		}
+	}
+	return 0, false
+}
+
+func patInspect(stmt string, display map[string]string) (hits []string, star bool) {
 	body := strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(stmt), ";"))
 	if inner, ok := derivedStarInner(body); ok {
 		body = strings.TrimSpace(inner)
@@ -31,37 +68,95 @@ func patSensitiveStmt(stmt string, want map[string]struct{}) bool {
 	switch strings.ToUpper(firstWord(body)) {
 	case "SELECT", "WITH":
 	default:
-		return false
+		return nil, false
 	}
-	return patSelectListBlocked(body, want)
-}
-
-// patSelectListBlocked 只看最外层选择列表。WHERE、JOIN 和子查询里的列名不在这里判断。
-func patSelectListBlocked(sql string, want map[string]struct{}) bool {
-	list, ok := outerSelectList(sql)
+	seen := map[string]struct{}{}
+	add := func(show string) {
+		key := strings.ToLower(strings.TrimSpace(show))
+		if key == "" {
+			return
+		}
+		if _, ok := seen[key]; ok {
+			return
+		}
+		seen[key] = struct{}{}
+		hits = append(hits, strings.TrimSpace(show))
+	}
+	list, ok := outerSelectList(body)
 	if !ok {
-		return true
+		return nil, true
 	}
 	parts := splitSelectList(list)
 	if len(parts) == 0 {
-		return true
+		return nil, true
 	}
 	for _, part := range parts {
 		it := classifySelectItem(part)
 		switch it.kind {
 		case "star":
-			return true
+			star = true
 		case "col":
-			if _, hit := want[it.name]; hit {
-				return true
+			if show, ok := display[it.name]; ok {
+				add(show)
 			}
 		default:
-			if exprHitsMask(stripSelectAlias(part), want) {
-				return true
+			for _, show := range exprMaskNames(stripSelectAlias(part), display) {
+				add(show)
 			}
 		}
 	}
-	return false
+	return hits, star
+}
+
+func exprMaskNames(expr string, display map[string]string) []string {
+	if len(display) == 0 {
+		return nil
+	}
+	var out []string
+	for i := 0; i < len(expr); {
+		i = skipSQLGap(expr, i)
+		if i >= len(expr) {
+			break
+		}
+		if expr[i] == '\'' {
+			i = skipSQLQuote(expr, i)
+			continue
+		}
+		if expr[i] == '"' || expr[i] == '`' || isIdentStart(expr[i]) {
+			raw, end, ok := readSQLIdent(expr, i)
+			if !ok {
+				i++
+				continue
+			}
+			name := strings.ToLower(raw)
+			if unquoted, ok := unquoteIdent(raw); ok {
+				name = strings.ToLower(unquoted)
+			}
+			if show, ok := display[name]; ok {
+				out = append(out, show)
+			}
+			i = end
+			continue
+		}
+		i++
+	}
+	return out
+}
+
+func maskDisplay(columns []string) map[string]string {
+	out := map[string]string{}
+	for _, c := range columns {
+		raw := strings.TrimSpace(c)
+		key := strings.ToLower(raw)
+		if key == "" {
+			continue
+		}
+		if _, ok := out[key]; ok {
+			continue
+		}
+		out[key] = raw
+	}
+	return out
 }
 
 // derivedStarInner 只看穿一层 `SELECT * FROM (子查询) 别名`。基表星号、t.* 和联表不看穿。
@@ -219,37 +314,6 @@ func singleDerivedTail(rest string) bool {
 		i++
 	}
 	return true
-}
-
-func exprHitsMask(expr string, want map[string]struct{}) bool {
-	for i := 0; i < len(expr); {
-		i = skipSQLGap(expr, i)
-		if i >= len(expr) {
-			break
-		}
-		if expr[i] == '\'' {
-			i = skipSQLQuote(expr, i)
-			continue
-		}
-		if expr[i] == '"' || expr[i] == '`' || isIdentStart(expr[i]) {
-			raw, end, ok := readSQLIdent(expr, i)
-			if !ok {
-				i++
-				continue
-			}
-			name := strings.ToLower(raw)
-			if unquoted, ok := unquoteIdent(raw); ok {
-				name = strings.ToLower(unquoted)
-			}
-			if _, hit := want[name]; hit {
-				return true
-			}
-			i = end
-			continue
-		}
-		i++
-	}
-	return false
 }
 
 func firstWord(s string) string {

@@ -118,6 +118,36 @@ func TestEnsureQueryLimitOffsetAndComma(t *testing.T) {
 	}
 }
 
+func TestRewriteTailLimitDoesNotStack(t *testing.T) {
+	raw := `select * from (WITH discount_rows AS (
+    SELECT corporation_id FROM t
+)
+SELECT discount_rows.* FROM discount_rows) oncall_cli_q limit 100`
+	got, ok := RewriteTailLimit(raw, 1)
+	if !ok {
+		t.Fatal("expected existing limit")
+	}
+	low := strings.ToLower(got)
+	if strings.Count(low, "limit") != 1 || !strings.HasSuffix(strings.TrimSpace(low), "limit 1") || strings.Contains(low, "limit 100") {
+		t.Fatalf("probe sql %s", got)
+	}
+	formal := EnsureQueryLimit(raw, 1000, 10000)
+	if strings.Count(strings.ToLower(formal.SQL), "limit") != 1 || formal.AppliedLimit != 100 {
+		t.Fatalf("formal %+v", formal)
+	}
+	if _, ok := RewriteTailLimit("SELECT 1", 1); ok {
+		t.Fatal("must not append a limit")
+	}
+	off, ok := RewriteTailLimit("SELECT 1 FROM t LIMIT 10 OFFSET 0", 1)
+	if !ok || strings.ToLower(off) != "select 1 from t limit 1 offset 0" {
+		t.Fatalf("offset %s", off)
+	}
+	comma, ok := RewriteTailLimit("SELECT 1 FROM t LIMIT 0, 100", 1)
+	if !ok || strings.ToLower(comma) != "select 1 from t limit 0, 1" {
+		t.Fatalf("comma %s", comma)
+	}
+}
+
 func TestMissingPATSelectLimit(t *testing.T) {
 	if _, missing := MissingPATSelectLimit([]string{"SELECT * FROM t"}); !missing {
 		t.Fatal("expected missing LIMIT")
