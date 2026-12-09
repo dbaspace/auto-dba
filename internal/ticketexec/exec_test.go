@@ -33,6 +33,28 @@ func TestAdminConnectDB(t *testing.T) {
 	}
 }
 
+func TestCreateDBMySQLOmitsDefaultDatabase(t *testing.T) {
+	for _, dbType := range []string{"mysql", "tidb", "oceanbase", "starrocks"} {
+		target := Target{DBName: "db_resto_e2e_results", DBType: dbType}
+		applyCreateDBConnect(&target)
+		if got := connectDB(target); got != "" {
+			t.Fatalf("%s connect db %q", dbType, got)
+		}
+		if target.DBName != "db_resto_e2e_results" {
+			t.Fatalf("%s dbname %q", dbType, target.DBName)
+		}
+	}
+	ddl := Target{DBName: "db_app", DBType: "mysql"}
+	if got := connectDB(ddl); got != "db_app" {
+		t.Fatalf("ddl connect db %q", got)
+	}
+	pg := Target{DBName: "db_new", DBType: "postgres"}
+	applyCreateDBConnect(&pg)
+	if connectDB(pg) != "postgres" || pg.DBName != "db_new" || pg.NoDefaultDB {
+		t.Fatalf("pg %+v", pg)
+	}
+}
+
 func TestRunCreateDBAllowsEmptyLogicalDB(t *testing.T) {
 	res := Run(context.Background(), store.IssueTypeCreateDB, "CREATE DATABASE db_app;", Target{
 		Host: "127.0.0.1", Port: 1, Username: "u", DBType: "postgres",

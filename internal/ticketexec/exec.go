@@ -36,6 +36,8 @@ type Target struct {
 	DBName    string
 	DBType    string
 	ConnectDB string // 实际连库名；建库工单连管理库，与 DBName（新建库）分离
+	// NoDefaultDB 为真时连接不带默认库。建库的 MySQL/StarRocks 使用，避免连到还不存在的新库。
+	NoDefaultDB bool
 	// LongStmtTimeout PG 长耗时语句单条超时；<=0 用 DefaultLongStmtTimeout
 	LongStmtTimeout time.Duration
 	// LockTimeout PG DML 获取锁的最长等待时间；<=0 表示不设置。
@@ -121,10 +123,26 @@ func AdminConnectDB(dbType string) string {
 }
 
 func connectDB(t Target) string {
+	if t.NoDefaultDB {
+		return ""
+	}
 	if s := strings.TrimSpace(t.ConnectDB); s != "" {
 		return s
 	}
 	return strings.TrimSpace(t.DBName)
+}
+
+// applyCreateDBConnect 建库先连已有库。PostgreSQL 连 postgres；MySQL/StarRocks 不指定库，不退回新库名。
+func applyCreateDBConnect(t *Target) {
+	if t == nil {
+		return
+	}
+	if strings.TrimSpace(t.ConnectDB) == "" {
+		t.ConnectDB = AdminConnectDB(t.DBType)
+	}
+	if strings.TrimSpace(t.ConnectDB) == "" {
+		t.NoDefaultDB = true
+	}
 }
 
 func CanRetry(status string) bool {
@@ -197,9 +215,7 @@ func Run(ctx context.Context, issueType string, sqlContent string, t Target) *Re
 	canExec := Executable(t.DBType)
 	if issueType == store.IssueTypeCreateDB {
 		canExec = createdbExecutable(t.DBType)
-		if strings.TrimSpace(t.ConnectDB) == "" {
-			t.ConnectDB = AdminConnectDB(t.DBType)
-		}
+		applyCreateDBConnect(&t)
 	}
 	if !canExec {
 		res.Skipped = true
