@@ -39,6 +39,15 @@ interface AuditRow {
 
 const PAGE_SIZE = 10
 
+function queryFailText(e: any): string {
+  const server = e?.response?.data?.message
+  if (typeof server === 'string' && server.trim()) return server
+  const code = String(e?.code || '')
+  const msg = String(e?.message || '')
+  if (code === 'ECONNABORTED' || /timeout/i.test(msg)) return '查询超时，请再试一次'
+  return msg || '查询失败'
+}
+
 function fmtTime(v?: string) {
   if (!v) return '-'
   const d = new Date(v)
@@ -98,13 +107,12 @@ function GrantsPanel() {
           page: nextPage,
           page_size: PAGE_SIZE,
         },
+        silent: true,
       })
       setRows(data.data || [])
       setTotal(data.total || 0)
     } catch (e: any) {
-      message.error(e?.response?.data?.message || '查询失败')
-      setRows([])
-      setTotal(0)
+      message.error(queryFailText(e))
     } finally {
       setLoading(false)
     }
@@ -431,7 +439,7 @@ function GrantsPanel() {
 
 function ApiAuditsPanel() {
   const [rows, setRows] = useState<AuditRow[]>([])
-  const [total, setTotal] = useState(0)
+  const [hasMore, setHasMore] = useState(false)
   const [loading, setLoading] = useState(false)
   const [username, setUsername] = useState('')
   const [clientType, setClientType] = useState('')
@@ -447,9 +455,12 @@ function ApiAuditsPanel() {
           page: nextPage,
           page_size: PAGE_SIZE,
         },
+        silent: true,
       })
       setRows(data.data || [])
-      setTotal(data.total || 0)
+      setHasMore(!!data.has_more)
+    } catch (e: any) {
+      message.error(queryFailText(e))
     } finally {
       setLoading(false)
     }
@@ -508,7 +519,8 @@ function ApiAuditsPanel() {
         style={{ marginTop: 12, textAlign: 'right' }}
         current={page}
         pageSize={PAGE_SIZE}
-        total={total}
+        total={hasMore ? (page + 1) * PAGE_SIZE : Math.max(page, 1) * PAGE_SIZE}
+        hideOnSinglePage
         onChange={(p) => {
           setPage(p)
           load(p)
@@ -519,12 +531,15 @@ function ApiAuditsPanel() {
 }
 
 export default function ClientAccess() {
+  const [tab, setTab] = useState('grants')
   return (
     <div className="ops-page">
       <Tabs
+        activeKey={tab}
+        onChange={setTab}
         items={[
           { key: 'grants', label: '访问授权', children: <GrantsPanel /> },
-          { key: 'api', label: '接口审计', children: <ApiAuditsPanel /> },
+          { key: 'api', label: '接口审计', children: tab === 'api' ? <ApiAuditsPanel /> : null },
         ]}
       />
     </div>

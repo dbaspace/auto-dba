@@ -47,6 +47,62 @@ func TestFilterAllowedTenantsAndPATExpiry(t *testing.T) {
 	}
 }
 
+func TestPATDisplayStatus(t *testing.T) {
+	now := time.Date(2026, 12, 9, 3, 0, 0, 0, time.UTC)
+	past := now.Add(-time.Hour).Format(time.RFC3339)
+	if got := PATDisplayStatus("", past, now); got != "expired" {
+		t.Fatalf("未吊销但已过期: %s", got)
+	}
+	if got := PATDisplayStatus("", "", now); got != ClientAccessStatusActive {
+		t.Fatalf("过期时间为空: %s", got)
+	}
+	if got := PATDisplayStatus(now.Format(time.RFC3339), past, now); got != ClientAccessStatusRevoked {
+		t.Fatalf("已吊销优先: %s", got)
+	}
+}
+
+func TestSelectClientPATsActiveExcludesExpired(t *testing.T) {
+	now := time.Date(2026, 12, 9, 3, 0, 0, 0, time.UTC)
+	rows := []ClientPAT{
+		{Name: "old", TokenPrefix: "adba_pat_old", ExpiresAt: now.Add(-time.Hour).Format(time.RFC3339)},
+		{Name: "keep", TokenPrefix: "adba_pat_keep"},
+		{Name: "gone", TokenPrefix: "adba_pat_gone", RevokedAt: now.Format(time.RFC3339), ExpiresAt: now.Add(-time.Hour).Format(time.RFC3339)},
+	}
+	got := SelectClientPATs(rows, "active", "", false, now)
+	if len(got) != 1 || got[0].Name != "keep" || got[0].Status != ClientAccessStatusActive {
+		t.Fatalf("有效应只剩未过期: %+v", got)
+	}
+	all := SelectClientPATs(rows, "", "", false, now)
+	if len(all) != 3 {
+		t.Fatalf("空状态应保留全部: %d", len(all))
+	}
+}
+
+func TestMatchPATKeyword(t *testing.T) {
+	if !MatchPATKeyword("mcp", "adba_pat_0a18", "cli", "alice", "0a18", false) {
+		t.Fatal("前缀应匹配")
+	}
+	if MatchPATKeyword("mcp", "adba_pat_0a18", "cli", "alice", "alice", false) {
+		t.Fatal("非管理员不按用户名匹配")
+	}
+	if !MatchPATKeyword("mcp", "adba_pat_0a18", "cli", "alice", "alice", true) {
+		t.Fatal("管理员按用户名匹配")
+	}
+	if MatchPATKeyword("mcp", "adba_pat_0a18", "cli", "alice", "deadbeefhash", true) {
+		t.Fatal("不匹配哈希")
+	}
+	if !MatchPATKeyword("mcp", "adba_pat_0a18", "cli", "alice", "", true) {
+		t.Fatal("空关键字应保留")
+	}
+	got := SelectClientPATs([]ClientPAT{
+		{Name: "mcp", TokenPrefix: "adba_pat_0a18", ClientType: "cli", Username: "alice"},
+		{Name: "other", TokenPrefix: "adba_pat_ffff", ClientType: "mcp", Username: "bob"},
+	}, "active", "0a18", true, time.Date(2026, 12, 9, 0, 0, 0, 0, time.UTC))
+	if len(got) != 1 || got[0].TokenPrefix != "adba_pat_0a18" {
+		t.Fatalf("搜索应先于分页收窄: %+v", got)
+	}
+}
+
 func TestNormalizeClientScopes(t *testing.T) {
 	if got := NormalizeClientScopes(""); got != ClientScopeQuery {
 		t.Fatalf("empty -> %q", got)

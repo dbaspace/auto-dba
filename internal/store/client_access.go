@@ -1,6 +1,7 @@
 package store
 
 import (
+	"context"
 	"crypto/rand"
 	"crypto/sha256"
 	"database/sql"
@@ -131,9 +132,11 @@ func (g *ClientAccessGrant) EffectiveQueryTimeout() time.Duration {
 type ClientPAT struct {
 	ID          string `json:"id"`
 	UserID      string `json:"user_id"`
+	Username    string `json:"username,omitempty"`
 	GrantID     string `json:"grant_id"`
 	Name        string `json:"name"`
 	TokenPrefix string `json:"token_prefix"`
+	Status      string `json:"status,omitempty"`
 	Scopes      string `json:"scopes"`
 	ClientType  string `json:"client_type"` // mcp | cli | local_ai | machine
 	ExpiresAt   string `json:"expires_at,omitempty"`
@@ -191,6 +194,9 @@ func (d *DB) ensureClientAccessSchema() error {
 		return err
 	}
 	if _, err = d.db.Exec(`CREATE INDEX IF NOT EXISTS idx_client_access_grants_user ON tbl_client_access_grants(user_id, status)`); err != nil {
+		return err
+	}
+	if _, err = d.db.Exec(`CREATE INDEX IF NOT EXISTS idx_client_access_grants_status_created ON tbl_client_access_grants(status, created_at DESC)`); err != nil {
 		return err
 	}
 	_, err = d.db.Exec(`CREATE TABLE IF NOT EXISTS tbl_client_pats (
@@ -339,6 +345,10 @@ func (d *DB) ClientAccessEnforceMachinePAT() bool {
 }
 
 func grantExpired(expiresAt string) bool {
+	return patExpired(expiresAt, time.Now())
+}
+
+func patExpired(expiresAt string, now time.Time) bool {
 	expiresAt = strings.TrimSpace(expiresAt)
 	if expiresAt == "" {
 		return false
@@ -347,7 +357,61 @@ func grantExpired(expiresAt string) bool {
 	if err != nil {
 		return false
 	}
-	return time.Now().After(t)
+	return now.After(t)
+}
+
+// PATDisplayStatus 已吊销优先于已过期，过期时间为空仍是有效。
+func PATDisplayStatus(revokedAt, expiresAt string, now time.Time) string {
+	if strings.TrimSpace(revokedAt) != "" {
+		return ClientAccessStatusRevoked
+	}
+	if patExpired(expiresAt, now) {
+		return "expired"
+	}
+	return ClientAccessStatusActive
+}
+
+// MatchPATKeyword 空关键字匹配全部。只看名称、前缀、类型；管理员才看用户名。
+func MatchPATKeyword(name, prefix, clientType, username, keyword string, matchUsername bool) bool {
+	keyword = strings.ToLower(strings.TrimSpace(keyword))
+	if keyword == "" {
+		return true
+	}
+	fields := []string{name, prefix, clientType}
+	if matchUsername {
+		fields = append(fields, username)
+	}
+	for _, f := range fields {
+		if strings.Contains(strings.ToLower(f), keyword) {
+			return true
+		}
+	}
+	return false
+}
+
+// SelectClientPATs 先标状态再按状态和关键字收窄，保持原有顺序。
+func SelectClientPATs(rows []ClientPAT, status, keyword string, matchUsername bool, now time.Time) []ClientPAT {
+	out := make([]ClientPAT, 0, len(rows))
+	for _, it := range rows {
+		it.Status = PATDisplayStatus(it.RevokedAt, it.ExpiresAt, now)
+		if !patStatusWanted(it.Status, status) {
+			continue
+		}
+		if !MatchPATKeyword(it.Name, it.TokenPrefix, it.ClientType, it.Username, keyword, matchUsername) {
+			continue
+		}
+		out = append(out, it)
+	}
+	return out
+}
+
+func patStatusWanted(got, want string) bool {
+	switch strings.ToLower(strings.TrimSpace(want)) {
+	case "", "all":
+		return true
+	default:
+		return got == want
+	}
 }
 
 func (d *DB) CreateClientAccessGrant(it *ClientAccessGrant) error {
@@ -458,7 +522,7 @@ func (d *DB) GetClientAccessGrant(id string) (*ClientAccessGrant, error) {
 	return scanClientAccessGrant(row)
 }
 
-func (d *DB) ListClientAccessGrants(username, status string, page, pageSize int) ([]ClientAccessGrant, int, error) {
+func (d *DB) ListClientAccessGrants(ctx context.Context, username, status string, page, pageSize int) ([]ClientAccessGrant, int, error) {
 	if page <= 0 {
 		page = 1
 	}
@@ -477,7 +541,7 @@ func (d *DB) ListClientAccessGrants(username, status string, page, pageSize int)
 		args = append(args, like, like)
 	}
 	var total int
-	if err := d.QueryRow(`SELECT COUNT(1) FROM tbl_client_access_grants g
+	if err := d.QueryRowContext(ctx, `SELECT COUNT(1) FROM tbl_client_access_grants g
 		LEFT JOIN tbl_users u ON u.id=g.user_id `+where, args...).Scan(&total); err != nil {
 		return nil, 0, err
 	}
@@ -486,7 +550,7 @@ func (d *DB) ListClientAccessGrants(username, status string, page, pageSize int)
 		FROM tbl_client_access_grants g
 		LEFT JOIN tbl_users u ON u.id=g.user_id ` + where + ` ORDER BY g.created_at DESC LIMIT ? OFFSET ?`
 	args = append(args, pageSize, (page-1)*pageSize)
-	rows, err := d.Query(q, args...)
+	rows, err := d.QueryContext(ctx, q, args...)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -595,8 +659,21 @@ func (d *DB) CreateClientPAT(it *ClientPAT, rawToken string) error {
 }
 
 func (d *DB) ListClientPATsByUser(userID string) ([]ClientPAT, error) {
-	rows, err := d.Query(`SELECT id, user_id, grant_id, name, token_prefix, scopes, client_type, expires_at, last_used_at, revoked_at, created_at
-		FROM tbl_client_pats WHERE user_id=? ORDER BY created_at DESC`, strings.TrimSpace(userID))
+	return d.ListClientPATRows(context.Background(), userID)
+}
+
+// ListClientPATRows 按创建时间倒序列出令牌。userID 为空时列出全部用户。不读取 token_hash。
+func (d *DB) ListClientPATRows(ctx context.Context, userID string) ([]ClientPAT, error) {
+	q := `SELECT p.id, p.user_id, COALESCE(u.username,''), p.grant_id, p.name, p.token_prefix, p.scopes, p.client_type, p.expires_at, p.last_used_at, p.revoked_at, p.created_at
+		FROM tbl_client_pats p
+		LEFT JOIN tbl_users u ON u.id = p.user_id`
+	args := []any{}
+	if s := strings.TrimSpace(userID); s != "" {
+		q += ` WHERE p.user_id=?`
+		args = append(args, s)
+	}
+	q += ` ORDER BY p.created_at DESC`
+	rows, err := d.QueryContext(ctx, q, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -604,7 +681,7 @@ func (d *DB) ListClientPATsByUser(userID string) ([]ClientPAT, error) {
 	out := []ClientPAT{}
 	for rows.Next() {
 		var it ClientPAT
-		if err := rows.Scan(&it.ID, &it.UserID, &it.GrantID, &it.Name, &it.TokenPrefix, &it.Scopes, &it.ClientType,
+		if err := rows.Scan(&it.ID, &it.UserID, &it.Username, &it.GrantID, &it.Name, &it.TokenPrefix, &it.Scopes, &it.ClientType,
 			&it.ExpiresAt, &it.LastUsedAt, &it.RevokedAt, &it.CreatedAt); err != nil {
 			return nil, err
 		}
@@ -766,7 +843,8 @@ type ClientAPIAuditFilter struct {
 	PageSize   int
 }
 
-func (d *DB) ListClientAPIAudits(f ClientAPIAuditFilter) ([]ClientAPIAudit, int, error) {
+// ListClientAPIAudits 按创建时间取当前页。多取一行判断还有没有下一页，不对整张审计表 COUNT。
+func (d *DB) ListClientAPIAudits(ctx context.Context, f ClientAPIAuditFilter) ([]ClientAPIAudit, bool, error) {
 	if f.Page <= 0 {
 		f.Page = 1
 	}
@@ -783,16 +861,12 @@ func (d *DB) ListClientAPIAudits(f ClientAPIAuditFilter) ([]ClientAPIAudit, int,
 		where += ` AND client_type=?`
 		args = append(args, strings.ToLower(s))
 	}
-	var total int
-	if err := d.QueryRow(`SELECT COUNT(1) FROM tbl_client_api_audits `+where, args...).Scan(&total); err != nil {
-		return nil, 0, err
-	}
 	q := `SELECT id, user_id, username, token_id, client_type, method, path, resource, ip, user_agent, status, latency_ms, message, created_at
 		FROM tbl_client_api_audits ` + where + ` ORDER BY created_at DESC LIMIT ? OFFSET ?`
-	args = append(args, f.PageSize, (f.Page-1)*f.PageSize)
-	rows, err := d.Query(q, args...)
+	args = append(args, f.PageSize+1, (f.Page-1)*f.PageSize)
+	rows, err := d.QueryContext(ctx, q, args...)
 	if err != nil {
-		return nil, 0, err
+		return nil, false, err
 	}
 	defer rows.Close()
 	out := []ClientAPIAudit{}
@@ -800,9 +874,16 @@ func (d *DB) ListClientAPIAudits(f ClientAPIAuditFilter) ([]ClientAPIAudit, int,
 		var it ClientAPIAudit
 		if err := rows.Scan(&it.ID, &it.UserID, &it.Username, &it.TokenID, &it.ClientType, &it.Method, &it.Path, &it.Resource,
 			&it.IP, &it.UserAgent, &it.Status, &it.LatencyMS, &it.Message, &it.CreatedAt); err != nil {
-			return nil, 0, err
+			return nil, false, err
 		}
 		out = append(out, it)
 	}
-	return out, total, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, false, err
+	}
+	hasMore := len(out) > f.PageSize
+	if hasMore {
+		out = out[:f.PageSize]
+	}
+	return out, hasMore, nil
 }

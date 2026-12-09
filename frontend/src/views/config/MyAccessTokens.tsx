@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react'
-import { Alert, Button, Input, InputNumber, Modal, Popconfirm, Select, Space, Tag, Typography, message } from 'antd'
+import { Alert, Button, Input, InputNumber, Modal, Pagination, Popconfirm, Select, Space, Tag, Typography, message } from 'antd'
 import ResponsiveTable from '../../components/ResponsiveTable'
 import api from '../../api/request'
 import { KEEPLUS_FILES, matchKeeplusName } from './keeplusDownload'
@@ -14,14 +14,32 @@ interface StatusData {
 
 interface PatRow {
   id?: string
+  user_id?: string
+  username?: string
   name?: string
   token_prefix?: string
   scopes?: string
   client_type?: string
+  status?: string
   expires_at?: string
   last_used_at?: string
   revoked_at?: string
   created_at?: string
+}
+
+const PAT_PAGE_SIZE = 20
+
+function currentUserId(): string {
+  try {
+    return String(JSON.parse(localStorage.getItem('user') || '{}').id || '').trim()
+  } catch {
+    return ''
+  }
+}
+
+function rowStatus(r: PatRow): string {
+  if (r.status) return r.status
+  return r.revoked_at ? 'revoked' : 'active'
 }
 
 function fmtTime(v?: string) {
@@ -35,6 +53,12 @@ function fmtTime(v?: string) {
 export default function MyAccessTokens() {
   const [status, setStatus] = useState<StatusData>({})
   const [rows, setRows] = useState<PatRow[]>([])
+  const [total, setTotal] = useState(0)
+  const [page, setPage] = useState(1)
+  const [keyword, setKeyword] = useState('')
+  const [appliedKeyword, setAppliedKeyword] = useState('')
+  const [statusFilter, setStatusFilter] = useState('')
+  const [isAdmin, setIsAdmin] = useState(false)
   const [loading, setLoading] = useState(false)
   const [open, setOpen] = useState(false)
   const [name, setName] = useState('mcp')
@@ -44,15 +68,26 @@ export default function MyAccessTokens() {
   const [keeplus, setKeeplus] = useState<Record<string, { exists?: boolean }>>({})
   const [matched, setMatched] = useState('')
 
-  async function load() {
+  async function load(nextPage = page, override?: { q?: string; status?: string }) {
+    const q = override?.q !== undefined ? override.q : appliedKeyword
+    const stFilter = override?.status !== undefined ? override.status : statusFilter
     setLoading(true)
     try {
       const [st, list] = await Promise.all([
         api.get('/client-access/me'),
-        api.get('/client-access/pats'),
+        api.get('/client-access/pats', {
+          params: {
+            q: String(q || '').trim() || undefined,
+            status: String(stFilter || '').trim() || undefined,
+            page: nextPage,
+            page_size: PAT_PAGE_SIZE,
+          },
+        }),
       ])
       setStatus(st.data || {})
       setRows(list.data?.data || [])
+      setTotal(list.data?.total || 0)
+      setIsAdmin(!!list.data?.is_admin)
     } catch (e: any) {
       message.error(e?.response?.data?.message || '加载失败')
     } finally {
@@ -173,10 +208,57 @@ export default function MyAccessTokens() {
         </p>
       </div>
       <div className="toolbar">
+        <Input
+          allowClear
+          placeholder={isAdmin ? '名称、前缀、类型或用户名' : '名称、前缀或类型'}
+          value={keyword}
+          onChange={(e) => {
+            const v = e.target.value
+            setKeyword(v)
+            if (!v.trim() && appliedKeyword) {
+              setAppliedKeyword('')
+              setPage(1)
+              void load(1, { q: '' })
+            }
+          }}
+          onPressEnter={() => {
+            const q = keyword.trim()
+            setAppliedKeyword(q)
+            setPage(1)
+            void load(1, { q })
+          }}
+          style={{ width: 240 }}
+        />
+        <Select
+          value={statusFilter}
+          onChange={(v) => {
+            const next = v || ''
+            setStatusFilter(next)
+            setPage(1)
+            void load(1, { status: next })
+          }}
+          style={{ width: 120 }}
+          options={[
+            { value: '', label: '全部' },
+            { value: 'active', label: '有效' },
+            { value: 'expired', label: '已过期' },
+            { value: 'revoked', label: '已吊销' },
+          ]}
+        />
+        <Button
+          onClick={() => {
+            const q = keyword.trim()
+            setAppliedKeyword(q)
+            setPage(1)
+            void load(1, { q })
+          }}
+        >
+          查询
+        </Button>
         <Button type="primary" disabled={!status.has_grant} onClick={() => setOpen(true)}>
           签发令牌
         </Button>
-        <Button onClick={load}>刷新</Button>
+        <Button onClick={() => load()}>刷新</Button>
       </div>
       <ResponsiveTable
         rowKey="id"
@@ -184,6 +266,7 @@ export default function MyAccessTokens() {
         dataSource={rows}
         pagination={false}
         columns={[
+          ...(isAdmin ? [{ title: '用户', dataIndex: 'username', width: 120 }] : []),
           { title: '名称', dataIndex: 'name', width: 120 },
           { title: '前缀', dataIndex: 'token_prefix', width: 160 },
           { title: '类型', dataIndex: 'client_type', width: 100 },
@@ -191,27 +274,53 @@ export default function MyAccessTokens() {
           {
             title: '状态',
             width: 90,
-            render: (_: any, r: PatRow) =>
-              r.revoked_at ? <Tag>已吊销</Tag> : <Tag color="green">有效</Tag>,
+            render: (_: any, r: PatRow) => {
+              const st = rowStatus(r)
+              if (st === 'revoked') return <Tag>已吊销</Tag>
+              if (st === 'expired') return <Tag>已过期</Tag>
+              return <Tag color="green">有效</Tag>
+            },
           },
-          { title: '过期', dataIndex: 'expires_at', width: 170, render: fmtTime },
+          {
+            title: '过期',
+            dataIndex: 'expires_at',
+            width: 220,
+            render: (v: string, r: PatRow) => (
+              <span>
+                {fmtTime(v)}
+                {rowStatus(r) === 'expired' ? <Tag style={{ marginLeft: 6 }}>已过期</Tag> : null}
+              </span>
+            ),
+          },
           { title: '最近使用', dataIndex: 'last_used_at', width: 170, render: fmtTime },
           { title: '创建', dataIndex: 'created_at', width: 170, render: fmtTime },
           {
             title: '操作',
             width: 90,
-            render: (_: any, r: PatRow) =>
-              !r.revoked_at ? (
+            render: (_: any, r: PatRow) => {
+              const mine = !isAdmin || (!!r.user_id && r.user_id === currentUserId())
+              if (rowStatus(r) === 'revoked' || !mine) return '-'
+              return (
                 <Popconfirm title="确认吊销该令牌？" onConfirm={() => revoke(r.id)}>
                   <Button type="link" danger size="small">
                     吊销
                   </Button>
                 </Popconfirm>
-              ) : (
-                '-'
-              ),
+              )
+            },
           },
         ]}
+      />
+      <Pagination
+        style={{ marginTop: 12, textAlign: 'right' }}
+        current={page}
+        pageSize={PAT_PAGE_SIZE}
+        total={total}
+        onChange={(p) => {
+          setPage(p)
+          void load(p)
+        }}
+        hideOnSinglePage
       />
       <Modal title="签发个人访问令牌" open={open} onCancel={() => setOpen(false)} onOk={createPAT} okText="签发">
         <Space direction="vertical" style={{ width: '100%' }} size="middle">

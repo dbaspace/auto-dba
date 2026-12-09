@@ -8,6 +8,7 @@ import (
 	neturl "net/url"
 	"os"
 	"strings"
+	"time"
 )
 
 // Main 执行 keeplus。args 不含程序名。
@@ -28,6 +29,8 @@ func Main(args []string, in io.Reader, out, errOut io.Writer) int {
 		return cmdTables(args[1:], out, errOut)
 	case "query":
 		return cmdQuery(args[1:], out, errOut)
+	case "compare":
+		return cmdCompare(args[1:], out, errOut)
 	case "instances":
 		return cmdInstances(args[1:], out, errOut)
 	case "redis":
@@ -76,6 +79,64 @@ func cmdAuth(args []string, in io.Reader, out, errOut io.Writer) int {
 		return 1
 	}
 	return 0
+}
+
+func cmdCompare(args []string, out, errOut io.Writer) int {
+	fs := flag.NewFlagSet("compare", flag.ContinueOnError)
+	fs.SetOutput(errOut)
+	left := fs.String("left", "", "源端，环境或域名/库名")
+	right := fs.String("right", "", "目标端，环境或域名/库名")
+	tables := fs.String("tables", "", "表名或前缀，逗号分隔")
+	schema := fs.String("schema", "", "PostgreSQL schema，默认 public")
+	withSQL := fs.Bool("sql", false, "输出修复 SQL，不执行")
+	url, token := authFlags(fs)
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	wantTables := strings.TrimSpace(*tables) != ""
+	if strings.TrimSpace(*left) == "" || strings.TrimSpace(*right) == "" {
+		fmt.Fprintln(errOut, compareUsageText(wantTables))
+		return 2
+	}
+	client, code := openClient(*url, *token, errOut)
+	if code != 0 {
+		return code
+	}
+	body := map[string]any{"left": strings.TrimSpace(*left), "right": strings.TrimSpace(*right)}
+	if wantTables {
+		body["tables"] = splitCSV(*tables)
+	}
+	if strings.TrimSpace(*schema) != "" {
+		body["schema"] = strings.TrimSpace(*schema)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+	defer cancel()
+	text, err := client.Compare(ctx, body, *withSQL)
+	if err != nil {
+		fmt.Fprintln(errOut, err.Error())
+		return 1
+	}
+	fmt.Fprintln(out, text)
+	return 0
+}
+
+func compareUsageText(withTables bool) string {
+	msg := "用法：keeplus compare --left <环境或域名>/<库名> --right <环境或域名>/<库名>"
+	if withTables {
+		msg += " --tables <表名或前缀>"
+	}
+	return msg + "\n--left 是源，--right 是目标。修复 SQL 只描述让目标对齐源。"
+}
+
+func splitCSV(raw string) []string {
+	var out []string
+	for _, part := range strings.Split(raw, ",") {
+		part = strings.TrimSpace(part)
+		if part != "" {
+			out = append(out, part)
+		}
+	}
+	return out
 }
 
 func cmdCatalog(args []string, out, errOut io.Writer) int {
@@ -457,6 +518,7 @@ const usageText = `keeplus 用个人访问令牌查询平台上已授权的库�
   keeplus catalog
   keeplus tables --database <库名、id 或 域名/库名>
   keeplus query --database <库名、id 或 域名/库名> --sql "<只读 SQL>"
+  keeplus compare --left <环境或域名>/<库名> --right <环境或域名>/<库名>
   keeplus instances --engine redis|kafka
   keeplus redis --instance <实例> --db 0 --command "GET k"
   keeplus kafka topics --instance <实例>

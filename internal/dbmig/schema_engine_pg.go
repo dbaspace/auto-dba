@@ -18,10 +18,7 @@ func (schemaEnginePG) FetchAndDiff(ctx context.Context, left, right *sql.DB, lef
 		return TableSchemaDiff{}, fmt.Errorf("读右侧结构: %w", err)
 	}
 	diffs := diffPGTableSchema(ls, rs)
-	if len(diffs) == 0 {
-		return TableSchemaDiff{Table: table, Status: "match", Message: "结构一致"}, nil
-	}
-	return TableSchemaDiff{Table: table, Status: "differ", Message: fmt.Sprintf("%d 处差异", len(diffs)), Diffs: diffs}, nil
+	return finishTableDiff(table, diffs), nil
 }
 
 func (schemaEnginePG) DiffRoutines(ctx context.Context, left, right *sql.DB, leftSchema, rightSchema string) []TableSchemaDiff {

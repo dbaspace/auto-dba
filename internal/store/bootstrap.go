@@ -158,6 +158,9 @@ func (d *DB) migrateFast() error {
 			if err := d.ensureClientAccessSchema(); err != nil {
 				return err
 			}
+			if err := d.ensureSchemaCompareOptionsColumn(); err != nil {
+				return err
+			}
 			log.Printf("migrate: skip (schema_version=%s) in %s", SchemaVersion, time.Since(t0).Round(time.Millisecond))
 			return nil
 		}

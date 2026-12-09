@@ -27,9 +27,9 @@ func selectSchemaEngine(engine string) (schemaEngine, error) {
 	switch store.NormalizeDBType(engine) {
 	case "postgres":
 		return schemaEnginePG{}, nil
-	case "mysql", "tidb", "oceanbase":
+	case "mysql", "tidb", "oceanbase", "starrocks":
 		return schemaEngineMySQL{}, nil
 	default:
-		return nil, fmt.Errorf("仅支持 MySQL / PostgreSQL 结构对比")
+		return nil, fmt.Errorf("仅支持 MySQL / PostgreSQL / StarRocks 结构对比")
 	}
 }

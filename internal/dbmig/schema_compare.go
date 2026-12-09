@@ -60,6 +60,7 @@ type pgTableSchemaInfo struct {
 	ForceRowSecurity bool
 	Policies         []pgPolicyInfo
 	Triggers         []pgTriggerInfo
+	Uncollected      []string
 }
 
 func fetchPGTableSchemaInfo(ctx context.Context, db *sql.DB, schema, table string) (*pgTableSchemaInfo, error) {
@@ -78,24 +79,26 @@ func fetchPGTableSchemaInfo(ctx context.Context, db *sql.DB, schema, table strin
 
 	cons, err := fetchPGConstraintsInfo(ctx, db, schema, table)
 	if err != nil {
-		return nil, err
-	}
-	for _, c := range cons {
-		if c.Type == "f" {
-			out.ForeignKeys = append(out.ForeignKeys, c)
-		} else {
-			out.Constraints = append(out.Constraints, c)
+		out.Uncollected = append(out.Uncollected, "约束")
+	} else {
+		for _, c := range cons {
+			if c.Type == "f" {
+				out.ForeignKeys = append(out.ForeignKeys, c)
+			} else {
+				out.Constraints = append(out.Constraints, c)
+			}
 		}
 	}
 
 	idxs, err := fetchPGIndexesInfo(ctx, db, schema, table)
 	if err != nil {
-		return nil, err
+		out.Uncollected = append(out.Uncollected, "索引")
+	} else {
+		out.Indexes = idxs
 	}
-	out.Indexes = idxs
 
 	if err := fetchPGTableExtras(ctx, db, schema, table, out); err != nil {
-		return nil, err
+		out.Uncollected = append(out.Uncollected, "注释")
 	}
 	return out, nil
 }

@@ -353,6 +353,8 @@ func Init(e *gin.Engine, d Deps) {
 	secured.POST("/databases/:id/assign-tenant", requireURN(store.URNTenantsImpersonate), d.DB.AssignTenant)
 	secured.DELETE("/databases/:id", requireURN(store.URNDatabasesDelete), d.DB.Delete)
 	secured.GET("/query/catalog", d.DB.QueryCatalog)
+	secured.POST("/query/schema-compare", d.Migration.PATSchemaCompareCreate)
+	secured.GET("/query/schema-compare/:id", d.Migration.PATSchemaCompareGet)
 	secured.POST("/query", d.DB.Query)
 	secured.POST("/query/client-timeout", d.DB.QueryClientTimeout)
 	secured.POST("/query/table-info", d.DB.TableInfo)

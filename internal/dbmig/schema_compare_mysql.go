@@ -10,13 +10,13 @@ import (
 // ---- MySQL 表结构快照 ----
 
 type mysqlColInfo struct {
-	Name      string
-	Type      string
-	Nullable  bool
-	Default   sql.NullString
-	Extra     string
-	Comment   string
-	Ordinal   int
+	Name     string
+	Type     string
+	Nullable bool
+	Default  sql.NullString
+	Extra    string
+	Comment  string
+	Ordinal  int
 }
 
 type mysqlConstraintInfo struct {
@@ -57,6 +57,7 @@ type mysqlTableInfo struct {
 	ForeignKeys  []mysqlFKInfo
 	TableComment string
 	Triggers     []mysqlTriggerInfo
+	Uncollected  []string
 }
 
 type mysqlRoutineInfo struct {
@@ -82,15 +83,18 @@ WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ?`, table).Scan(&out.TableComme
 
 	cons, backed, err := fetchMySQLConstraintsAndIndexBacked(ctx, db, table)
 	if err != nil {
-		return nil, err
+		out.Uncollected = append(out.Uncollected, "约束")
+		backed = map[string]struct{}{}
+	} else {
+		out.Constraints = cons
 	}
-	out.Constraints = cons
 
 	idxs, err := fetchMySQLIndexes(ctx, db, table, backed)
 	if err != nil {
-		return nil, err
+		out.Uncollected = append(out.Uncollected, "索引")
+	} else {
+		out.Indexes = idxs
 	}
-	out.Indexes = idxs
 
 	fks, err := fetchMySQLForeignKeys(ctx, db, table)
 	if err != nil {

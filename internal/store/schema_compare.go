@@ -33,6 +33,7 @@ type SchemaCompareTask struct {
 	Progress          int             `json:"progress"`
 	ProgressMessage   string          `json:"progress_message,omitempty"`
 	CreatedBy         string          `json:"created_by,omitempty"`
+	OptionsJSON       string          `json:"-"`
 	StartedAt         string          `json:"started_at,omitempty"`
 	FinishedAt        string          `json:"finished_at,omitempty"`
 	CreatedAt         string          `json:"created_at"`
@@ -43,7 +44,7 @@ type SchemaCompareTask struct {
 
 const schemaCompareTaskCols = `id, status, left_instance_id, right_instance_id, left_db, right_db,
 	left_schema, right_schema, tables_json, engine, summary_json, result_json, COALESCE(fix_sql,''), error_message,
-	progress, progress_message, created_by, started_at, finished_at, created_at, updated_at`
+	progress, progress_message, created_by, started_at, finished_at, created_at, updated_at, COALESCE(options_json,'')`
 
 func attachSchemaCompareJSON(t *SchemaCompareTask, withResult bool) {
 	if t.TablesJSON != "" {
@@ -67,7 +68,7 @@ func scanSchemaCompareTask(s interface{ Scan(...any) error }, t *SchemaCompareTa
 	return s.Scan(
 		&t.ID, &t.Status, &t.LeftInstanceID, &t.RightInstanceID, &t.LeftDB, &t.RightDB,
 		&t.LeftSchema, &t.RightSchema, &t.TablesJSON, &t.Engine, &t.SummaryJSON, &t.ResultJSON, &t.FixSQL, &t.ErrorMessage,
-		&t.Progress, &t.ProgressMessage, &t.CreatedBy, &t.StartedAt, &t.FinishedAt, &t.CreatedAt, &t.UpdatedAt,
+		&t.Progress, &t.ProgressMessage, &t.CreatedBy, &t.StartedAt, &t.FinishedAt, &t.CreatedAt, &t.UpdatedAt, &t.OptionsJSON,
 	)
 }
 
@@ -98,11 +99,11 @@ func (d *DB) CreateSchemaCompareTask(t *SchemaCompareTask) error {
 		`INSERT INTO tbl_schema_compare_tasks(
 			id, status, left_instance_id, right_instance_id, left_db, right_db,
 			left_schema, right_schema, tables_json, engine, summary_json, result_json, fix_sql, error_message,
-			progress, progress_message, created_by, started_at, finished_at, created_at, updated_at
-		) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+			progress, progress_message, created_by, started_at, finished_at, created_at, updated_at, options_json
+		) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 		t.ID, t.Status, t.LeftInstanceID, t.RightInstanceID, t.LeftDB, t.RightDB,
 		t.LeftSchema, t.RightSchema, t.TablesJSON, t.Engine, t.SummaryJSON, t.ResultJSON, t.FixSQL, t.ErrorMessage,
-		t.Progress, t.ProgressMessage, t.CreatedBy, t.StartedAt, t.FinishedAt, t.CreatedAt, t.UpdatedAt,
+		t.Progress, t.ProgressMessage, t.CreatedBy, t.StartedAt, t.FinishedAt, t.CreatedAt, t.UpdatedAt, t.OptionsJSON,
 	)
 	if err != nil {
 		return err

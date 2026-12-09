@@ -167,6 +167,87 @@ func (h *HTTP) Tables(ctx context.Context, databaseID string) ([]string, error) 
 	return wrap.Data, nil
 }
 
+// Compare 创建结构对比并等到结束。withSQL 为真时附上修复 SQL，不执行。
+func (h *HTTP) Compare(ctx context.Context, body map[string]any, withSQL bool) (string, error) {
+	raw, err := h.do(ctx, http.MethodPost, "/query/schema-compare", body)
+	if err != nil {
+		return "", err
+	}
+	var created struct {
+		Data struct {
+			ID string `json:"id"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(raw, &created); err != nil {
+		return "", err
+	}
+	if strings.TrimSpace(created.Data.ID) == "" {
+		return "", fmt.Errorf("对比任务没有返回任务号")
+	}
+	deadline := time.Now().Add(2 * time.Minute)
+	for {
+		raw, err = h.do(ctx, http.MethodGet, "/query/schema-compare/"+url.PathEscape(created.Data.ID), nil)
+		if err != nil {
+			return "", err
+		}
+		var got struct {
+			Data struct {
+				Status       string         `json:"status"`
+				ErrorMessage string         `json:"error_message"`
+				FixSQL       string         `json:"fix_sql"`
+				Summary      map[string]any `json:"summary"`
+			} `json:"data"`
+		}
+		if err := json.Unmarshal(raw, &got); err != nil {
+			return "", err
+		}
+		switch got.Data.Status {
+		case "completed":
+			return formatCompareOutput(got.Data.Summary, got.Data.FixSQL, withSQL), nil
+		case "failed":
+			msg := strings.TrimSpace(got.Data.ErrorMessage)
+			if msg == "" {
+				msg = "对比失败"
+			}
+			return "", fmt.Errorf("%s", msg)
+		}
+		if time.Now().After(deadline) || ctx.Err() != nil {
+			msg := "对比超时"
+			if got.Data.ErrorMessage != "" {
+				msg = got.Data.ErrorMessage
+			}
+			return "", fmt.Errorf("%s", msg)
+		}
+		timer := time.NewTimer(time.Second)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return "", fmt.Errorf("对比超时")
+		case <-timer.C:
+		}
+	}
+}
+
+func formatCompareOutput(summary map[string]any, fixSQL string, withSQL bool) string {
+	text := ""
+	if summary != nil {
+		if v, ok := summary["text"].(string); ok {
+			text = strings.TrimSpace(v)
+		}
+	}
+	if text == "" {
+		text = "对比完成"
+	}
+	if !withSQL {
+		return text
+	}
+	fixSQL = strings.TrimSpace(fixSQL)
+	if fixSQL == "" {
+		return text
+	}
+	return text + "\n" + fixSQL
+}
+
 func (h *HTTP) Query(ctx context.Context, databaseID, sql string) (Result, error) {
 	body := map[string]string{"database_id": databaseID, "sql": sql}
 	raw, err := h.do(ctx, http.MethodPost, "/query", body)

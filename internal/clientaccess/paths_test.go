@@ -9,6 +9,11 @@ func TestWhitelistOK(t *testing.T) {
 	}{
 		{"POST", "/api/v1/query", true},
 		{"GET", "/api/v1/query/catalog", true},
+		{"POST", "/api/v1/query/schema-compare", true},
+		{"GET", "/api/v1/query/schema-compare/task-1", true},
+		{"GET", "/api/v1/query/schema-compare/task-1/export", false},
+		{"DELETE", "/api/v1/migration/schema-compare/tasks/task-1", false},
+		{"GET", "/api/v1/migration/schema-compare/tasks", false},
 		{"POST", "/api/v1/query/table-info", true},
 		{"GET", "/api/v1/databases/abc/tables", true},
 		{"GET", "/api/v1/databases/abc/extra/tables", false},

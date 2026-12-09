@@ -158,7 +158,8 @@ func (d *DB) migrate() error {
 			started_at TEXT NOT NULL DEFAULT '',
 			finished_at TEXT NOT NULL DEFAULT '',
 			created_at TEXT NOT NULL,
-			updated_at TEXT NOT NULL
+			updated_at TEXT NOT NULL,
+			options_json TEXT NOT NULL DEFAULT ''
 		)`,
 		`CREATE TABLE IF NOT EXISTS tbl_flashback_tasks (
 			id TEXT PRIMARY KEY,
@@ -1732,6 +1733,9 @@ func (d *DB) ensureFlashbackSchema() error {
 	if err := d.ensureSchemaCompareFixSQLColumn(); err != nil {
 		return err
 	}
+	if err := d.ensureSchemaCompareOptionsColumn(); err != nil {
+		return err
+	}
 	if err := d.ensureSyncSlotColumns(); err != nil {
 		return err
 	}
@@ -1882,6 +1886,23 @@ func (d *DB) ensureSchemaCompareFixSQLColumn() error {
 	}
 	if n == 0 {
 		if _, err := d.db.Exec(`ALTER TABLE tbl_schema_compare_tasks ADD COLUMN fix_sql TEXT NOT NULL DEFAULT ''`); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (d *DB) ensureSchemaCompareOptionsColumn() error {
+	var n int
+	err := d.db.QueryRow(`
+		SELECT COUNT(1) FROM information_schema.columns
+		WHERE table_name = 'tbl_schema_compare_tasks' AND column_name = 'options_json'
+	`).Scan(&n)
+	if err != nil {
+		return err
+	}
+	if n == 0 {
+		if _, err := d.db.Exec(`ALTER TABLE tbl_schema_compare_tasks ADD COLUMN options_json TEXT NOT NULL DEFAULT ''`); err != nil {
 			return err
 		}
 	}

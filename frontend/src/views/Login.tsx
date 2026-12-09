@@ -254,11 +254,22 @@ export default function Login() {
   const [captchaImg, setCaptchaImg] = useState('')
   const [captchaCode, setCaptchaCode] = useState('')
   const [retryAfter, setRetryAfter] = useState(0)
+  const [infoReady, setInfoReady] = useState(false)
+  const [allowManualLogin, setAllowManualLogin] = useState(false)
+  const [manualLogin, setManualLogin] = useState(false)
   const timerRef = useRef<number>(0)
   const ticketHandled = useRef(false)
+  const credentialsTouched = useRef(false)
+  const authModeRef = useRef(authMode)
+  authModeRef.current = authMode
+
+  function markCredentialsTouched() {
+    credentialsTouched.current = true
+  }
 
   const showModeSelect = authModes.length > 1
   const ssoAuthorize = authMode === 'sso' && ssoGrantMode === 'authorization_code'
+  const showForm = infoReady || manualLogin
 
   const modeOptions = useMemo(
     () => authModes.map((m) => ({ value: m, label: MODE_LABEL[m] || m })),
@@ -336,49 +347,109 @@ export default function Login() {
   }
 
   useEffect(() => {
-    api
-      .get('/info')
-      .then(({ data }) => {
-        const modes = Array.isArray(data.auth_modes) ? data.auth_modes.filter(Boolean) : ['platform']
-        const list = modes.length ? modes : ['platform']
-        setAuthModes(list)
-        const grant = String(data.sso_grant_mode || '')
-        setSsoGrantMode(grant)
-        const callbackURL = String(data.sso_callback_url || '').trim()
-        setSsoCallbackURL(callbackURL)
-        const echo = String(data.public_ip_echo || '').trim()
-        if (echo) setPublicIPEcho(echo)
-        setRegisterEnabled(!!data.user_register_enabled)
-        const priority = Array.isArray(data.auth_priority) ? data.auth_priority : []
-        let lastMode = ''
-        try {
-          lastMode = String(localStorage.getItem(LS_LAST_AUTH_MODE) || '').trim()
-        } catch {
-          lastMode = ''
-        }
-        const preferred =
-          (lastMode && list.includes(lastMode) ? lastMode : '') ||
-          priority.find((m: string) => list.includes(m)) ||
-          list.find((m) => m !== 'platform') ||
-          list[0]
+    let cancelled = false
+    let ready = false
+    let attempt = 0
+    let timer = 0
+    let seq = 0
+    let controller: AbortController | null = null
+
+    const applyInfo = (data: any) => {
+      const modes = Array.isArray(data.auth_modes) ? data.auth_modes.filter(Boolean) : ['platform']
+      const list = modes.length ? modes : ['platform']
+      setAuthModes(list)
+      const grant = String(data.sso_grant_mode || '')
+      setSsoGrantMode(grant)
+      const callbackURL = String(data.sso_callback_url || '').trim()
+      setSsoCallbackURL(callbackURL)
+      const echo = String(data.public_ip_echo || '').trim()
+      if (echo) setPublicIPEcho(echo)
+      setRegisterEnabled(!!data.user_register_enabled)
+      const priority = Array.isArray(data.auth_priority) ? data.auth_priority : []
+      let lastMode = ''
+      try {
+        lastMode = String(localStorage.getItem(LS_LAST_AUTH_MODE) || '').trim()
+      } catch {
+        lastMode = ''
+      }
+      const preferred =
+        (lastMode && list.includes(lastMode) ? lastMode : '') ||
+        priority.find((m: string) => list.includes(m)) ||
+        list.find((m) => m !== 'platform') ||
+        list[0]
+      if (!credentialsTouched.current) {
         setAuthMode(preferred)
         const creds = credentialsForMode(preferred)
         setUsername(creds.username)
         setPassword(creds.password)
         setRememberPassword(creds.rememberPassword)
         refreshAccountOptions(preferred)
-        if (list.includes('sso') && grant === 'authorization_code') {
-          setAuthHint('SSO 可输入账号密码登录，或使用下方跳转授权登录')
-          if (callbackURL && isLoopbackHostMismatch(window.location.origin, callbackURL)) {
-            message.warning('请统一使用 127.0.0.1 或 localhost 打开页面（与认证配置中的 SSO 回调一致）')
-          }
-        } else if (list.length > 1) {
-          setAuthHint(`可选认证方式：${list.map((m: string) => MODE_LABEL[m] || m).join(' / ')}`)
-        } else {
-          setAuthHint('')
+      } else {
+        const keepMode = list.includes(authModeRef.current) ? authModeRef.current : preferred
+        setAuthMode(keepMode)
+        refreshAccountOptions(keepMode)
+      }
+      if (list.includes('sso') && grant === 'authorization_code') {
+        setAuthHint('SSO 可输入账号密码登录，或使用下方跳转授权登录')
+        if (callbackURL && isLoopbackHostMismatch(window.location.origin, callbackURL)) {
+          message.warning('请统一使用 127.0.0.1 或 localhost 打开页面（与认证配置中的 SSO 回调一致）')
         }
-      })
-      .catch(() => {})
+      } else if (list.length > 1) {
+        setAuthHint(`可选认证方式：${list.map((m: string) => MODE_LABEL[m] || m).join(' / ')}`)
+      } else {
+        setAuthHint('')
+      }
+      setInfoReady(true)
+    }
+
+    const load = () => {
+      if (cancelled || ready) return
+      const my = ++seq
+      controller?.abort()
+      const ctrl = new AbortController()
+      controller = ctrl
+      api
+        .get('/info', { silent: true, signal: ctrl.signal })
+        .then(({ data }) => {
+          if (cancelled || my !== seq) return
+          ready = true
+          window.clearTimeout(timer)
+          applyInfo(data)
+        })
+        .catch(() => {
+          if (cancelled || ready || my !== seq) return
+          const delay = Math.min(3000, 500 * 2 ** Math.min(attempt, 4))
+          attempt += 1
+          window.clearTimeout(timer)
+          timer = window.setTimeout(load, delay)
+        })
+    }
+
+    const retryNow = () => {
+      if (cancelled || ready || document.visibilityState === 'hidden') return
+      window.clearTimeout(timer)
+      attempt = 0
+      load()
+    }
+
+    load()
+    const manualTimer = window.setTimeout(() => {
+      if (!cancelled && !ready) setAllowManualLogin(true)
+    }, 8000)
+    window.addEventListener('online', retryNow)
+    window.addEventListener('pageshow', retryNow)
+    document.addEventListener('visibilitychange', retryNow)
+    return () => {
+      cancelled = true
+      controller?.abort()
+      window.clearTimeout(timer)
+      window.clearTimeout(manualTimer)
+      window.removeEventListener('online', retryNow)
+      window.removeEventListener('pageshow', retryNow)
+      document.removeEventListener('visibilitychange', retryNow)
+    }
+    // 只在登录页挂载时拉一次配置，失败由内部定时器重试
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
 
   useEffect(() => {
@@ -549,6 +620,7 @@ export default function Login() {
             <BrandWordmark textOnly className="brand-wordmark-login" />
           </h2>
         </div>
+        {showForm ? (
         <form
           onSubmit={(e) => {
             e.preventDefault()
@@ -580,10 +652,12 @@ export default function Login() {
             options={accountOptions}
             value={username}
             onChange={(v) => {
+              markCredentialsTouched()
               clearCooldown()
               setUsername(v)
             }}
             onSelect={(v) => {
+              markCredentialsTouched()
               clearCooldown()
               applyAccount(authMode, v)
             }}
@@ -600,14 +674,20 @@ export default function Login() {
           <Input.Password
             style={{ marginBottom: 8 }}
             value={password}
-            onChange={(e) => setPassword(e.target.value)}
+            onChange={(e) => {
+              markCredentialsTouched()
+              setPassword(e.target.value)
+            }}
             placeholder="密码"
             disabled={ssoLoading}
           />
           <div style={{ marginBottom: 12 }}>
             <Checkbox
               checked={rememberPassword}
-              onChange={(e) => setRememberPassword(e.target.checked)}
+              onChange={(e) => {
+                markCredentialsTouched()
+                setRememberPassword(e.target.checked)
+              }}
               disabled={ssoLoading}
             >
               记住密码
@@ -666,14 +746,26 @@ export default function Login() {
             </Button>
           ) : null}
         </form>
-        {(error || cooldownHint) && (
+        ) : (
+          <div style={{ textAlign: 'center', padding: '8px 0 4px' }}>
+            <p style={{ color: '#909399', fontSize: 13, margin: 0 }}>正在连接…</p>
+            {allowManualLogin ? (
+              <Button type="link" onClick={() => setManualLogin(true)}>
+                使用平台账号登录
+              </Button>
+            ) : null}
+          </div>
+        )}
+        {showForm && (error || cooldownHint) ? (
           <p style={{ color: '#c0352b', fontSize: 13, marginTop: 8, textAlign: 'center' }}>
             {cooldownHint || error}
           </p>
-        )}
-        <p style={{ color: '#909399', fontSize: 13, textAlign: 'center', marginTop: 8 }}>
-          {authHint || '默认账号 admin / admin123'}
-        </p>
+        ) : null}
+        {showForm ? (
+          <p style={{ color: '#909399', fontSize: 13, textAlign: 'center', marginTop: 8 }}>
+            {authHint || '默认账号 admin / admin123'}
+          </p>
+        ) : null}
       </Card>
     </div>
   )

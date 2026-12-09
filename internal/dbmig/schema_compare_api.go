@@ -155,8 +155,8 @@ func diffPGTableSchema(left, right *pgTableSchemaInfo) []SchemaDiffItem {
 			if !strings.EqualFold(normalizePGTypeName(lc.DataType), normalizePGTypeName(rc.DataType)) || lc.NotNull != rc.NotNull {
 				diffs = append(diffs, SchemaDiffItem{
 					Kind: "column", Name: lc.Name,
-					Left: fmt.Sprintf("%s null=%v", lc.DataType, !lc.NotNull),
-					Right: fmt.Sprintf("%s null=%v", rc.DataType, !rc.NotNull),
+					Left:    fmt.Sprintf("%s null=%v", lc.DataType, !lc.NotNull),
+					Right:   fmt.Sprintf("%s null=%v", rc.DataType, !rc.NotNull),
 					Message: "列定义不一致",
 				})
 			}
@@ -165,6 +165,8 @@ func diffPGTableSchema(left, right *pgTableSchemaInfo) []SchemaDiffItem {
 	diffs = append(diffs, diffConstraintSide(left.Constraints, right.Constraints, "constraint")...)
 	diffs = append(diffs, diffConstraintSide(left.ForeignKeys, right.ForeignKeys, "foreign_key")...)
 	diffs = append(diffs, diffIndexSide(left.Indexes, right.Indexes)...)
+	diffs = append(diffs, uncollectedDiffs(left.Uncollected)...)
+	diffs = append(diffs, uncollectedDiffs(right.Uncollected)...)
 	return diffs
 }
 
@@ -426,6 +428,8 @@ func engineFamily(t string) string {
 		return "postgres"
 	case "mysql", "tidb", "oceanbase":
 		return "mysql"
+	case "starrocks":
+		return "starrocks"
 	default:
 		return ""
 	}

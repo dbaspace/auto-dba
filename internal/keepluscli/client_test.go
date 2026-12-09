@@ -317,3 +317,45 @@ func TestResolveDatabaseByBoundDomain(t *testing.T) {
 		t.Fatalf("missing err %v", err)
 	}
 }
+
+func TestCompareUsageWhenSideMissing(t *testing.T) {
+	var errBuf strings.Builder
+	code := Main([]string{"compare", "--left", "测试/db_ods", "--tables", "order_"}, nil, io.Discard, &errBuf)
+	if code != 2 || !strings.Contains(errBuf.String(), "keeplus compare --left") || !strings.Contains(errBuf.String(), "--tables") || !strings.Contains(errBuf.String(), "--left 是源") {
+		t.Fatalf("code %d %s", code, errBuf.String())
+	}
+}
+
+func TestComparePrintsSummaryUnlessSQL(t *testing.T) {
+	var paths []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		paths = append(paths, r.Method+" "+r.URL.Path)
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/query/schema-compare":
+			_, _ = w.Write([]byte(`{"data":{"id":"t1","status":"pending"}}`))
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/query/schema-compare/t1":
+			_, _ = w.Write([]byte(`{"data":{"status":"completed","fix_sql":"ALTER TABLE order_0 ADD COLUMN x int;","summary":{"text":"比较库：测试/db_ods 对 生产/db_ods\n分表 order_：测试/db_ods 16 张，生产/db_ods 64 张。张数不同，按同一前缀比较，多出的分表不算缺表。"}}}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+	var out, errBuf strings.Builder
+	code := Main([]string{"compare", "--url", srv.URL, "--token", "adba_pat_test", "--left", "测试/db_ods", "--right", "生产/db_ods"}, nil, &out, &errBuf)
+	if code != 0 {
+		t.Fatalf("code %d %s", code, errBuf.String())
+	}
+	if !strings.Contains(out.String(), "比较库：测试/db_ods 对 生产/db_ods") || !strings.Contains(out.String(), "16 张") || strings.Contains(out.String(), "ALTER TABLE") {
+		t.Fatalf("默认摘要不应带修复 SQL: %s", out.String())
+	}
+	out.Reset()
+	code = Main([]string{"compare", "--url", srv.URL, "--token", "adba_pat_test", "--left", "测试/db_ods", "--right", "生产/db_ods", "--sql"}, nil, &out, &errBuf)
+	if code != 0 || !strings.Contains(out.String(), "ALTER TABLE order_0") {
+		t.Fatalf("code %d out %s err %s", code, out.String(), errBuf.String())
+	}
+	for _, p := range paths {
+		if strings.Contains(p, "/api/v1/query") && !strings.Contains(p, "schema-compare") {
+			t.Fatalf("不应执行查询: %s", p)
+		}
+	}
+}

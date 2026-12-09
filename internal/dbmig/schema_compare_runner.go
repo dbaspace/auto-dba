@@ -33,7 +33,7 @@ func RunSchemaCompareTask(st *store.DB, secretKey, taskID string) {
 	}
 	family, ok := SameEngineFamily(leftInst.DBType, rightInst.DBType)
 	if !ok {
-		_ = st.FailSchemaCompareTask(taskID, "两侧数据库类型须同属一类")
+		_ = st.FailSchemaCompareTask(taskID, EngineFamilyMessage())
 		return
 	}
 	engine := "mysql"

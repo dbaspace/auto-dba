@@ -39,7 +39,7 @@ func (h *ClientAccessHandler) ListGrants(c *gin.Context) {
 	}
 	page, _ := strconv.Atoi(c.Query("page"))
 	pageSize, _ := strconv.Atoi(c.Query("page_size"))
-	list, total, err := h.Store.ListClientAccessGrants(c.Query("username"), c.Query("status"), page, pageSize)
+	list, total, err := h.Store.ListClientAccessGrants(c.Request.Context(), c.Query("username"), c.Query("status"), page, pageSize)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"message": err.Error()})
 		return
@@ -166,12 +166,56 @@ type createPATReq struct {
 }
 
 func (h *ClientAccessHandler) ListMyPATs(c *gin.Context) {
-	list, err := h.Store.ListClientPATsByUser(middleware.UserID(c))
+	uid := middleware.UserID(c)
+	admin := false
+	if h.Store != nil {
+		ok, err := h.Store.UserIsAdmin(uid)
+		if err != nil {
+			c.JSON(http.StatusInternalServerError, gin.H{"message": err.Error()})
+			return
+		}
+		admin = ok
+	}
+	scope := uid
+	if admin {
+		scope = ""
+	}
+	if !admin && strings.TrimSpace(uid) == "" {
+		c.JSON(http.StatusUnauthorized, gin.H{"message": "unauthorized"})
+		return
+	}
+	rows, err := h.Store.ListClientPATRows(c.Request.Context(), scope)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"message": err.Error()})
 		return
 	}
-	c.JSON(http.StatusOK, gin.H{"data": list})
+	filtered := store.SelectClientPATs(rows, c.Query("status"), c.Query("q"), admin, time.Now())
+	page, _ := strconv.Atoi(c.Query("page"))
+	pageSize, _ := strconv.Atoi(c.Query("page_size"))
+	list, total := pageClientPATs(filtered, page, pageSize)
+	c.JSON(http.StatusOK, gin.H{"data": list, "total": total, "is_admin": admin})
+}
+
+func pageClientPATs(rows []store.ClientPAT, page, pageSize int) ([]store.ClientPAT, int) {
+	if page <= 0 {
+		page = 1
+	}
+	if pageSize <= 0 || pageSize > 200 {
+		pageSize = 20
+	}
+	total := len(rows)
+	if total == 0 {
+		return []store.ClientPAT{}, 0
+	}
+	start := (page - 1) * pageSize
+	if start >= total {
+		return []store.ClientPAT{}, total
+	}
+	end := start + pageSize
+	if end > total {
+		end = total
+	}
+	return rows[start:end], total
 }
 
 func (h *ClientAccessHandler) CreateMyPAT(c *gin.Context) {
@@ -246,7 +290,7 @@ func (h *ClientAccessHandler) ListAPIAudits(c *gin.Context) {
 	}
 	page, _ := strconv.Atoi(c.Query("page"))
 	pageSize, _ := strconv.Atoi(c.Query("page_size"))
-	list, total, err := h.Store.ListClientAPIAudits(store.ClientAPIAuditFilter{
+	list, hasMore, err := h.Store.ListClientAPIAudits(c.Request.Context(), store.ClientAPIAuditFilter{
 		Username:   c.Query("username"),
 		ClientType: c.Query("client_type"),
 		Page:       page,
@@ -256,5 +300,5 @@ func (h *ClientAccessHandler) ListAPIAudits(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, gin.H{"message": err.Error()})
 		return
 	}
-	c.JSON(http.StatusOK, gin.H{"data": list, "total": total})
+	c.JSON(http.StatusOK, gin.H{"data": list, "has_more": hasMore})
 }

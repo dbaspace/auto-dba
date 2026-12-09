@@ -19,10 +19,9 @@ func (schemaEngineMySQL) FetchAndDiff(ctx context.Context, left, right *sql.DB, 
 		return TableSchemaDiff{}, fmt.Errorf("读右侧结构: %w", err)
 	}
 	diffs := diffMySQLTableSchema(ls, rs)
-	if len(diffs) == 0 {
-		return TableSchemaDiff{Table: table, Status: "match", Message: "结构一致"}, nil
-	}
-	return TableSchemaDiff{Table: table, Status: "differ", Message: fmt.Sprintf("%d 处差异", len(diffs)), Diffs: diffs}, nil
+	diffs = append(diffs, uncollectedDiffs(ls.Uncollected)...)
+	diffs = append(diffs, uncollectedDiffs(rs.Uncollected)...)
+	return finishTableDiff(table, diffs), nil
 }
 
 func (schemaEngineMySQL) DiffRoutines(ctx context.Context, left, right *sql.DB, _, _ string) []TableSchemaDiff {

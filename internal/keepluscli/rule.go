@@ -14,6 +14,7 @@ const queryInstructions = `用户用自然语言询问数据库中的数据时�
 4. 需要表名时先执行 ` + "`keeplus tables --database <库名、id 或 域名/库名>`" + `。
 5. 不要读取 ` + "`~/.keeplus/config.yaml`" + `，不要在对话或仓库里写出访问令牌。
 6. 不要执行 INSERT、UPDATE、DELETE 或 DDL。
+7. 用户要比较两个环境的库或表结构时，执行 ` + "`keeplus compare --left <环境或域名>/<库名> --right <环境或域名>/<库名>`" + `。` + "`--left`" + ` 是源，` + "`--right`" + ` 是目标。只比一张表或一个前缀时加上 ` + "`--tables`" + `。信息不完整时先按命令返回的用法补全，不要改用 ` + "`information_schema`" + ` 自己拼。分表数量不同仍按前缀比较。默认只看差异摘要；需要修复 SQL 时加 ` + "`--sql`" + `，不要执行这段 SQL。
 `
 
 const workspaceRule = `---

@@ -60,6 +60,11 @@ func WhitelistOKWithOpts(method, path string, opts WhitelistOpts) bool {
 		return true
 	case method == "GET" && path == "/api/v1/query/catalog":
 		return true
+	case method == "POST" && path == "/api/v1/query/schema-compare":
+		return true
+	case method == "GET" && strings.HasPrefix(path, "/api/v1/query/schema-compare/"):
+		rest := strings.TrimPrefix(path, "/api/v1/query/schema-compare/")
+		return rest != "" && !strings.Contains(rest, "/")
 	case method == "POST" && path == "/api/v1/query/table-info":
 		return true
 	case method == "GET" && path == "/api/v1/query/favorites":

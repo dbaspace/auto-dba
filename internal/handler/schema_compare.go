@@ -59,7 +59,7 @@ func (h *MigrationHandler) SchemaCompareCreate(c *gin.Context) {
 	}
 	family, ok := dbmig.SameEngineFamily(leftInst.DBType, rightInst.DBType)
 	if !ok {
-		c.JSON(http.StatusBadRequest, gin.H{"message": "两侧数据库类型须同属一类（PostgreSQL 互比，或 MySQL/TiDB/OceanBase 互比）"})
+		c.JSON(http.StatusBadRequest, gin.H{"message": dbmig.EngineFamilyMessage()})
 		return
 	}
 	engine := "mysql"
