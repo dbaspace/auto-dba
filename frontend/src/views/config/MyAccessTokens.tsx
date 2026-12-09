@@ -27,7 +27,7 @@ interface PatRow {
   created_at?: string
 }
 
-const PAT_PAGE_SIZE = 20
+const PAT_PAGE_SIZES = [10, 20, 30, 50, 100]
 
 function currentUserId(): string {
   try {
@@ -55,6 +55,7 @@ export default function MyAccessTokens() {
   const [rows, setRows] = useState<PatRow[]>([])
   const [total, setTotal] = useState(0)
   const [page, setPage] = useState(1)
+  const [pageSize, setPageSize] = useState(PAT_PAGE_SIZES[0])
   const [keyword, setKeyword] = useState('')
   const [appliedKeyword, setAppliedKeyword] = useState('')
   const [statusFilter, setStatusFilter] = useState('')
@@ -68,9 +69,10 @@ export default function MyAccessTokens() {
   const [keeplus, setKeeplus] = useState<Record<string, { exists?: boolean }>>({})
   const [matched, setMatched] = useState('')
 
-  async function load(nextPage = page, override?: { q?: string; status?: string }) {
+  async function load(nextPage = page, override?: { q?: string; status?: string; pageSize?: number }) {
     const q = override?.q !== undefined ? override.q : appliedKeyword
     const stFilter = override?.status !== undefined ? override.status : statusFilter
+    const size = override?.pageSize ?? pageSize
     setLoading(true)
     try {
       const [st, list] = await Promise.all([
@@ -80,7 +82,7 @@ export default function MyAccessTokens() {
             q: String(q || '').trim() || undefined,
             status: String(stFilter || '').trim() || undefined,
             page: nextPage,
-            page_size: PAT_PAGE_SIZE,
+            page_size: size,
           },
         }),
       ])
@@ -314,13 +316,18 @@ export default function MyAccessTokens() {
       <Pagination
         style={{ marginTop: 12, textAlign: 'right' }}
         current={page}
-        pageSize={PAT_PAGE_SIZE}
+        pageSize={pageSize}
         total={total}
-        onChange={(p) => {
-          setPage(p)
-          void load(p)
+        showSizeChanger
+        pageSizeOptions={PAT_PAGE_SIZES.map(String)}
+        showTotal={(n) => `共 ${n} 条`}
+        onChange={(p, ps) => {
+          const size = PAT_PAGE_SIZES.includes(ps) ? ps : pageSize
+          const next = size === pageSize ? p : 1
+          setPageSize(size)
+          setPage(next)
+          void load(next, { pageSize: size })
         }}
-        hideOnSinglePage
       />
       <Modal title="签发个人访问令牌" open={open} onCancel={() => setOpen(false)} onOk={createPAT} okText="签发">
         <Space direction="vertical" style={{ width: '100%' }} size="middle">

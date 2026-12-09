@@ -200,8 +200,10 @@ func pageClientPATs(rows []store.ClientPAT, page, pageSize int) ([]store.ClientP
 	if page <= 0 {
 		page = 1
 	}
-	if pageSize <= 0 || pageSize > 200 {
-		pageSize = 20
+	switch pageSize {
+	case 10, 20, 30, 50, 100:
+	default:
+		pageSize = 10
 	}
 	total := len(rows)
 	if total == 0 {
