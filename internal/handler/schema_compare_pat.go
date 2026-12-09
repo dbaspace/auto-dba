@@ -2,6 +2,7 @@ package handler
 
 import (
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"strings"
 
@@ -12,6 +13,14 @@ import (
 	"auto-dba/internal/middleware"
 	"auto-dba/internal/store"
 	"auto-dba/internal/ticketenv"
+)
+
+// 仅测试替换目录、建任务和后台采集。生产环境保持为空。
+var (
+	patCompareCatalogHook func(*gin.Context) ([]dbmig.CompareCatalogDB, error)
+	patCompareCreateHook  func(*store.SchemaCompareTask) error
+	patCompareStartHook   func(string)
+	patCompareAuditHook   func(*store.QueryAudit)
 )
 
 type patCompareReq struct {
@@ -45,11 +54,11 @@ func (h *MigrationHandler) PATSchemaCompareCreate(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"message": dbmig.CompareUsageText(withTables)})
 		return
 	}
-	if h == nil || h.Store == nil {
+	if h == nil || (h.Store == nil && patCompareCreateHook == nil) {
 		c.JSON(http.StatusInternalServerError, gin.H{"message": "对比不可用"})
 		return
 	}
-	entries, err := h.compareCatalog(c)
+	entries, err := h.loadCompareCatalog(c)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"message": err.Error()})
 		return
@@ -78,7 +87,7 @@ func (h *MigrationHandler) PATSchemaCompareCreate(c *gin.Context) {
 		schema = ""
 	}
 	tenantID := strings.TrimSpace(left.Entry.TenantID)
-	if tenantID == "" {
+	if tenantID == "" && h.Store != nil {
 		if rec, err := h.Store.GetDatabase(left.Entry.ID); err == nil && rec != nil {
 			tenantID = rec.TenantID
 		}
@@ -110,12 +119,52 @@ func (h *MigrationHandler) PATSchemaCompareCreate(c *gin.Context) {
 	if t.RightSchema == "" {
 		t.RightSchema = "public"
 	}
-	if err := h.Store.CreateSchemaCompareTask(t); err != nil {
+	if err := h.insertPATCompareTask(t); err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"message": err.Error()})
 		return
 	}
-	go h.runPATSchemaCompare(t.ID)
+	h.recordPATCompareCreated(c, left.Label, right.Label)
+	h.startPATCompare(t.ID)
 	c.JSON(http.StatusOK, gin.H{"ok": true, "data": gin.H{"id": t.ID, "status": t.Status}, "message": "任务已创建"})
+}
+
+func (h *MigrationHandler) loadCompareCatalog(c *gin.Context) ([]dbmig.CompareCatalogDB, error) {
+	if patCompareCatalogHook != nil {
+		return patCompareCatalogHook(c)
+	}
+	return h.compareCatalog(c)
+}
+
+func (h *MigrationHandler) insertPATCompareTask(t *store.SchemaCompareTask) error {
+	if patCompareCreateHook != nil {
+		return patCompareCreateHook(t)
+	}
+	return h.Store.CreateSchemaCompareTask(t)
+}
+
+func (h *MigrationHandler) startPATCompare(taskID string) {
+	if patCompareStartHook != nil {
+		patCompareStartHook(taskID)
+		return
+	}
+	go h.runPATSchemaCompare(taskID)
+}
+
+func patCompareCreatedAudit(leftLabel, rightLabel string) *store.QueryAudit {
+	return &store.QueryAudit{
+		Kind:      "schema_compare",
+		Statement: fmt.Sprintf("表结构比较 %s 与 %s", strings.TrimSpace(leftLabel), strings.TrimSpace(rightLabel)),
+		Success:   true,
+		Message:   "任务已创建",
+	}
+}
+
+func (h *MigrationHandler) recordPATCompareCreated(c *gin.Context, leftLabel, rightLabel string) {
+	it := patCompareCreatedAudit(leftLabel, rightLabel)
+	if patCompareAuditHook != nil {
+		patCompareAuditHook(it)
+	}
+	recordQueryAudit(h.Store, c, it)
 }
 
 // PATSchemaCompareGet GET /api/v1/query/schema-compare/:id

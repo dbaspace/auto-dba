@@ -46,6 +46,18 @@ func TestDiffMySQLTableSchema_columnsAndExtras(t *testing.T) {
 	}
 }
 
+func TestDiffMySQLIndexesIgnoresName(t *testing.T) {
+	left := []mysqlIndexInfo{{Name: "idx_tbl_order_save_fail_0_id", Unique: false, Columns: "id", Type: "BTREE", Def: "INDEX (id) USING BTREE"}}
+	right := []mysqlIndexInfo{{Name: "idx_tbl_order_save_fail_15_id", Unique: false, Columns: "id", Type: "BTREE", Def: "INDEX (id) USING BTREE"}}
+	if diffs := diffMySQLIndexes(left, right); len(diffs) != 0 {
+		t.Fatalf("同列不同索引名不应算差异: %+v", diffs)
+	}
+	missing := diffMySQLIndexes(left, nil)
+	if len(missing) != 1 || missing[0].Kind != "index" || !strings.Contains(missing[0].Name, "(id)") {
+		t.Fatalf("缺索引应写出列清单: %+v", missing)
+	}
+}
+
 func TestBuildMySQLAddConstraintAndIndex(t *testing.T) {
 	ref := "`t`"
 	pk := buildMySQLAddConstraint(ref, mysqlConstraintInfo{Name: "PRIMARY", Type: "PRIMARY KEY", Def: "id"})

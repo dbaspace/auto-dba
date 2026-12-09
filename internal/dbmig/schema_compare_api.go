@@ -207,39 +207,129 @@ func diffConstraintSide(left, right []pgConstraintInfo, kind string) []SchemaDif
 }
 
 func diffIndexSide(left, right []pgIndexInfo) []SchemaDiffItem {
-	lMap := map[string]pgIndexInfo{}
-	rMap := map[string]pgIndexInfo{}
-	for _, c := range left {
-		lMap[strings.ToLower(c.Name)] = c
+	return diffIndexShapes(indexShapeBag(left, pgIndexIdentity), indexShapeBag(right, pgIndexIdentity))
+}
+
+type indexShape struct {
+	Label  string
+	Unique bool
+	Sample string
+	Count  int
+}
+
+func indexShapeBag(items []pgIndexInfo, id func(pgIndexInfo) (string, indexShape)) map[string]indexShape {
+	out := map[string]indexShape{}
+	for _, it := range items {
+		key, shape := id(it)
+		cur := out[key]
+		if cur.Count == 0 {
+			cur = shape
+		}
+		cur.Count++
+		out[key] = cur
 	}
-	for _, c := range right {
-		rMap[strings.ToLower(c.Name)] = c
+	return out
+}
+
+func pgIndexIdentity(idx pgIndexInfo) (string, indexShape) {
+	low := strings.Join(strings.Fields(strings.ToLower(idx.Def)), " ")
+	unique := strings.Contains(low, "unique index")
+	method := ""
+	if i := strings.Index(low, " using "); i >= 0 {
+		rest := strings.TrimSpace(low[i+len(" using "):])
+		if fields := strings.Fields(rest); len(fields) > 0 {
+			method = fields[0]
+		}
 	}
+	cols := parenAfter(low, " using ")
+	where := ""
+	if i := strings.Index(low, " where "); i >= 0 {
+		where = strings.TrimSpace(low[i+len(" where "):])
+	}
+	label := indexColumnLabel(cols, method)
+	if cols == "" {
+		label = "索引"
+		return low, indexShape{Label: label, Unique: unique, Sample: idx.Def}
+	}
+	key := fmt.Sprintf("%t|%s|%s|%s", unique, method, cols, where)
+	return key, indexShape{Label: label, Unique: unique, Sample: idx.Def}
+}
+
+func parenAfter(low, marker string) string {
+	search := low
+	if i := strings.Index(low, marker); i >= 0 {
+		search = low[i:]
+	}
+	a := strings.Index(search, "(")
+	if a < 0 {
+		return ""
+	}
+	depth := 0
+	for j := a; j < len(search); j++ {
+		switch search[j] {
+		case '(':
+			depth++
+		case ')':
+			depth--
+			if depth == 0 {
+				return strings.TrimSpace(search[a+1 : j])
+			}
+		}
+	}
+	return ""
+}
+
+func indexColumnLabel(cols, method string) string {
+	label := "(" + strings.TrimSpace(cols) + ")"
+	if method != "" && method != "btree" {
+		label += " USING " + method
+	}
+	return label
+}
+
+func diffIndexShapes(left, right map[string]indexShape) []SchemaDiffItem {
 	all := map[string]struct{}{}
-	for k := range lMap {
+	for k := range left {
 		all[k] = struct{}{}
 	}
-	for k := range rMap {
+	for k := range right {
 		all[k] = struct{}{}
 	}
 	var diffs []SchemaDiffItem
 	for _, k := range sortedKeys(all) {
-		lc, lok := lMap[k]
-		rc, rok := rMap[k]
+		lc, lok := left[k]
+		rc, rok := right[k]
 		switch {
 		case !lok:
-			diffs = append(diffs, SchemaDiffItem{Kind: "index", Name: rc.Name, Right: rc.Def, Message: "仅右侧有该索引"})
+			diffs = append(diffs, indexOnly(rc, false))
 		case !rok:
-			diffs = append(diffs, SchemaDiffItem{Kind: "index", Name: lc.Name, Left: lc.Def, Message: "仅左侧有该索引"})
+			diffs = append(diffs, indexOnly(lc, true))
 		default:
-			if strings.Join(strings.Fields(strings.ToLower(lc.Def)), " ") != strings.Join(strings.Fields(strings.ToLower(rc.Def)), " ") {
-				diffs = append(diffs, SchemaDiffItem{
-					Kind: "index", Name: lc.Name, Left: lc.Def, Right: rc.Def, Message: "索引定义不一致",
-				})
+			if lc.Count > rc.Count {
+				diffs = append(diffs, indexOnly(lc, true))
+			} else if rc.Count > lc.Count {
+				diffs = append(diffs, indexOnly(rc, false))
 			}
 		}
 	}
 	return diffs
+}
+
+func indexOnly(s indexShape, leftOnly bool) SchemaDiffItem {
+	msg := "仅目标端有该索引"
+	if s.Unique {
+		msg = "仅目标端有唯一索引"
+	}
+	item := SchemaDiffItem{Kind: "index", Name: s.Label, Right: s.Sample, Message: msg}
+	if leftOnly {
+		item.Left = s.Sample
+		item.Right = ""
+		item.Message = "仅源端有该索引"
+		if s.Unique {
+			item.Message = "仅源端有唯一索引"
+		}
+	}
+	return item
 }
 
 func diffMySQLColumns(ctx context.Context, left, right *sql.DB, table string) ([]SchemaDiffItem, error) {

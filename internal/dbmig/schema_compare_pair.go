@@ -39,7 +39,7 @@ func finishTableDiff(table string, diffs []SchemaDiffItem) TableSchemaDiff {
 		real++
 	}
 	if real == 0 {
-		msg := "结构一致"
+		msg := "列一致"
 		if len(notes) > 0 {
 			msg = "列一致；" + strings.Join(notes, "；")
 		}

@@ -43,6 +43,7 @@ const KIND_LABEL: Record<string, string> = {
   kafka: 'Kafka',
   redis: 'Redis',
   notify: '通知',
+  schema_compare: '表结构比较',
 }
 
 function fmtTime(v?: string) {
@@ -99,7 +100,7 @@ export default function QueryAudits() {
 
   return (
     <div className="ops-page">
-      <p className="hint">记录数据库查询、Kafka 拉消息、Redis 命令，以及工单待审批通知的发送结果。仅管理员可查看。</p>
+      <p className="hint">记录数据库查询、Kafka 拉消息、Redis 命令、表结构比较，以及工单待审批通知的发送结果。仅管理员可查看。</p>
       <div className="toolbar">
         <Input
           allowClear
@@ -124,6 +125,7 @@ export default function QueryAudits() {
             { value: 'kafka', label: 'Kafka' },
             { value: 'redis', label: 'Redis' },
             { value: 'notify', label: '通知' },
+            { value: 'schema_compare', label: '表结构比较' },
           ]}
         />
         <Select

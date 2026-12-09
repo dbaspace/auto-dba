@@ -476,7 +476,7 @@ func LogicalItems(buckets []ShardBucket) []TableSchemaDiff {
 		case len(b.Left) == 0 && len(b.Right) > 0:
 			out = append(out, TableSchemaDiff{Table: table, Status: "right_only", Message: "仅目标端存在"})
 		default:
-			out = append(out, TableSchemaDiff{Table: table, Status: "match", Message: "结构一致"})
+			out = append(out, TableSchemaDiff{Table: table, Status: "match", Message: "列一致"})
 		}
 	}
 	return out
@@ -511,18 +511,19 @@ func ExplainCompare(leftLabel, rightLabel string, buckets []ShardBucket, items [
 			bucket.Prefix, leftLabel, len(bucket.Left), rightLabel, len(bucket.Right))
 	}
 	for _, it := range items {
-		if it.Status == "match" && !strings.Contains(it.Message, "无法采集") && !strings.Contains(it.Message, "结构不一致") {
+		detail := messageHasIntraDetail(it.Message)
+		if it.Status == "match" && !detail {
 			continue
 		}
-		if it.Status != "match" || strings.Contains(it.Message, "无法采集") || strings.Contains(it.Message, "结构不一致") {
-			if strings.TrimSpace(it.Message) != "" && it.Status != "differ" {
+		if it.Status != "differ" {
+			if strings.TrimSpace(it.Message) == "" {
+				continue
+			}
+			if it.Status == "match" {
+				fmt.Fprintf(&b, "%s：%s\n", it.Table, it.Message)
+			} else {
 				fmt.Fprintf(&b, "%s %s：%s\n", statusLabel(it.Status), it.Table, it.Message)
 			}
-		}
-		if it.Status == "match" && (strings.Contains(it.Message, "无法采集") || strings.Contains(it.Message, "结构不一致")) {
-			fmt.Fprintf(&b, "%s：%s\n", it.Table, it.Message)
-		}
-		if it.Status != "differ" {
 			continue
 		}
 		fmt.Fprintf(&b, "差异 %s", it.Table)
@@ -583,12 +584,80 @@ func FormatDiffLine(d SchemaDiffItem) string {
 	return fmt.Sprintf("%s %s：左侧 %s，右侧 %s。%s", kind, name, left, right, strings.TrimSpace(d.Message))
 }
 
-// IntraGroupNote 同一侧首尾分表结构不同时的说明。same 为真时返回空。
-func IntraGroupNote(prefix, sideLabel, minName, maxName string, same bool) string {
-	if same || minName == "" || maxName == "" || strings.EqualFold(minName, maxName) {
+func messageHasIntraDetail(msg string) bool {
+	return strings.Contains(msg, "无法采集") || strings.Contains(msg, "列 ") || strings.Contains(msg, "索引 (") || strings.Contains(msg, "唯一索引")
+}
+
+// IntraGroupNote 同一侧首尾分表的列或索引差异。没有具体差异时返回空。
+func IntraGroupNote(prefix, sideLabel, minName, maxName string, diffs []SchemaDiffItem) string {
+	if minName == "" || maxName == "" || strings.EqualFold(minName, maxName) {
 		return ""
 	}
-	return fmt.Sprintf("分表 %s 在 %s 的 %s 与 %s 结构不一致", prefix, sideLabel, minName, maxName)
+	var lines []string
+	for _, d := range diffs {
+		if d.Kind == "uncollected" {
+			continue
+		}
+		if line := formatIntraDiff(minName, maxName, d); line != "" {
+			lines = append(lines, line)
+		}
+	}
+	if len(lines) == 0 {
+		return ""
+	}
+	return fmt.Sprintf("分表 %s 在 %s 内，%s 与 %s 相比：%s", prefix, sideLabel, minName, maxName, strings.Join(lines, "；"))
+}
+
+func formatIntraDiff(minName, maxName string, d SchemaDiffItem) string {
+	switch d.Kind {
+	case "column":
+		left := humanColDef(d.Left)
+		right := humanColDef(d.Right)
+		name := strings.TrimSpace(d.Name)
+		if name == "" {
+			name = "未命名列"
+		}
+		if left == "" {
+			return fmt.Sprintf("列 %s：仅 %s 有，是 %s", name, maxName, right)
+		}
+		if right == "" {
+			return fmt.Sprintf("列 %s：仅 %s 有，是 %s", name, minName, left)
+		}
+		return fmt.Sprintf("列 %s：%s 是 %s，%s 是 %s", name, minName, left, maxName, right)
+	case "index":
+		label := indexIntraLabel(d)
+		switch {
+		case strings.TrimSpace(d.Left) != "" && strings.TrimSpace(d.Right) == "":
+			return fmt.Sprintf("%s：仅 %s 有", label, minName)
+		case strings.TrimSpace(d.Right) != "" && strings.TrimSpace(d.Left) == "":
+			return fmt.Sprintf("%s：仅 %s 有", label, maxName)
+		default:
+			return fmt.Sprintf("%s：%s 与 %s 的列清单不同", label, minName, maxName)
+		}
+	default:
+		return ""
+	}
+}
+
+func humanColDef(raw string) string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return ""
+	}
+	raw = strings.ReplaceAll(raw, "null=false", "不可空")
+	raw = strings.ReplaceAll(raw, "null=true", "可空")
+	return strings.Join(strings.Fields(raw), " ")
+}
+
+func indexIntraLabel(d SchemaDiffItem) string {
+	name := strings.TrimSpace(d.Name)
+	if name == "" {
+		name = "()"
+	}
+	if strings.Contains(d.Message, "唯一") {
+		return "唯一索引 " + name
+	}
+	return "索引 " + name
 }
 
 // SameDiffShape 比较两次结构差异是否相同。无法采集项不参与。

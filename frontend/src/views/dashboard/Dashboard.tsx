@@ -45,11 +45,13 @@ const AUDIT_KIND_LABEL: Record<string, string> = {
   db: '数据库',
   kafka: 'Kafka',
   redis: 'Redis',
+  schema_compare: '表结构比较',
 }
 const AUDIT_KIND_COLOR: Record<string, string> = {
   db: '#1677ff',
   kafka: '#722ed1',
   redis: '#cf1322',
+  schema_compare: '#fa8c16',
 }
 
 function auditKindLabel(k?: string) {

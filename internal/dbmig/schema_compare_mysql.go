@@ -496,39 +496,23 @@ func diffMySQLConstraints(left, right []mysqlConstraintInfo) []SchemaDiffItem {
 }
 
 func diffMySQLIndexes(left, right []mysqlIndexInfo) []SchemaDiffItem {
-	lMap := map[string]mysqlIndexInfo{}
-	rMap := map[string]mysqlIndexInfo{}
-	for _, c := range left {
-		lMap[strings.ToLower(c.Name)] = c
-	}
-	for _, c := range right {
-		rMap[strings.ToLower(c.Name)] = c
-	}
-	all := map[string]struct{}{}
-	for k := range lMap {
-		all[k] = struct{}{}
-	}
-	for k := range rMap {
-		all[k] = struct{}{}
-	}
-	var diffs []SchemaDiffItem
-	for _, k := range sortedKeys(all) {
-		lc, lok := lMap[k]
-		rc, rok := rMap[k]
-		switch {
-		case !lok:
-			diffs = append(diffs, SchemaDiffItem{Kind: "index", Name: rc.Name, Right: rc.Def, Message: "仅目标端有该索引"})
-		case !rok:
-			diffs = append(diffs, SchemaDiffItem{Kind: "index", Name: lc.Name, Left: lc.Def, Message: "仅源端有该索引"})
-		default:
-			if !strings.EqualFold(lc.Def, rc.Def) {
-				diffs = append(diffs, SchemaDiffItem{
-					Kind: "index", Name: lc.Name, Left: lc.Def, Right: rc.Def, Message: "索引定义不一致",
-				})
-			}
+	return diffIndexShapes(mysqlIndexBag(left), mysqlIndexBag(right))
+}
+
+func mysqlIndexBag(items []mysqlIndexInfo) map[string]indexShape {
+	out := map[string]indexShape{}
+	for _, idx := range items {
+		cols := strings.ToLower(strings.Join(strings.Fields(idx.Columns), ""))
+		method := strings.ToLower(strings.TrimSpace(idx.Type))
+		key := fmt.Sprintf("%t|%s|%s", idx.Unique, method, cols)
+		cur := out[key]
+		if cur.Count == 0 {
+			cur = indexShape{Label: indexColumnLabel(idx.Columns, method), Unique: idx.Unique, Sample: idx.Def}
 		}
+		cur.Count++
+		out[key] = cur
 	}
-	return diffs
+	return out
 }
 
 func diffMySQLFKs(left, right []mysqlFKInfo) []SchemaDiffItem {

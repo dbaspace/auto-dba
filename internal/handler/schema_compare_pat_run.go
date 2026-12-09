@@ -450,14 +450,10 @@ func intraOne(ctx context.Context, engine, schema string, side *openedSide, pref
 	}
 	if side.conn == nil {
 		diff := dbmig.DiffCollectedColumns(minName, side.cols[strings.ToLower(minName)], side.cols[strings.ToLower(maxName)], nil)
-		return dbmig.IntraGroupNote(prefix, side.label, minName, maxName, diff.Status == "match")
+		return dbmig.IntraGroupNote(prefix, side.label, minName, maxName, realDiffs(diff.Diffs))
 	}
 	diff := dbmig.CompareNamedTables(ctx, side.conn, side.conn, engine, schema, schema, minName, maxName)
-	same := diff.Status == "match" || dbmig.SameDiffShape(nil, realDiffs(diff.Diffs))
-	if diff.Status == "match" {
-		same = true
-	}
-	return dbmig.IntraGroupNote(prefix, side.label, minName, maxName, same)
+	return dbmig.IntraGroupNote(prefix, side.label, minName, maxName, realDiffs(diff.Diffs))
 }
 
 func realDiffs(items []dbmig.SchemaDiffItem) []dbmig.SchemaDiffItem {

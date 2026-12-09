@@ -63,6 +63,18 @@ func TestDiffPGTableSchema_checkDefCastVariantsNoDiff(t *testing.T) {
 	}
 }
 
+func TestDiffPGIndexesIgnoresName(t *testing.T) {
+	left := []pgIndexInfo{{Name: "idx_tbl_order_save_fail_0_id", Def: `CREATE INDEX idx_tbl_order_save_fail_0_id ON public.tbl_order_save_fail_0 USING btree (id)`}}
+	right := []pgIndexInfo{{Name: "idx_tbl_order_save_fail_15_id", Def: `CREATE INDEX idx_tbl_order_save_fail_15_id ON public.tbl_order_save_fail_15 USING btree (id)`}}
+	if diffs := diffIndexSide(left, right); len(diffs) != 0 {
+		t.Fatalf("同列不同索引名不应算差异: %+v", diffs)
+	}
+	missing := diffIndexSide(nil, []pgIndexInfo{{Name: "idx_name", Def: `CREATE INDEX idx_name ON public.t USING btree (name)`}})
+	if len(missing) != 1 || !strings.Contains(missing[0].Name, "(name)") {
+		t.Fatalf("缺索引应写出列清单: %+v", missing)
+	}
+}
+
 func TestDiffPGTableSchema_realConstraintDiff(t *testing.T) {
 	cols := []pgColInfo{{Name: "id", DataType: "integer", NotNull: true}}
 	left := &pgTableSchemaInfo{

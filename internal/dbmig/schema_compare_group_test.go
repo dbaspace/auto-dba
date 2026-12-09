@@ -125,12 +125,19 @@ func TestFormatDiffLineKeepsSensitiveName(t *testing.T) {
 }
 
 func TestIntraGroupNote(t *testing.T) {
-	note := IntraGroupNote("order_", "测试/db_ods", "order_0", "order_15", false)
-	if !strings.Contains(note, "结构不一致") || !strings.Contains(note, "order_0") || !strings.Contains(note, "order_15") {
+	note := IntraGroupNote("tbl_order_save_fail_", "db_order_master_000", "tbl_order_save_fail_0", "tbl_order_save_fail_15", []SchemaDiffItem{{
+		Kind: "column", Name: "id", Left: "bigint null=false", Right: "smallint null=false", Message: "列定义不一致",
+	}})
+	for _, want := range []string{"列 id", "tbl_order_save_fail_0", "tbl_order_save_fail_15", "bigint 不可空", "smallint 不可空"} {
+		if !strings.Contains(note, want) {
+			t.Fatalf("缺少 %q\n%s", want, note)
+		}
+	}
+	if strings.Contains(note, "结构") {
 		t.Fatal(note)
 	}
-	if IntraGroupNote("order_", "测试/db_ods", "order_0", "order_15", true) != "" {
-		t.Fatal("一致时不应写组内差异")
+	if IntraGroupNote("order_", "测试/db_ods", "order_0", "order_15", nil) != "" {
+		t.Fatal("没有具体差异时不应写组内说明")
 	}
 	a := []SchemaDiffItem{{Kind: "column", Name: "id", Left: "int", Right: "bigint", Message: "列定义不一致"}}
 	b := []SchemaDiffItem{{Kind: "column", Name: "id", Left: "int", Right: "int", Message: "列定义不一致"}}
