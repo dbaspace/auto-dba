@@ -5,7 +5,7 @@ import { useAppDispatch } from '../store'
 import { clearAuth } from '../store/authSlice'
 import { resetTabs } from '../store/tabsSlice'
 import api, { beginLogout } from '../api/request'
-import { nextTouchReportGapMs } from '../api/authHttpError'
+import { nextTouchReportGapMs, shouldReportSessionTouch } from '../api/authHttpError'
 import { clearSystemNoticeDismissals } from '../utils/systemNoticeSession'
 import { clearQueryWorkspaces } from '../views/query/querySession'
 
@@ -67,6 +67,7 @@ export default function useIdleLogout(timeoutMin: number | undefined | null) {
     let forbidStreak = 0
     const report = () => {
       if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return
+      if (!shouldReportSessionTouch(localStorage.getItem('token'))) return
       const now = Date.now()
       const gap = nextTouchReportGapMs(forbidStreak, REPORT_MS)
       if (now - lastReport < gap) return

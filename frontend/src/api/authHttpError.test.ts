@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { isAuthGatewayPath, nextTouchReportGapMs, resolveAuth403Message } from './authHttpError'
+import { isAuthGatewayPath, nextTouchReportGapMs, resolveAuth403Message, shouldReportSessionTouch } from './authHttpError'
 
 describe('isAuthGatewayPath', () => {
   it('matches login touch idle-timeout', () => {
@@ -34,6 +34,15 @@ describe('resolveAuth403Message', () => {
   it('does not rewrite non-auth or non-403', () => {
     expect(resolveAuth403Message('/query', 403, undefined, 'forbidden')).toBe('forbidden')
     expect(resolveAuth403Message('/auth/login', 401, undefined, 'unauthorized')).toBe('unauthorized')
+  })
+})
+
+describe('shouldReportSessionTouch', () => {
+  it('skips empty token and reports when present', () => {
+    expect(shouldReportSessionTouch(null)).toBe(false)
+    expect(shouldReportSessionTouch('')).toBe(false)
+    expect(shouldReportSessionTouch('   ')).toBe(false)
+    expect(shouldReportSessionTouch('jwt')).toBe(true)
   })
 })
 

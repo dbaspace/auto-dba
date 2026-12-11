@@ -20,6 +20,11 @@ export function resolveAuth403Message(
   return '请求被网关拒绝(403)，请稍后重试；若持续出现请联系运维'
 }
 
+/** 没有登录态时不发会话心跳，避免无票 POST 被网关 403。 */
+export function shouldReportSessionTouch(token: string | null | undefined): boolean {
+  return Boolean(token && token.trim())
+}
+
 /** touch 连续 403 后的上报间隔：60s → 120s → 240s → 封顶 5min；成功后 failCount 归零。 */
 export function nextTouchReportGapMs(failCount: number, baseMs = 60_000, maxMs = 300_000): number {
   if (failCount <= 0) return baseMs
