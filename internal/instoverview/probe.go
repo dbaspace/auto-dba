@@ -33,7 +33,7 @@ type Sample struct {
 	LagSecKnown bool    `json:"lag_sec_known,omitempty"`
 	HitRate     float64 `json:"hit_rate,omitempty"`
 	HitKnown    bool    `json:"hit_known,omitempty"`
-	// DataBytes 是当前账号可见的非模板库文件合计，不含 WAL。
+	// DataBytes：PostgreSQL 为各库文件合计，再加当前最大复制槽保留的 WAL（不足 8GiB 按 8GiB）。
 	// StarRocks 优先为 Grafana data_used_capacity 之和，没有指标时为各 BE DataUsedCapacity 之和。
 	DataBytes        int64   `json:"data_bytes,omitempty"`
 	DataKnown        bool    `json:"data_known,omitempty"`
@@ -157,8 +157,37 @@ WHERE NOT d.datistemplate
 	if err != nil || !n.Valid {
 		return
 	}
+	data := int64(n.Float64)
 	s.DataKnown = true
-	s.DataBytes = int64(n.Float64)
+	if maxSlot, ok := maxReplicationSlotWAL(ctx, db); ok {
+		s.DataBytes = StorageUsedWithSlotWAL(data, maxSlot)
+		return
+	}
+	s.DataBytes = data
+}
+
+// maxReplicationSlotWAL 取当前所有复制槽里保留 WAL 的最大值。物理槽、逻辑槽都算。
+// 查槽失败时 ok=false，调用方只保留库文件合计。
+func maxReplicationSlotWAL(ctx context.Context, db *sql.DB) (int64, bool) {
+	if db == nil {
+		return 0, false
+	}
+	var n sql.NullInt64
+	err := db.QueryRowContext(ctx, `
+SELECT COALESCE(MAX(pg_wal_lsn_diff(cur.lsn, s.restart_lsn)), 0)::bigint
+FROM pg_replication_slots s
+CROSS JOIN (SELECT pg_current_wal_lsn() AS lsn) cur
+WHERE s.restart_lsn IS NOT NULL`).Scan(&n)
+	if err != nil {
+		return 0, false
+	}
+	if !n.Valid {
+		return 0, true
+	}
+	if n.Int64 < 0 {
+		return 0, true
+	}
+	return n.Int64, true
 }
 
 func scanPostgres(ctx context.Context, db *sql.DB, basic bool) (Sample, error) {
