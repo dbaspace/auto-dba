@@ -13,6 +13,20 @@ export function claimChunkReload(previous: string | null, now: number): string |
   return String(now)
 }
 
+/** 带一次性查询参数打开同一哈希路由，绕过被缓存的 index.html。 */
+export function staleChunkReloadURL(
+  loc: { origin: string; pathname: string; hash: string },
+  now: number,
+): string {
+  const path = loc.pathname || '/'
+  const hash = loc.hash || ''
+  return `${loc.origin}${path}?_=${now}${hash}`
+}
+
+function openStaleChunkDocument(): void {
+  window.location.replace(staleChunkReloadURL(window.location, Date.now()))
+}
+
 export function reloadOnceForStaleChunk(): boolean {
   if (import.meta.env.DEV) return false
   let stamp: string | null
@@ -23,7 +37,7 @@ export function reloadOnceForStaleChunk(): boolean {
   } catch {
     return false
   }
-  window.location.reload()
+  openStaleChunkDocument()
   return true
 }
 
@@ -36,10 +50,10 @@ export function clearChunkReloadStamp(): void {
   }
 }
 
-/** 用户点「刷新页面」：清标记后再 reload，避免 10 秒窗口内卡住。 */
+/** 用户点「刷新页面」：清标记后带时间戳打开同一路由，避免 10 秒窗口内卡住。 */
 export function reloadForStaleChunkManual(): void {
   clearChunkReloadStamp()
-  window.location.reload()
+  openStaleChunkDocument()
 }
 
 const STALE_CHUNK_DOM_ID = 'auto-dba-stale-chunk-fallback'

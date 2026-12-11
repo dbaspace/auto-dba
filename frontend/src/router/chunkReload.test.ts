@@ -8,6 +8,7 @@ import {
   isChunkLoadError,
   reloadForStaleChunkManual,
   showStaleChunkDomFallback,
+  staleChunkReloadURL,
 } from './chunkReload'
 import { pageErrorKind } from './PageErrorBoundary'
 
@@ -100,18 +101,39 @@ describe('reloadForStaleChunkManual', () => {
     vi.unstubAllGlobals()
   })
 
-  it('clears stamp then reloads without wiping other storage', () => {
+  it('clears stamp then opens the same hash without wiping other storage', () => {
     const draftKey = 'auto-dba-query-draft-test'
     sessionStorage.setItem(CHUNK_RELOAD_KEY, '1700000000000')
     sessionStorage.setItem(draftKey, 'keep')
     localStorage.setItem('token', 'keep')
-    const reload = vi.fn()
-    vi.stubGlobal('window', { location: { reload } })
+    const replace = vi.fn()
+    vi.stubGlobal('window', {
+      location: {
+        origin: 'https://keeplus.test.restosuite.cn',
+        pathname: '/',
+        hash: '#/ops/dml',
+        replace,
+      },
+    })
     reloadForStaleChunkManual()
     expect(sessionStorage.getItem(CHUNK_RELOAD_KEY)).toBeNull()
     expect(sessionStorage.getItem(draftKey)).toBe('keep')
     expect(localStorage.getItem('token')).toBe('keep')
-    expect(reload).toHaveBeenCalledTimes(1)
+    expect(replace).toHaveBeenCalledTimes(1)
+    const url = String(replace.mock.calls[0][0])
+    expect(url.startsWith('https://keeplus.test.restosuite.cn/?_=')).toBe(true)
+    expect(url.endsWith('#/ops/dml')).toBe(true)
+  })
+})
+
+describe('staleChunkReloadURL', () => {
+  it('keeps the hash route and adds a cache-bust query', () => {
+    expect(
+      staleChunkReloadURL(
+        { origin: 'https://keeplus.test.restosuite.cn', pathname: '/', hash: '#/ops/dml' },
+        1730000000000,
+      ),
+    ).toBe('https://keeplus.test.restosuite.cn/?_=1730000000000#/ops/dml')
   })
 })
 
