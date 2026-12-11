@@ -74,7 +74,10 @@ export default function TenantSwitcher() {
       applySession(epoch, data, `已进入租户模式：${name}`)
     } catch (e: any) {
       abortAuthReissue()
-      message.error(e?.response?.data?.message || '进入租户模式失败')
+      // 拦截器已弹出提示，不再叠一句「进入租户模式失败」
+      const biz = typeof e?.response?.data?.message === 'string' ? e.response.data.message.trim() : ''
+      const hinted = typeof e?.message === 'string' ? e.message.trim() : ''
+      if (!biz && !hinted) message.error('进入租户模式失败')
     } finally {
       setSwitching(false)
     }
@@ -91,7 +94,9 @@ export default function TenantSwitcher() {
       applySession(epoch, data, okMsg)
     } catch (e: any) {
       abortAuthReissue()
-      message.error(e?.response?.data?.message || '退出租户模式失败')
+      const biz = typeof e?.response?.data?.message === 'string' ? e.response.data.message.trim() : ''
+      const hinted = typeof e?.message === 'string' ? e.message.trim() : ''
+      if (!biz && !hinted) message.error('退出租户模式失败')
     } finally {
       setSwitching(false)
     }

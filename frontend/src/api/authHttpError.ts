@@ -1,12 +1,21 @@
-/** 登录闲置心跳与登录接口：用于区分业务 403 与网关空壳 403。 */
+/** 登录、闲置心跳、闲置超时。这些路径的空 body 403 不沿用 axios 英文句。 */
 export function isAuthGatewayPath(url: string | undefined): boolean {
   const u = String(url || '')
   return /\/auth\/login(?:\?|$)/.test(u) || /\/auth\/sessions\/touch(?:\?|$)/.test(u) || /\/auth\/idle-timeout(?:\?|$)/.test(u)
 }
 
+/** 进入/退出租户模式。 */
+export function isImpersonateGatewayPath(url: string | undefined): boolean {
+  const u = String(url || '')
+  return /\/tenants\/[^/]+\/impersonate(?:\?|$)/.test(u) || /\/tenants\/exit-impersonate(?:\?|$)/.test(u)
+}
+
+/** 403 且响应里没有 message 时的提示。不写成网关或运维原因。 */
+export const EMPTY_HTTP_403 = '请求失败(403)'
+
 /**
- * auth 路径 403：有 Gin message 用业务文案；否则视为网关/WAF 间歇拒绝。
- * 保留已有业务 message，避免盖住「无权进入该租户」等。
+ * 登录、心跳、进入/退出租户模式：有 message 用原文；没有 message 时用「请求失败(403)」。
+ * 其它接口仍用调用方传入的 fallback。
  */
 export function resolveAuth403Message(
   url: string | undefined,
@@ -14,10 +23,14 @@ export function resolveAuth403Message(
   dataMessage: unknown,
   fallback: string,
 ): string {
-  if (status !== 403 || !isAuthGatewayPath(url)) return fallback
+  if (status !== 403) return fallback
   const biz = typeof dataMessage === 'string' ? dataMessage.trim() : ''
-  if (biz) return biz
-  return '请求被网关拒绝(403)，请稍后重试；若持续出现请联系运维'
+  if (biz) {
+    if (isImpersonateGatewayPath(url) || isAuthGatewayPath(url)) return biz
+    return fallback
+  }
+  if (isImpersonateGatewayPath(url) || isAuthGatewayPath(url)) return EMPTY_HTTP_403
+  return fallback
 }
 
 /** 没有登录态时不发会话心跳，避免无票 POST 被网关 403。 */

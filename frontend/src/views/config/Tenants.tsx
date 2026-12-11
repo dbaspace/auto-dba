@@ -464,7 +464,9 @@ export default function Tenants() {
       location.reload()
     } catch (e: any) {
       abortAuthReissue()
-      message.error(e?.response?.data?.message || '进入租户模式失败')
+      const biz = typeof e?.response?.data?.message === 'string' ? e.response.data.message.trim() : ''
+      const hinted = typeof e?.message === 'string' ? e.message.trim() : ''
+      if (!biz && !hinted) message.error('进入租户模式失败')
     }
   }
 
