@@ -8,6 +8,7 @@ import Register from '../views/Register'
 import ResetPassword from '../views/ResetPassword'
 import Forbidden from '../views/Forbidden'
 import RequireAuth from './RequireAuth'
+import RouteErrorPage from './RouteErrorPage'
 import Dashboard from '../views/dashboard/Dashboard'
 import {
   AccessDomains,
@@ -128,6 +129,7 @@ const router = createHashRouter([
         <AppLayout />
       </RequireAuth>
     ),
+    errorElement: <RouteErrorPage />,
     children: [
       { index: true, element: <Navigate to="/ops/dashboard" replace /> },
       { path: 'ops/dashboard', element: <Dashboard /> },

@@ -26,3 +26,18 @@ export function reloadOnceForStaleChunk(): boolean {
   window.location.reload()
   return true
 }
+
+/** 只删自动刷新标记，不动查询窗草稿、Tab、登录态等其它键。 */
+export function clearChunkReloadStamp(): void {
+  try {
+    sessionStorage.removeItem(CHUNK_RELOAD_KEY)
+  } catch {
+    /* ignore */
+  }
+}
+
+/** 用户点「刷新页面」：清标记后再 reload，避免 10 秒窗口内卡住。 */
+export function reloadForStaleChunkManual(): void {
+  clearChunkReloadStamp()
+  window.location.reload()
+}
