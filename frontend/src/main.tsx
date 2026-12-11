@@ -7,12 +7,10 @@ import { store } from './store'
 import router from './router'
 import { AppearanceProvider } from './theme/AppearanceProvider'
 import { applyAppearanceToDom, readAppearance } from './theme/appearance'
-import { reloadOnceForStaleChunk } from './router/chunkReload'
+import { handleVitePreloadError } from './router/chunkReload'
 import './styles/global.css'
 
-window.addEventListener('vite:preloadError', (event) => {
-  if (reloadOnceForStaleChunk()) event.preventDefault()
-})
+window.addEventListener('vite:preloadError', handleVitePreloadError)
 
 // 首屏前应用主题，减少闪烁
 applyAppearanceToDom(readAppearance())

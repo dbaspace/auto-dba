@@ -1,5 +1,6 @@
 import axios, { AxiosRequestConfig } from 'axios'
 import { message } from 'antd'
+import { resolveAuth403Message } from './authHttpError'
 import { clearSystemNoticeDismissals } from '../utils/systemNoticeSession'
 import { clearQueryWorkspaces } from '../views/query/querySession'
 
@@ -106,16 +107,25 @@ client.interceptors.response.use(
   },
   async (err) => {
     const status = err.response?.status
-    let msg = err.response?.data?.message || err.message || '请求失败'
     const data = err.response?.data
+    let dataMessage: unknown
+    let msg = err.message || '请求失败'
     if (data instanceof Blob) {
       try {
         const parsed = JSON.parse(await data.text())
-        if (parsed?.message) msg = parsed.message
+        if (parsed?.message) {
+          dataMessage = parsed.message
+          msg = String(parsed.message)
+        }
       } catch {
         /* keep default */
       }
+    } else if (data && typeof data === 'object' && 'message' in data) {
+      dataMessage = (data as { message?: unknown }).message
+      if (typeof dataMessage === 'string' && dataMessage.trim()) msg = dataMessage
     }
+    msg = resolveAuth403Message(err.config?.url, status, dataMessage, msg)
+    err.message = msg
     if (status === 401) {
       // 换票窗口内（含同世代仍持旧 Bearer 的轮询）勿误清会话
       if (authReissueInFlight > 0) {

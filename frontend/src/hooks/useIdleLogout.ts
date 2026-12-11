@@ -5,6 +5,7 @@ import { useAppDispatch } from '../store'
 import { clearAuth } from '../store/authSlice'
 import { resetTabs } from '../store/tabsSlice'
 import api, { beginLogout } from '../api/request'
+import { nextTouchReportGapMs } from '../api/authHttpError'
 import { clearSystemNoticeDismissals } from '../utils/systemNoticeSession'
 import { clearQueryWorkspaces } from '../views/query/querySession'
 
@@ -63,12 +64,23 @@ export default function useIdleLogout(timeoutMin: number | undefined | null) {
 
   useEffect(() => {
     let lastReport = 0
+    let forbidStreak = 0
     const report = () => {
       if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return
       const now = Date.now()
-      if (now - lastReport < REPORT_MS) return
+      const gap = nextTouchReportGapMs(forbidStreak, REPORT_MS)
+      if (now - lastReport < gap) return
       lastReport = now
-      void api.post('/auth/sessions/touch', {}, { silent: true }).catch(() => {})
+      void api
+        .post('/auth/sessions/touch', {}, { silent: true })
+        .then(() => {
+          forbidStreak = 0
+        })
+        .catch((err: { response?: { status?: number } }) => {
+          if (err?.response?.status === 403) {
+            forbidStreak += 1
+          }
+        })
     }
     const events = ['mousemove', 'mousedown', 'keydown', 'scroll', 'touchstart'] as const
     for (const ev of events) {

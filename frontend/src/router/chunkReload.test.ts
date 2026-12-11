@@ -4,9 +4,12 @@ import {
   CHUNK_RELOAD_WINDOW_MS,
   claimChunkReload,
   clearChunkReloadStamp,
+  handleVitePreloadError,
   isChunkLoadError,
   reloadForStaleChunkManual,
+  showStaleChunkDomFallback,
 } from './chunkReload'
+import { pageErrorKind } from './PageErrorBoundary'
 
 function memoryStorage(): Storage {
   const map = new Map<string, string>()
@@ -109,5 +112,100 @@ describe('reloadForStaleChunkManual', () => {
     expect(sessionStorage.getItem(draftKey)).toBe('keep')
     expect(localStorage.getItem('token')).toBe('keep')
     expect(reload).toHaveBeenCalledTimes(1)
+  })
+})
+
+describe('pageErrorKind', () => {
+  it('maps chunk load failures to chunk fallback', () => {
+    expect(pageErrorKind(new TypeError('Failed to fetch dynamically imported module'))).toBe('chunk')
+    expect(pageErrorKind(new Error('网络错误'))).toBe('generic')
+  })
+})
+
+describe('handleVitePreloadError', () => {
+  beforeEach(() => {
+    vi.stubGlobal('sessionStorage', memoryStorage())
+  })
+  afterEach(() => {
+    vi.unstubAllGlobals()
+    vi.restoreAllMocks()
+  })
+
+  it('always preventDefault; shows DOM fallback when auto reload already used', () => {
+    sessionStorage.setItem(CHUNK_RELOAD_KEY, String(Date.now()))
+    const nodes: { id: string; html: string; click?: () => void }[] = []
+    const body = {
+      appendChild(node: { id: string }) {
+        nodes.push(node as { id: string; html: string })
+        return node
+      },
+    }
+    vi.stubGlobal('document', {
+      getElementById(id: string) {
+        if (id === 'auto-dba-stale-chunk-fallback') return nodes.find((n) => n.id === id) || null
+        if (id === 'auto-dba-stale-chunk-reload') {
+          return {
+            addEventListener(_ev: string, fn: () => void) {
+              const host = nodes.find((n) => n.id === 'auto-dba-stale-chunk-fallback')
+              if (host) host.click = fn
+            },
+          }
+        }
+        return null
+      },
+      createElement(_tag: string) {
+        const el: { id: string; html: string; style: { cssText: string }; setAttribute: () => void; innerHTML: string } = {
+          id: '',
+          html: '',
+          style: { cssText: '' },
+          setAttribute() {},
+          get innerHTML() {
+            return this.html
+          },
+          set innerHTML(v: string) {
+            this.html = v
+          },
+        }
+        return el
+      },
+      body,
+    })
+    const preventDefault = vi.fn()
+    handleVitePreloadError({ preventDefault } as unknown as Event)
+    expect(preventDefault).toHaveBeenCalledTimes(1)
+    expect(nodes.some((n) => n.id === 'auto-dba-stale-chunk-fallback')).toBe(true)
+    expect(nodes[0]?.html).toContain('页面资源已更新')
+  })
+
+  it('showStaleChunkDomFallback is idempotent', () => {
+    const appended: string[] = []
+    const existing: { id: string } | null = null
+    let created: { id: string } | null = null
+    vi.stubGlobal('document', {
+      getElementById(id: string) {
+        if (id === 'auto-dba-stale-chunk-fallback') return existing || created
+        return null
+      },
+      createElement() {
+        created = { id: '' }
+        return {
+          id: '',
+          style: { cssText: '' },
+          setAttribute() {},
+          set innerHTML(_v: string) {},
+        }
+      },
+      body: {
+        appendChild(node: { id: string }) {
+          appended.push(node.id || 'auto-dba-stale-chunk-fallback')
+          created = { id: 'auto-dba-stale-chunk-fallback' }
+          node.id = 'auto-dba-stale-chunk-fallback'
+          return node
+        },
+      },
+    })
+    showStaleChunkDomFallback()
+    showStaleChunkDomFallback()
+    expect(appended).toHaveLength(1)
   })
 })

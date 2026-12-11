@@ -126,6 +126,7 @@ import {
   TodoFollowUp,
   Users,
 } from './lazyPages'
+import PageErrorBoundary from './PageErrorBoundary'
 
 function RedirectWithId({ toPrefix }: { toPrefix: string }) {
   const { id } = useParams()
@@ -146,6 +147,7 @@ export function TabPagePanel({ pathname, search }: { pathname: string; search?: 
   )
 
   return (
+    <PageErrorBoundary fullViewport={false}>
     <React.Suspense fallback={<div style={{ padding: 24, color: '#667085' }}>加载中…</div>}>
     <Routes location={loc}>
       <Route path="/ops/dashboard" element={<Dashboard />} />
@@ -368,5 +370,6 @@ export function TabPagePanel({ pathname, search }: { pathname: string; search?: 
       <Route path="*" element={<MenuPagePlaceholder pathname={pathname} />} />
     </Routes>
     </React.Suspense>
+    </PageErrorBoundary>
   )
 }

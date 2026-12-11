@@ -584,7 +584,8 @@ export default function Login() {
       finishLogin(data, username, authMode || 'platform')
     } catch (e: any) {
       const body = e?.response?.data || {}
-      const msg = body.message || e?.message || '登录失败'
+      // 拦截器已把无业务 message 的 auth 403 改成网关提示，优先用 e.message
+      const msg = (typeof body.message === 'string' && body.message.trim()) || e?.message || '登录失败'
       setError(msg)
       if (body.require_captcha || (body.fail_count || 0) >= 3) {
         setRequireCaptcha(true)
