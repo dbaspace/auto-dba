@@ -1,7 +1,9 @@
 package router
 
 import (
+	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"path"
 	"path/filepath"
@@ -88,16 +90,61 @@ type Deps struct {
 	ClientAccess       *handler.ClientAccessHandler
 }
 
-func Init(e *gin.Engine, d Deps) {
-	e.Use(cors.New(cors.Config{
+// browserCORS 放行本机开发页，以及和当前请求同源的页面。
+// 代理把 Host 写成「域名:80」或把原始域名放在 X-Forwarded-Host 时，仍视为同源。
+// 其它 Origin 保持拒绝。
+func browserCORS() gin.HandlerFunc {
+	return cors.New(cors.Config{
 		AllowOriginFunc: func(origin string) bool {
 			return strings.HasPrefix(origin, "http://localhost:") || strings.HasPrefix(origin, "http://127.0.0.1:")
 		},
-		AllowMethods:     []string{"GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"},
-		AllowHeaders:     []string{"Origin", "Content-Type", "Authorization", "X-Tenant-Id", "X-Client-Type"},
-		ExposeHeaders:    []string{"X-Access-Token"},
-		AllowCredentials: true,
-	}))
+		AllowOriginWithContextFunc: allowSameSiteOrigin,
+		AllowMethods:               []string{"GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"},
+		AllowHeaders:               []string{"Origin", "Content-Type", "Authorization", "X-Tenant-Id", "X-Client-Type"},
+		ExposeHeaders:              []string{"X-Access-Token"},
+		AllowCredentials:           true,
+	})
+}
+
+func allowSameSiteOrigin(c *gin.Context, origin string) bool {
+	if c == nil || c.Request == nil {
+		return false
+	}
+	if sameSiteOrigin(origin, c.Request.Host) {
+		return true
+	}
+	fwd := strings.TrimSpace(c.GetHeader("X-Forwarded-Host"))
+	if i := strings.Index(fwd, ","); i >= 0 {
+		fwd = strings.TrimSpace(fwd[:i])
+	}
+	return fwd != "" && sameSiteOrigin(origin, fwd)
+}
+
+func sameSiteOrigin(origin, host string) bool {
+	u, err := url.Parse(strings.TrimSpace(origin))
+	if err != nil || u.Host == "" {
+		return false
+	}
+	if u.Scheme != "http" && u.Scheme != "https" {
+		return false
+	}
+	host = strings.TrimSpace(host)
+	if host == "" {
+		return false
+	}
+	return hostWithoutDefaultPort(u.Host) == hostWithoutDefaultPort(host)
+}
+
+func hostWithoutDefaultPort(hostport string) string {
+	hostport = strings.TrimSpace(hostport)
+	if h, p, err := net.SplitHostPort(hostport); err == nil && (p == "80" || p == "443") {
+		hostport = h
+	}
+	return strings.ToLower(strings.Trim(hostport, "[]"))
+}
+
+func Init(e *gin.Engine, d Deps) {
+	e.Use(browserCORS())
 
 	e.GET("/healthz", func(c *gin.Context) { c.JSON(http.StatusOK, gin.H{"status": "ok"}) })
 	e.GET("/readyz", func(c *gin.Context) { c.JSON(http.StatusOK, gin.H{"status": "ready"}) })
