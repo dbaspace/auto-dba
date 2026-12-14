@@ -48,7 +48,7 @@ DDL、DML、DQL 共用 `tbl_issue_sql_versions`。建库、权限申请、Kafka�
 
 还没有生产工单时，按同一引擎、同一分库前缀、生产档编码列出已登记的库，并列出纳入了哪些实例。前缀对上多套无关库时分开列，不并成一条已执行。
 
-这是只读页面和接口，不拦截业务发布。
+页面和 `GET /api/v1/tickets/ddl-release-check` 只展示结论，不拦截发布。Git 仓库的 Harness 公共 release 另走 [gate-release.md](gate-release.md)：流水线按 `blocking` 决定失败还是继续。
 
 ## 已经执行过的历史
 

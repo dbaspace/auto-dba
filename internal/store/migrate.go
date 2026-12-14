@@ -388,7 +388,10 @@ func (d *DB) ensureInstanceACLColumns() error {
 			}
 		}
 	}
-	return d.ensureIssueVersionSchema()
+	if err := d.ensureIssueVersionSchema(); err != nil {
+		return err
+	}
+	return d.ensureGateAuditSchema()
 }
 
 func (d *DB) ensureDatabaseMetaColumns() error {

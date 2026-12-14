@@ -216,6 +216,15 @@ ticket:
 
 未写入任何一组的编码在申请页归到「其他」。省略整段时，编码含 `test` / `dev` 或等于 `uat` 归测试，其余归生产。SQL 检测和审核人仍按选中的数据源，不按这一档整组执行。
 
+### Git 发布门禁令牌
+
+`gate.token` 由运维自己填写，平台不签发、页面也不能申请。把它配进 Nacos 或本地 YAML 后，把同一串密钥交给 Git 仓库的流水线。只给 `GET /api/v1/gates/ddl-release` 和 `GET /api/v1/gates/tickets/:ticket_no` 使用。不检查来源地址，也不接受个人访问令牌。令牌留空时这两个接口一律 401。热更后下一请求生效。调用方式和流水线失败条件见 [gate-release.md](gate-release.md)。
+
+```yaml
+gate:
+  token: ""   # 只读；勿写入仓库 / 聊天
+```
+
 **Copilot 401 排查**：`Invalid User API Key` 表示上游拒绝密钥——检查 Nacos `copilot.api_key` 是否为有效 Cursor User API Key（`crsr_…`），或改用 OpenAI 兼容网关的 `sk-…`；前端选「通义」时必须配置 `provider: openai` 与对应 `base_url`，不能仍指向 `api.cursor.com`。
 
 ### 通知渠道（飞书 / 企微 / 短信 / 电话 / 群机器人）

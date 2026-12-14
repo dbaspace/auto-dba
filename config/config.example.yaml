@@ -158,6 +158,11 @@ terminal:
 #   # 通义示例：base_url 改为兼容网关 /v1，api_key=sk-…，provider: openai
 #   # model: '[{"value":"qwen-plus","label":"通义"}]'
 
+# Git / Harness 发布门禁。只读令牌，不走个人访问令牌，也不能改工单。
+# 流水线非 200 必须失败。调用说明见 docs/gate-release.md。
+# gate:
+#   token: ""
+
 # 工单申请页环境档。只影响申请页下拉和数据源过滤，不改实例登记的环境编码。
 # 省略整段时：编码含 test/dev 或等于 uat 归测试，其余归生产。
 # ticket:

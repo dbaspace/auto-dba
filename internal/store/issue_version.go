@@ -326,6 +326,72 @@ func (d *DB) ListDDLForRelease(tenantID string) ([]ReleaseDDL, error) {
 	return out, rows.Err()
 }
 
+func (d *DB) ensureGateAuditSchema() error {
+	_, err := d.db.Exec(`CREATE TABLE IF NOT EXISTS tbl_gate_call_audits (
+		id TEXT PRIMARY KEY,
+		checked_at TEXT NOT NULL,
+		release_version TEXT NOT NULL DEFAULT '',
+		expect TEXT NOT NULL DEFAULT '',
+		blocking INTEGER NOT NULL DEFAULT 0,
+		message TEXT NOT NULL DEFAULT '',
+		path TEXT NOT NULL DEFAULT ''
+	)`)
+	return err
+}
+
+// InsertGateCallAudit 记下一次门禁调用的结论。不保存令牌。
+func (d *DB) InsertGateCallAudit(releaseVersion, expect string, blocking bool, message, path string) (string, error) {
+	if d == nil {
+		return "", errors.New("存储未就绪")
+	}
+	checkedAt := time.Now().UTC().Format(time.RFC3339)
+	flag := 0
+	if blocking {
+		flag = 1
+	}
+	message = strings.TrimSpace(message)
+	if len(message) > 500 {
+		message = message[:500]
+	}
+	_, err := d.Exec(`INSERT INTO tbl_gate_call_audits(id, checked_at, release_version, expect, blocking, message, path)
+		VALUES (?,?,?,?,?,?,?)`,
+		uuid.NewString(), checkedAt, strings.TrimSpace(releaseVersion), strings.TrimSpace(expect), flag, message, strings.TrimSpace(path))
+	if err != nil {
+		return "", err
+	}
+	return checkedAt, nil
+}
+
+// GetIssueByTicketNo 按工单号取工单。不存在时返回 nil。
+func (d *DB) GetIssueByTicketNo(ticketNo string) (*Issue, error) {
+	ticketNo = strings.TrimSpace(ticketNo)
+	if ticketNo == "" {
+		return nil, nil
+	}
+	var id string
+	err := d.QueryRow(`SELECT id FROM tbl_issues WHERE ticket_no=?`, ticketNo).Scan(&id)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return d.GetIssue(id)
+}
+
+// IssueVersionState 读取某一版的审定、落地和逻辑 SHA。没有这一版时三个字符串都为空。
+func (d *DB) IssueVersionState(issueID string, versionNo int) (review, land, logical string, err error) {
+	if d == nil || strings.TrimSpace(issueID) == "" || versionNo <= 0 {
+		return "", "", "", nil
+	}
+	err = d.QueryRow(`SELECT review_status, land_status, COALESCE(logical_sha,'') FROM tbl_issue_sql_versions WHERE issue_id=? AND version_no=?`,
+		issueID, versionNo).Scan(&review, &land, &logical)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", "", "", nil
+	}
+	return review, land, logical, err
+}
+
 func (d *DB) CountDBRevisions(logicalSHA string, instanceIDs []string) int {
 	if logicalSHA == "" || len(instanceIDs) == 0 {
 		return 0

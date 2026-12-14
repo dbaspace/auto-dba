@@ -47,6 +47,8 @@ func TestWhitelistOK(t *testing.T) {
 		{"GET", "/api/v1/backup/agents", false},
 		{"GET", "/api/v1/platform/agents", false},
 		{"POST", "/api/v1/tickets", false},
+		{"GET", "/api/v1/gates/ddl-release", false},
+		{"GET", "/api/v1/gates/tickets/T1", false},
 		{"POST", "/api/v1/create-db", false},
 		{"POST", "/api/v1/redis-rdb/upload", false},
 		{"POST", "/api/v1/sr-cluster/releases/1/artifacts/upload", false},

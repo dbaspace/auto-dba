@@ -38,7 +38,7 @@
 5. 待审批时，提交人可以更换审核人。
 6. 审批通过后执行。DDL、DML、建库先显示执行中并立即返回，后台执行，详情页轮询到成功或失败。
 7. 失败、审批后仍待执行、以及长时间停在待执行，可按通知配置告知提交人。
-8. DDL、DML、DQL 的 SQL 按版本保存。驳回后可在原单改语句再审。测试已执行的 DDL 是否在生产提交并执行，见 [ticket-version.md](../ticket-version.md)。
+8. DDL、DML、DQL 的 SQL 按版本保存。驳回后可在原单改语句再审。测试已执行的 DDL 是否在生产提交并执行，见 [ticket-version.md](../ticket-version.md)。Git 仓库如何调用发布门禁，见 [gate-release.md](../gate-release.md)。
 
 ## 工单列表与详情
 

@@ -150,6 +150,12 @@ func Init(e *gin.Engine, d Deps) {
 	e.GET("/readyz", func(c *gin.Context) { c.JSON(http.StatusOK, gin.H{"status": "ready"}) })
 
 	api := e.Group("/api/v1")
+	if d.Ticket != nil {
+		gates := api.Group("/gates")
+		gates.Use(middleware.GateToken())
+		gates.GET("/ddl-release", d.Ticket.GateDDLRelease)
+		gates.GET("/tickets/:ticket_no", d.Ticket.GateTicket)
+	}
 	api.GET("/info", d.Auth.Info)
 	api.POST("/auth/login", d.Auth.Login)
 	api.GET("/auth/captcha", d.Auth.Captcha)

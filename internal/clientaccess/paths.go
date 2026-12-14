@@ -131,6 +131,7 @@ func PATDenied(path string) bool {
 		"/api/v1/backup",
 		"/api/v1/platform/agents",
 		"/api/v1/tickets",
+		"/api/v1/gates",
 		"/api/v1/create-db",
 		"/api/v1/redis-rdb",
 	}

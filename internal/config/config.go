@@ -33,6 +33,12 @@ type Config struct {
 	Notify     NotifyModuleConfig `yaml:"notify"`  // 通知渠道能力（飞书/企微/短信/电话/机器人）；密钥放 Nacos；不含邮件
 	DNS        DNSConfig          `yaml:"dns"`     // 独立解析库；节点账号写入 Corefile
 	Ticket     TicketConfig       `yaml:"ticket"`  // 工单申请页环境分组；不改实例登记的环境编码
+	Gate       GateConfig         `yaml:"gate"`    // Git 仓库只读门禁令牌；不走个人访问令牌
+}
+
+// GateConfig 给 Git / Harness 调用 /api/v1/gates。令牌只读，不能改工单。
+type GateConfig struct {
+	Token string `yaml:"token"`
 }
 
 // TicketEnvGroup 申请页「生产 / 测试」与环境编码的对应关系。
