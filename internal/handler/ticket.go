@@ -31,6 +31,7 @@ import (
 	"auto-dba/internal/sqlexec"
 	"auto-dba/internal/store"
 	"auto-dba/internal/ticketexec"
+	"auto-dba/internal/ticketver"
 )
 
 type TicketHandler struct {
@@ -1066,6 +1067,10 @@ func (h *TicketHandler) Submit(c *gin.Context) {
 		ScheduledAt:  req.ScheduledAt,
 	}
 	stampTenantID(c, func(tid string) { issue.TenantID = tid })
+	if store.IssueHasSQLVersion(issue.IssueType) {
+		issue.VersionLogicalSHA = ticketver.LogicalSHA(issue.IssueType, issue.SQLContent, issue.NeedRollback)
+		issue.VersionTargetSnap = ticketver.CanonicalTarget(issue.InstanceID, issue.Domain, issue.DatabaseID, issue.DBName, issue.NeedRollback)
+	}
 	if err := h.Store.CreateIssue(issue); err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"message": err.Error()})
 		return
@@ -1530,6 +1535,9 @@ func (h *TicketHandler) Approve(c *gin.Context) {
 	if err := h.Store.UpdateIssueStatus(it.ID, store.StatusApproved, ""); err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"message": err.Error()})
 		return
+	}
+	if store.IssueHasSQLVersion(it.IssueType) {
+		_ = h.Store.MarkVersionReview(it.ID, it.CurrentVersionNo)
 	}
 	it.Status = store.StatusApproved
 	if err := h.syncArchiveAfterIssue(it, store.StatusApproved); err != nil {
@@ -2264,6 +2272,11 @@ func (h *TicketHandler) executeTicket(ctx context.Context, it *store.Issue) erro
 	if it == nil {
 		return errors.New("工单不存在")
 	}
+	if it.IssueType == store.IssueTypeDDL || it.IssueType == store.IssueTypeDML {
+		if err := h.bindExecutableSQL(it); err != nil {
+			return err
+		}
+	}
 	if store.IsCloudIssueType(it.IssueType) {
 		if h.Cloud == nil {
 			return h.persistExec(it, &ticketexec.Result{Success: false, Message: "云资源未启用"})
@@ -2479,13 +2492,14 @@ func (h *TicketHandler) decorateTargetDeny(instanceID, msg string) string {
 }
 
 type ddlExecJob struct {
-	inst    *store.Instance
-	id      string
-	domain  string
-	dbName  string
-	host    string
-	skip    bool
-	failMsg string
+	inst       *store.Instance
+	id         string
+	domain     string
+	dbName     string
+	host       string
+	skip       bool
+	skipReason string
+	failMsg    string
 }
 
 func (h *TicketHandler) executeDDLTicket(ctx context.Context, it *store.Issue) error {
@@ -2534,6 +2548,11 @@ func (h *TicketHandler) executeDDLTicket(ctx context.Context, it *store.Issue) e
 		if shardPrefix == "" {
 			if ddlDoneSource(prev, id, it.DBName, stmtN) != nil {
 				jobs = append(jobs, ddlExecJob{inst: inst, id: id, domain: domain, dbName: it.DBName, host: dialHost, skip: true})
+				skipped = append(skipped, inst.Name)
+				continue
+			}
+			if ticketver.SkipForLandedRevision(ddlSourceSeen(prev, id, it.DBName), h.Store.HasDBRevision(id, it.DBName, ticketver.LogicalSHA(store.IssueTypeDDL, it.SQLContent, it.NeedRollback))) {
+				jobs = append(jobs, ddlExecJob{inst: inst, id: id, domain: domain, dbName: it.DBName, host: dialHost, skip: true, skipReason: "该库已落地同一结构版本，本次跳过"})
 				skipped = append(skipped, inst.Name)
 				continue
 			}
@@ -2589,6 +2608,11 @@ func (h *TicketHandler) executeDDLTicket(ctx context.Context, it *store.Issue) e
 				skipped = append(skipped, inst.Name+"/"+dbName)
 				continue
 			}
+			if ticketver.SkipForLandedRevision(ddlSourceSeen(prev, id, dbName), h.Store.HasDBRevision(id, dbName, ticketver.LogicalSHA(store.IssueTypeDDL, it.SQLContent, it.NeedRollback))) {
+				jobs = append(jobs, ddlExecJob{inst: inst, id: id, domain: domain, dbName: dbName, host: host, skip: true, skipReason: "该库已落地同一结构版本，本次跳过"})
+				skipped = append(skipped, inst.Name+"/"+dbName)
+				continue
+			}
 			jobs = append(jobs, ddlExecJob{inst: inst, id: id, domain: domain, dbName: dbName, host: host})
 		}
 	}
@@ -2608,6 +2632,9 @@ func (h *TicketHandler) executeDDLTicket(ctx context.Context, it *store.Issue) e
 		}
 		if job.skip {
 			rec.SQL = "上次已全部成功，本次跳过"
+			if job.skipReason != "" {
+				rec.SQL = job.skipReason
+			}
 			appendCompactDB(merged, rec, true, stmtN, 0)
 			successN++
 			doneN++
@@ -3043,6 +3070,9 @@ func (h *TicketHandler) persistExec(it *store.Issue, res *ticketexec.Result) err
 	payload := ticketexec.ToJSON(res)
 	if err := h.Store.UpdateIssueExec(it.ID, status, payload); err != nil {
 		return err
+	}
+	if status == store.StatusExecuted && (it.IssueType == store.IssueTypeDDL || it.IssueType == store.IssueTypeDML) {
+		_ = h.Store.MarkVersionLand(it.ID, it.CurrentVersionNo)
 	}
 	_ = h.Store.ClearIssueProgress(it.ID)
 	it.Status = status

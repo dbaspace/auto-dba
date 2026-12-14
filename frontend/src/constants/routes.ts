@@ -6,6 +6,7 @@ export const PAGE_ROUTES = [
   { path: '/ops/kafka-query', title: 'Kafka 查询' },
   { path: '/ops/redis-query', title: 'Redis 查询' },
   { path: '/ops/tickets', title: '工单列表' },
+  { path: '/ops/ddl-release', title: 'DDL 上线对照' },
   { path: '/ops/ddl', title: 'DDL 工单' },
   { path: '/ops/dml', title: 'DML 工单' },
   { path: '/ops/dql', title: '数据导出' },
@@ -202,6 +203,7 @@ export function pathAllowed(path: string, allowed: string[]): boolean {
   if (path === '/ops/migration' || path.startsWith('/ops/migration/') || path.includes('/serviceOperations/migration')) return true
   if (path === '/ops/flashback' || path.startsWith('/ops/flashback/') || path.includes('/serviceOperations/flashback')) return true
   if (path === '/ops/cluster-deploy' || path.startsWith('/ops/cluster-deploy/') || path === '/ops/sr-cluster' || path.startsWith('/ops/sr-cluster/')) return true
+  if (path === '/ops/ddl-release' && allowed.includes('/ops/tickets')) return true
   if (allowed.includes(path)) return true
   return allowed.some((p) => p && (path === p || path.startsWith(p + '/')))
 }

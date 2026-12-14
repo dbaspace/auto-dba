@@ -48,6 +48,7 @@ import {
   DbMonitor,
   DclGrants,
   DdlOrder,
+  DdlReleaseCheck,
   DmlOrder,
   DnsChanges,
   DnsInspect,
@@ -163,6 +164,7 @@ export function TabPagePanel({ pathname, search }: { pathname: string; search?: 
       <Route path="/ops/tickets" element={<TicketList />} />
       <Route path="/ops/tickets/:id" element={<TicketDetail />} />
       <Route path="/ops/ddl" element={<DdlOrder />} />
+      <Route path="/ops/ddl-release" element={<DdlReleaseCheck />} />
       <Route path="/metadata/database/search/serviceOperations/ddl-order" element={<Navigate to="/ops/ddl" replace />} />
       <Route path="/database/search/serviceOperations/ddl-order" element={<Navigate to="/ops/ddl" replace />} />
       <Route path="/ops/dml" element={<DmlOrder />} />

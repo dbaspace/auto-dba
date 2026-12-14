@@ -112,4 +112,10 @@ func TestDDLDoneSource(t *testing.T) {
 	if ddlDoneSource(sharded, "bj", "db_order_1", 2) != nil {
 		t.Fatal("同一实例失败的分库不应跳过")
 	}
+	if !ddlSourceSeen(sharded, "bj", "db_order_1") {
+		t.Fatal("失败分库仍算本单已经执行过")
+	}
+	if ddlSourceSeen(sharded, "bj", "db_order_2") {
+		t.Fatal("没出现过的库留给落地记录判断")
+	}
 }

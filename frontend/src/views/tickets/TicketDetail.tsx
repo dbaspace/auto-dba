@@ -17,6 +17,7 @@ import { envCodeForSource } from '../../utils/ticketEnv'
 import { permissionLabel } from '../../utils/dbPermissions'
 import { decodeCdcExtra } from '../ops/cdc'
 import type { AccessDomainRow } from '../../utils/instanceSource'
+import SqlVersionPanel from './SqlVersionPanel'
 import './TicketDetail.css'
 
 const SQL_TYPES = new Set(['ddl', 'dml'])
@@ -1791,6 +1792,15 @@ export default function TicketDetail() {
               </div>
             </div>
 
+            <SqlVersionPanel
+              issueId={item.id}
+              issueType={item.issue_type}
+              status={item.status}
+              submitter={item.submitter_name || ''}
+              me={String(me.username || '')}
+              sql={item.sql_content || ''}
+              onRevised={() => window.location.reload()}
+            />
             <div className="meta-label">执行流程</div>
             {item.issue_type === 'dql' && item.approval_flow ? (
               <DqlFlowNotice extra={dqlExtra} />

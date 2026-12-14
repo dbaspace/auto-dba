@@ -184,6 +184,40 @@ type Issue struct {
 	ExecProgress            *ExecProgress `json:"exec_progress,omitempty"`
 	CreatedAt               string        `json:"created_at"`
 	UpdatedAt               string        `json:"updated_at"`
+	CurrentVersionNo        int           `json:"current_version_no,omitempty"`
+	// VersionLogicalSHA / VersionTargetSnap 只在建单事务里写入 v1，不返回给页面。
+	VersionLogicalSHA string `json:"-"`
+	VersionTargetSnap string `json:"-"`
+}
+
+// IssueSQLVersion 是一张工单的某一版 SQL。审定和落地分开记。
+type IssueSQLVersion struct {
+	ID             string `json:"id"`
+	IssueID        string `json:"issue_id"`
+	VersionNo      int    `json:"version_no"`
+	SQLContent     string `json:"sql_content"`
+	RawSHA         string `json:"raw_sha"`
+	LogicalSHA     string `json:"logical_sha,omitempty"`
+	TargetSnapshot string `json:"target_snapshot"`
+	Submitter      string `json:"submitter"`
+	ReviewStatus   string `json:"review_status"`
+	LandStatus     string `json:"land_status"`
+	CreatedAt      string `json:"created_at"`
+	Virtual        bool   `json:"virtual,omitempty"`
+}
+
+// DBRevision 是某个物理库上已经成功落地的 DDL 结构版本。
+type DBRevision struct {
+	ID         string `json:"id"`
+	TenantID   string `json:"tenant_id,omitempty"`
+	InstanceID string `json:"instance_id"`
+	DatabaseID string `json:"database_id,omitempty"`
+	DBName     string `json:"db_name"`
+	LogicalSHA string `json:"logical_sha"`
+	IssueID    string `json:"issue_id"`
+	TicketNo   string `json:"ticket_no"`
+	VersionNo  int    `json:"version_no"`
+	CreatedAt  string `json:"created_at"`
 }
 
 type CDCConnectorConfigVersion struct {

@@ -151,6 +151,7 @@ export default function TicketList() {
   return (
     <div className="ops-page" style={{ overflow: 'auto' }}>
       <div style={{ display: 'flex', flexWrap: 'wrap', gap: 12, alignItems: 'center', marginBottom: 12 }}>
+        <Button onClick={() => navigate('/ops/ddl-release')}>DDL 上线对照</Button>
         <span>工单类型：</span>
         <Select
           allowClear

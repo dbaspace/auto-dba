@@ -88,6 +88,10 @@ func (h *TicketHandler) Export(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"message": herr.Error()})
 		return
 	}
+	if err := h.bindExecutableSQL(it); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"message": err.Error()})
+		return
+	}
 	if _, err := dbprobe.RequireExportSQLLimit(it.SQLContent); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"message": err.Error()})
 		return
@@ -120,9 +124,11 @@ func (h *TicketHandler) Export(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, gin.H{"message": err.Error()})
 		return
 	}
-	if err := h.Store.UpdateIssueStatus(it.ID, store.StatusRunning, "dql export start "+format); err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"message": err.Error()})
-		return
+	if !h.Store.VersionLanded(it.ID, it.CurrentVersionNo) {
+		if err := h.Store.UpdateIssueStatus(it.ID, store.StatusRunning, "dql export start "+format); err != nil {
+			c.JSON(http.StatusInternalServerError, gin.H{"message": err.Error()})
+			return
+		}
 	}
 	h.saveProgress(it.ID, &store.ExecProgress{
 		Total: 1, Phase: dqlExportPhaseAccepted, CurrentDB: rec.DBName,
@@ -133,7 +139,11 @@ func (h *TicketHandler) Export(c *gin.Context) {
 	issueID := it.ID
 	go h.runDQLExportAsync(issueID, format, dec)
 
-	c.JSON(http.StatusAccepted, gin.H{"ok": true, "status": store.StatusRunning, "async": true, "message": "导出已开始，请在详情查看进度"})
+	respStatus := store.StatusRunning
+	if h.Store.VersionLanded(it.ID, it.CurrentVersionNo) {
+		respStatus = it.Status
+	}
+	c.JSON(http.StatusAccepted, gin.H{"ok": true, "status": respStatus, "async": true, "message": "导出已开始，请在详情查看进度"})
 }
 
 // ExportFile GET /tickets/:id/export/file — 流式下载已生成的导出文件。
@@ -200,6 +210,10 @@ func (h *TicketHandler) runDQLExportAsync(issueID, format string, dec sqlexec.De
 	it, err := h.Store.GetIssue(issueID)
 	if err != nil || it == nil {
 		h.failDQLExport(issueID, "加载工单失败")
+		return
+	}
+	if err := h.bindExecutableSQL(it); err != nil {
+		h.failDQLExport(issueID, err.Error())
 		return
 	}
 	rec, inst, err := h.resolveDQLExportTarget(nil, it)
@@ -390,7 +404,14 @@ func (h *TicketHandler) completeDQLExport(issueID, filename string, bytes int64,
 		ex.ExportExecutor = executorName
 		ex.ExportStage = dqlExportPhaseReady
 	})
-	_ = h.Store.UpdateIssueStatus(issueID, store.StatusExecuted, "dql export done")
+	itLand, _ := h.Store.GetIssue(issueID)
+	already := itLand != nil && h.Store.VersionLanded(issueID, itLand.CurrentVersionNo)
+	if !already {
+		_ = h.Store.UpdateIssueStatus(issueID, store.StatusExecuted, "dql export done")
+		if itLand != nil {
+			_ = h.Store.MarkVersionLand(issueID, itLand.CurrentVersionNo)
+		}
+	}
 	it, _ := h.Store.GetIssue(issueID)
 	if it != nil {
 		h.saveProgress(issueID, &store.ExecProgress{

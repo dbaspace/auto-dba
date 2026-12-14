@@ -538,6 +538,7 @@ func (h *TicketHandler) liveRecord(live *ddlLive, rec ticketexec.Record, ok bool
 	live.doneN++
 	if ok {
 		live.okN++
+		h.noteDDLRevision(live.it, rec.InstanceID, rec.DB)
 	} else {
 		live.failN++
 		if rec.ErrorMessage != "" {
@@ -558,6 +559,7 @@ func (h *TicketHandler) liveStatements(live *ddlLive, item sqlexec.DBResult) {
 	live.doneN++
 	if item.OK {
 		live.okN++
+		h.noteDDLRevision(live.it, item.InstanceID, item.DB)
 	} else {
 		live.failN++
 	}

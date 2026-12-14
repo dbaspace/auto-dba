@@ -41,6 +41,10 @@ func (h *TicketHandler) PreviewDQL(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"message": "仅数据导出工单可预览"})
 		return
 	}
+	if err := h.bindExecutableSQL(it); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"message": err.Error()})
+		return
+	}
 	sql, err := dqlPreviewSQL(it.SQLContent)
 	if err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"message": err.Error()})

@@ -54,16 +54,20 @@ func (d *DB) CreateIssue(it *Issue) error {
 	if strings.TrimSpace(it.TenantID) == "" {
 		return errors.New("tenant_id 必填")
 	}
-	_, err := d.Exec(
-		`INSERT INTO tbl_issues(id, ticket_no, issue_type, instance_id, domain, database_id, db_name, sql_content, description, status, submitter, assigned_to, reject_reason, need_rollback, scheduled_at, created_at, updated_at, approval_flow)
-		 VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
-		it.ID, it.TicketNo, it.IssueType, it.InstanceID, it.Domain, it.DatabaseID, it.DBName, it.SQLContent, it.Description,
-		it.Status, it.Submitter, it.AssignedTo, it.RejectReason, it.NeedRollback, it.ScheduledAt, it.CreatedAt, it.UpdatedAt, it.ApprovalFlow,
-	)
-	if err != nil {
-		return err
-	}
-	return d.AssignTenantID("tbl_issues", it.ID, it.TenantID)
+	return d.withTx(func(tx *sql.Tx) error {
+		if _, err := d.txExec(tx,
+			`INSERT INTO tbl_issues(id, ticket_no, issue_type, instance_id, domain, database_id, db_name, sql_content, description, status, submitter, assigned_to, reject_reason, need_rollback, scheduled_at, created_at, updated_at, approval_flow)
+			 VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+			it.ID, it.TicketNo, it.IssueType, it.InstanceID, it.Domain, it.DatabaseID, it.DBName, it.SQLContent, it.Description,
+			it.Status, it.Submitter, it.AssignedTo, it.RejectReason, it.NeedRollback, it.ScheduledAt, it.CreatedAt, it.UpdatedAt, it.ApprovalFlow,
+		); err != nil {
+			return err
+		}
+		if _, err := d.txExec(tx, `UPDATE tbl_issues SET tenant_id=? WHERE id=?`, it.TenantID, it.ID); err != nil {
+			return err
+		}
+		return d.insertInitialSQLVersionTx(tx, it)
+	})
 }
 
 func (d *DB) GetIssue(id string) (*Issue, error) {
@@ -95,6 +99,7 @@ func (d *DB) GetIssue(id string) (*Issue, error) {
 	it.TenantID = strings.TrimSpace(tid.String)
 	it.Type = it.IssueType
 	attachIssueExec(it)
+	d.attachCurrentVersion(it)
 	return it, nil
 }
 

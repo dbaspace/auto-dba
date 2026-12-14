@@ -250,6 +250,29 @@ func (d *DB) Exec(query string, args ...any) (sql.Result, error) {
 	return d.db.Exec(d.rewrite(query), args...)
 }
 
+// withTx 在一条事务里写完再提交。回调里不要再调用会自己开连接的方法。
+func (d *DB) withTx(fn func(tx *sql.Tx) error) error {
+	d.mu.RLock()
+	db := d.db
+	d.mu.RUnlock()
+	if db == nil {
+		return fmt.Errorf("db not open")
+	}
+	tx, err := db.Begin()
+	if err != nil {
+		return err
+	}
+	if err := fn(tx); err != nil {
+		_ = tx.Rollback()
+		return err
+	}
+	return tx.Commit()
+}
+
+func (d *DB) txExec(tx *sql.Tx, query string, args ...any) (sql.Result, error) {
+	return tx.Exec(d.rewrite(query), args...)
+}
+
 func (d *DB) Query(query string, args ...any) (*sql.Rows, error) {
 	return d.QueryContext(context.Background(), query, args...)
 }

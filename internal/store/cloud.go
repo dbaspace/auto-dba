@@ -3,6 +3,7 @@ package store
 import (
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -1509,7 +1510,14 @@ func (d *DB) RecentCloudSwitch(vendor, cloudID string, since string) (bool, erro
 }
 
 func (d *DB) UpdateIssueSQL(id, sql string) error {
-	_, err := d.Exec(`UPDATE tbl_issues SET sql_content=?, updated_at=? WHERE id=?`, sql, time.Now().UTC().Format(time.RFC3339), id)
+	it, err := d.GetIssue(id)
+	if err != nil {
+		return err
+	}
+	if it != nil && IssueHasSQLVersion(it.IssueType) {
+		return errors.New("DDL、DML、DQL 不能直接改正文")
+	}
+	_, err = d.Exec(`UPDATE tbl_issues SET sql_content=?, updated_at=? WHERE id=?`, sql, time.Now().UTC().Format(time.RFC3339), id)
 	return err
 }
 

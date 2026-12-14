@@ -196,6 +196,15 @@ var (
 	shardTrailing   = regexp.MustCompile(`^(.*[^\d_])(\d+)$`)
 )
 
+// ShardLogicalName 用和结构比较相同的分组，把分片物理名收成逻辑前缀。
+func ShardLogicalName(name string) (logical string, grouped bool) {
+	prefix, _, grouped := classifyTableName(name)
+	if !grouped {
+		return strings.TrimSpace(name), false
+	}
+	return prefix, true
+}
+
 func classifyTableName(name string) (prefix string, suffix int, grouped bool) {
 	name = strings.TrimSpace(name)
 	if name == "" {
