@@ -240,42 +240,46 @@ func (h *TicketHandler) buildGateRelease(q ticketver.GateRequest) (gateReleaseBo
 	}
 	groupOf, codeOf := h.gateEnvFns()
 	rows := gateRows(issues, insts, groupOf)
+	groups := assembleReleaseGroups(rows)
 	if q.TicketNo != "" {
-		return h.gateByTicket(q, rows, insts, groupOf, codeOf)
+		return h.gateByTicket(q, rows, groups, insts, groupOf, codeOf)
 	}
-	var tests []releaseSide
-	seen := map[string]struct{}{}
-	for _, test := range rows {
-		if !gateIncludeTest(test, q) {
+	var items []gateItem
+	for _, g := range groups {
+		if !groupVisible(g, q) {
 			continue
 		}
-		if _, ok := seen[test.sha]; ok {
-			continue
+		rep := groupRep(g)
+		mismatch := gateShapeMismatch(&rep, q)
+		var prods []*releaseSide
+		if !mismatch {
+			prods = g.prodPtrs()
 		}
-		seen[test.sha] = struct{}{}
-		tests = append(tests, test)
+		items = append(items, h.gateItem(&rep, prods, q, insts, groupOf, codeOf, mismatch))
 	}
-	if len(tests) == 0 {
+	if len(items) == 0 {
 		item := h.gateItem(nil, nil, q, insts, groupOf, codeOf, false)
 		item.Conclusion = ticketver.ConclusionMissing
 		item.Blocking = true
 		item.Message = "生产未提交"
 		return summarizeGate([]gateItem{item}, q), nil
 	}
-	var items []gateItem
-	for i := range tests {
-		test := tests[i]
-		var prods []*releaseSide
-		mismatch := gateShapeMismatch(&test, q)
-		if !mismatch {
-			prods = matchProds(test, rows, q)
-		}
-		items = append(items, h.gateItem(&test, prods, q, insts, groupOf, codeOf, mismatch))
-	}
 	return summarizeGate(items, q), nil
 }
 
-func (h *TicketHandler) gateByTicket(q ticketver.GateRequest, rows []releaseSide, insts []store.Instance, groupOf func(*store.Instance) string, codeOf func(*store.Instance) string) (gateReleaseBody, error) {
+func (h *TicketHandler) gateByTicket(q ticketver.GateRequest, rows []releaseSide, groups []releaseGroup, insts []store.Instance, groupOf func(*store.Instance) string, codeOf func(*store.Instance) string) (gateReleaseBody, error) {
+	for _, g := range groups {
+		if !groupHasTicket(g, q.TicketNo) {
+			continue
+		}
+		rep := groupRep(g)
+		mismatch := gateShapeMismatch(&rep, q)
+		var prods []*releaseSide
+		if !mismatch {
+			prods = g.prodPtrs()
+		}
+		return summarizeGate([]gateItem{h.gateItem(&rep, prods, q, insts, groupOf, codeOf, mismatch)}, q), nil
+	}
 	var side *releaseSide
 	for i := range rows {
 		if strings.EqualFold(rows[i].issue.TicketNo, q.TicketNo) {
@@ -590,14 +594,19 @@ func gateRows(issues []store.ReleaseDDL, insts []store.Instance, groupOf func(*s
 	return rows
 }
 
-func gateIncludeTest(test releaseSide, q ticketver.GateRequest) bool {
-	if test.group != ticketenv.CodeTest || test.issue.Status != store.StatusExecuted || test.sha == "" {
+func groupVisible(g releaseGroup, q ticketver.GateRequest) bool {
+	if len(g.tests) == 0 || g.sha == "" {
 		return false
 	}
-	if q.LogicalSHA != "" && !strings.EqualFold(test.sha, q.LogicalSHA) {
+	if q.LogicalSHA != "" && !strings.EqualFold(g.sha, q.LogicalSHA) {
 		return false
 	}
-	return gateTextMatch(test, q)
+	for _, t := range g.tests {
+		if gateTextMatch(t, q) {
+			return true
+		}
+	}
+	return false
 }
 
 func gateTextMatch(test releaseSide, q ticketver.GateRequest) bool {

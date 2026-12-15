@@ -31,6 +31,7 @@ type releaseRow struct {
 	Conclusion    string       `json:"conclusion"`
 	TestTicketNo  string       `json:"test_ticket_no"`
 	TestTicketID  string       `json:"test_ticket_id"`
+	TestTickets   []prodTicket `json:"test_tickets,omitempty"`
 	ProdTicketNo  string       `json:"prod_ticket_no,omitempty"`
 	ProdTicketID  string       `json:"prod_ticket_id,omitempty"`
 	ProdTickets   []prodTicket `json:"prod_tickets,omitempty"`
@@ -96,64 +97,54 @@ func (h *TicketHandler) DDLReleaseCheck(c *gin.Context) {
 		})
 	}
 	var out []releaseRow
-	seen := map[string]struct{}{}
-	for _, test := range rows {
-		if test.group != ticketenv.CodeTest || test.issue.Status != store.StatusExecuted || test.sha == "" {
-			continue
-		}
-		if _, ok := seen[test.sha]; ok {
-			continue
-		}
-		seen[test.sha] = struct{}{}
-		var prods []*releaseSide
-		for i := range rows {
-			p := &rows[i]
-			if p.group != ticketenv.CodeProd || p.sha != test.sha || p.engine != test.engine {
-				continue
-			}
-			prods = append(prods, p)
-		}
-		prodTicket := len(prods) > 0
-		scope := h.prodScope(insts, groupOf, test, prods)
-		counted := landScope(scope, func(instanceID, dbName string) bool {
-			return h.Store.HasDBRevision(instanceID, dbName, test.sha)
-		}, h.prodExecHits(prods), true)
-		conclusion, dbs, done := finishReleaseLanding(prodTicket, len(scope), historicalReleaseSet(&test, prods), counted)
-		names := prodInstNames(scope)
-		snippet := strings.TrimSpace(test.issue.SQLContent)
-		item := releaseRow{
-			LogicalSHA: test.sha, Conclusion: conclusion,
-			TestTicketNo: test.issue.TicketNo, TestTicketID: test.issue.ID,
-			TestSubmitter: strings.TrimSpace(test.issue.Submitter),
-			TestCreatedAt: strings.TrimSpace(test.issue.CreatedAt),
-			SQLSnippet:    snippet, ProdInstances: names, ProdScope: len(scope), ProdDone: done,
-			Databases: dbs, ProdTickets: prodTicketRefs(prods),
-		}
-		if len(prods) > 0 {
-			item.ProdTicketNo = prods[0].issue.TicketNo
-			item.ProdTicketID = prods[0].issue.ID
-		}
-		item.serviceIDs = []string{test.issue.BizServiceID}
-		for _, p := range prods {
-			item.serviceIDs = append(item.serviceIDs, p.issue.BizServiceID)
-		}
-		if conclusion == ticketver.ConclusionHistoryDone && len(prods) > 0 {
-			item.HistoryNote = "无逐库落地记录"
-			ids := make([]string, 0, len(prods))
-			for _, p := range prods {
-				ids = append(ids, p.issue.ID)
-			}
-			if !h.useHistoricalTargetsMany(ids, insts, &item.Databases, &item.ProdInstances) {
-				markHistoricalDBs(item.Databases)
-			}
-		}
-		out = append(out, item)
+	for _, g := range assembleReleaseGroups(rows) {
+		out = append(out, h.releaseRowFromGroup(g, insts, groupOf))
 	}
 	if out == nil {
 		out = []releaseRow{}
 	}
 	h.fillReleaseServiceNames(out)
 	c.JSON(http.StatusOK, gin.H{"data": out})
+}
+
+func (h *TicketHandler) releaseRowFromGroup(g releaseGroup, insts []store.Instance, groupOf func(*store.Instance) string) releaseRow {
+	rep := groupRep(g)
+	prods := g.prodPtrs()
+	scope := h.prodScope(insts, groupOf, rep, prods)
+	counted := landScope(scope, func(instanceID, dbName string) bool {
+		return h.Store.HasDBRevision(instanceID, dbName, g.sha)
+	}, h.prodExecHits(prods), true)
+	conclusion, dbs, done := finishReleaseLanding(len(prods) > 0, len(scope), historicalReleaseSet(&rep, prods), counted)
+	item := releaseRow{
+		LogicalSHA: g.sha, Conclusion: conclusion,
+		TestTicketNo: g.tests[0].issue.TicketNo, TestTicketID: g.tests[0].issue.ID,
+		TestTickets:   testTicketRefs(g.tests),
+		TestSubmitter: distinctSubmitters(g.tests),
+		TestCreatedAt: strings.TrimSpace(g.tests[0].issue.CreatedAt),
+		SQLSnippet:    strings.TrimSpace(g.sql), ProdInstances: prodInstNames(scope),
+		ProdScope: len(scope), ProdDone: done, Databases: dbs, ProdTickets: prodTicketRefs(prods),
+	}
+	if len(prods) > 0 {
+		item.ProdTicketNo = prods[0].issue.TicketNo
+		item.ProdTicketID = prods[0].issue.ID
+	}
+	for _, t := range g.tests {
+		item.serviceIDs = append(item.serviceIDs, t.issue.BizServiceID)
+	}
+	for _, p := range prods {
+		item.serviceIDs = append(item.serviceIDs, p.issue.BizServiceID)
+	}
+	if conclusion == ticketver.ConclusionHistoryDone && len(prods) > 0 {
+		item.HistoryNote = "无逐库落地记录"
+		ids := make([]string, 0, len(prods))
+		for _, p := range prods {
+			ids = append(ids, p.issue.ID)
+		}
+		if !h.useHistoricalTargetsMany(ids, insts, &item.Databases, &item.ProdInstances) {
+			markHistoricalDBs(item.Databases)
+		}
+	}
+	return item
 }
 
 func (h *TicketHandler) fillReleaseServiceNames(rows []releaseRow) {

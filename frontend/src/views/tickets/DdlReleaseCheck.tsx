@@ -11,6 +11,7 @@ type Row = {
   conclusion: string
   test_ticket_no: string
   test_ticket_id: string
+  test_tickets?: { ticket_no: string; ticket_id: string }[]
   prod_ticket_no?: string
   prod_ticket_id?: string
   prod_tickets?: { ticket_no: string; ticket_id: string }[]
@@ -96,7 +97,7 @@ function OverflowText(props: { text: string; title: string }) {
   )
 }
 
-function ProdTickets(props: { tickets: { ticket_no: string; ticket_id: string }[]; onOpen: (id: string) => void }) {
+function ProdTickets(props: { tickets: { ticket_no: string; ticket_id: string }[]; title: string; onOpen: (id: string) => void }) {
   const box = useRef<HTMLDivElement>(null)
   const [overflow, setOverflow] = useState(false)
   const [open, setOpen] = useState(false)
@@ -146,7 +147,7 @@ function ProdTickets(props: { tickets: { ticket_no: string; ticket_id: string }[
       ) : null}
       <Modal
         open={open}
-        title="生产工单"
+        title={props.title}
         footer={null}
         onCancel={() => setOpen(false)}
         destroyOnClose
@@ -156,18 +157,6 @@ function ProdTickets(props: { tickets: { ticket_no: string; ticket_id: string }[
         ))}
       </Modal>
     </div>
-  )
-}
-
-function ticketLink(text: string, onClick: () => void) {
-  return (
-    <Button
-      type="link"
-      onClick={onClick}
-      style={{ padding: 0, height: 'auto', whiteSpace: 'normal', wordBreak: 'break-all', textAlign: 'left' }}
-    >
-      {text}
-    </Button>
   )
 }
 
@@ -187,7 +176,13 @@ export default function DdlReleaseCheck() {
       if (statusQ && r.conclusion !== statusQ) return false
       if (creator && !(r.test_submitter || '').toLowerCase().includes(creator)) return false
       if (!q) return true
-      return (r.test_ticket_no || '').toLowerCase().includes(q) || (r.prod_ticket_no || '').toLowerCase().includes(q)
+      const tickets = [
+        r.test_ticket_no || '',
+        r.prod_ticket_no || '',
+        ...(r.test_tickets || []).map((t) => t.ticket_no || ''),
+        ...(r.prod_tickets || []).map((t) => t.ticket_no || ''),
+      ]
+      return tickets.some((no) => no.toLowerCase().includes(q))
     })
   }, [rows, ticketQ, statusQ, creatorQ])
 
@@ -258,15 +253,20 @@ export default function DdlReleaseCheck() {
       </div>
       <Table
         tableLayout="fixed"
-        rowKey="logical_sha"
+        rowKey={(r) => `${r.logical_sha}|${(r.test_tickets && r.test_tickets.length ? r.test_tickets : [{ ticket_id: r.test_ticket_id }]).map((t) => t.ticket_id).join(',')}`}
         loading={loading}
         dataSource={shown}
         pagination={{ current: page, pageSize: 20, onChange: (p) => setPage(p) }}
         columns={[
           { title: '状态', dataIndex: 'conclusion', width: '11%', render: (v: string) => <Tag color={color[v] || 'blue'}>{v}</Tag> },
           {
-            title: '测试工单', dataIndex: 'test_ticket_no', width: '13%',
-            render: (v: string, r: Row) => ticketLink(v, () => navigate('/ops/tickets/' + r.test_ticket_id)),
+            title: '测试工单', width: '13%',
+            render: (_: unknown, r: Row) => {
+              const tickets = (r.test_tickets && r.test_tickets.length)
+                ? r.test_tickets
+                : (r.test_ticket_no ? [{ ticket_no: r.test_ticket_no, ticket_id: r.test_ticket_id || '' }] : [])
+              return <ProdTickets title="测试工单" tickets={tickets} onOpen={(id) => navigate('/ops/tickets/' + id)} />
+            },
           },
           {
             title: '生产工单', width: '12%',
@@ -274,7 +274,7 @@ export default function DdlReleaseCheck() {
               const tickets = (r.prod_tickets && r.prod_tickets.length)
                 ? r.prod_tickets
                 : (r.prod_ticket_no ? [{ ticket_no: r.prod_ticket_no, ticket_id: r.prod_ticket_id || '' }] : [])
-              return <ProdTickets tickets={tickets} onOpen={(id) => navigate('/ops/tickets/' + id)} />
+              return <ProdTickets title="生产工单" tickets={tickets} onOpen={(id) => navigate('/ops/tickets/' + id)} />
             },
           },
           {
