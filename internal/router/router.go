@@ -391,6 +391,22 @@ func Init(e *gin.Engine, d Deps) {
 
 	secured.GET("/instances/:id/databases", d.DB.ListLive)
 	secured.GET("/databases", d.DB.List)
+	if d.K8s != nil {
+		svc := &handler.BizServiceHandler{K8s: d.K8s}
+		secured.GET("/config/services", svc.List)
+		secured.POST("/config/services/sync", requireURN(store.URNBizServicesSync), svc.Sync)
+		secured.GET("/config/services/import-template", requireURN(store.URNBizServicesCreate), svc.ImportTemplate)
+		secured.POST("/config/services/import", requireURN(store.URNBizServicesCreate), svc.Import)
+		secured.GET("/config/services/grant-tenants", requireURN(store.URNBizServicesGrant), svc.GrantTenants)
+		secured.POST("/config/services/batch/grant", requireURN(store.URNBizServicesGrant), svc.BatchGrant)
+		secured.POST("/config/services/batch/revoke", requireURN(store.URNBizServicesGrant), svc.BatchRevoke)
+		secured.POST("/config/services/batch/delete", requireURN(store.URNBizServicesDelete), svc.BatchDelete)
+		secured.POST("/config/services/batch/edit", requireURN(store.URNBizServicesEdit), svc.BatchEdit)
+		secured.GET("/config/services/:id", svc.Get)
+		secured.POST("/config/services", requireURN(store.URNBizServicesCreate), svc.Create)
+		secured.PUT("/config/services/:id", requireURN(store.URNBizServicesEdit), svc.Update)
+		secured.DELETE("/config/services/:id", requireURN(store.URNBizServicesDelete), svc.Delete)
+	}
 	secured.POST("/databases", requireURN(store.URNDatabasesCreate), d.DB.Create)
 	secured.POST("/databases/batch", requireURN(store.URNDatabasesCreate), d.DB.CreateBatch)
 	secured.POST("/databases/assign-tenant", requireURN(store.URNTenantsImpersonate), d.DB.AssignTenantBatch)
@@ -668,6 +684,7 @@ func Init(e *gin.Engine, d Deps) {
 	t.GET("/target-approvers", d.Ticket.GetTargetApprovers)
 	t.GET("/env-groups", d.Ticket.EnvGroups)
 	t.GET("/ddl-release-check", d.Ticket.DDLReleaseCheck)
+	t.POST("/ddl-service", d.Ticket.DDLServiceRequirement)
 	t.POST("/check-sql", d.Ticket.CheckSQL)
 	t.GET("/stats", d.Ticket.Stats)
 	t.GET("/dashboard/stats", d.Ticket.DashboardStats)

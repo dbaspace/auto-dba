@@ -165,6 +165,12 @@ const (
 	URNSidebarTenants     = "um.sidebar.tenants"
 
 	URNSidebarConfigDomains     = "um.sidebar.config-domains"
+	URNSidebarConfigServices    = "um.sidebar.config-services"
+	URNBizServicesCreate        = "um.action.biz-services.create"
+	URNBizServicesEdit          = "um.action.biz-services.edit"
+	URNBizServicesDelete        = "um.action.biz-services.delete"
+	URNBizServicesSync          = "um.action.biz-services.sync"
+	URNBizServicesGrant         = "um.action.biz-services.grant"
 	URNSidebarApproverTemplates = "um.sidebar.config-approver-templates"
 	URNSidebarSQLExecutors      = "um.sidebar.config-sql-executors"
 	URNSidebarSystemNotice      = "um.sidebar.config-system-notice"
@@ -366,6 +372,10 @@ func (d *DB) PermissionLabel(urn string) string {
 		return "设置"
 	case strings.HasSuffix(urn, ".bind"):
 		return "绑定"
+	case strings.HasSuffix(urn, ".sync"):
+		return "同步"
+	case strings.HasSuffix(urn, ".grant"):
+		return "授权"
 	case strings.HasPrefix(urn, "um.sidebar."):
 		return "查看"
 	default:

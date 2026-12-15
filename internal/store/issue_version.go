@@ -223,10 +223,10 @@ func (d *DB) ReviseIssueSQL(it *Issue, sqlText, needRollback, description, insta
 			return err
 		}
 		_, err := d.txExec(tx, `UPDATE tbl_issues SET sql_content=?, description=?, need_rollback=?, instance_id=?, domain=?, database_id=?, db_name=?,
-			status=?, assigned_to=?, approval_flow=?, reject_reason='', execute_result='', exec_progress='', current_version_no=?, updated_at=?
+			status=?, assigned_to=?, approval_flow=?, reject_reason='', execute_result='', exec_progress='', current_version_no=?, biz_service_id=?, updated_at=?
 			WHERE id=?`,
 			sqlText, description, needRollback, instanceID, domain, databaseID, dbName,
-			StatusPending, assignedTo, approvalFlow, next, now, it.ID)
+			StatusPending, assignedTo, approvalFlow, next, strings.TrimSpace(it.BizServiceID), now, it.ID)
 		return err
 	})
 	if err != nil {
@@ -299,10 +299,12 @@ type ReleaseDDL struct {
 	NeedRollback     string
 	CurrentVersionNo int
 	CreatedAt        string
+	Submitter        string
+	BizServiceID     string
 }
 
 func (d *DB) ListDDLForRelease(tenantID string) ([]ReleaseDDL, error) {
-	q := `SELECT id, ticket_no, status, COALESCE(instance_id,''), COALESCE(db_name,''), COALESCE(sql_content,''), COALESCE(need_rollback,''), COALESCE(current_version_no,0), created_at
+	q := `SELECT id, ticket_no, status, COALESCE(instance_id,''), COALESCE(db_name,''), COALESCE(sql_content,''), COALESCE(need_rollback,''), COALESCE(current_version_no,0), created_at, COALESCE(submitter,''), COALESCE(biz_service_id,'')
 		FROM tbl_issues WHERE issue_type=? AND status IN ('executed','pending','approved','running','failed','rejected','stopped')`
 	args := []any{IssueTypeDDL}
 	if strings.TrimSpace(tenantID) != "" {
@@ -318,7 +320,7 @@ func (d *DB) ListDDLForRelease(tenantID string) ([]ReleaseDDL, error) {
 	var out []ReleaseDDL
 	for rows.Next() {
 		var it ReleaseDDL
-		if err := rows.Scan(&it.ID, &it.TicketNo, &it.Status, &it.InstanceID, &it.DBName, &it.SQLContent, &it.NeedRollback, &it.CurrentVersionNo, &it.CreatedAt); err != nil {
+		if err := rows.Scan(&it.ID, &it.TicketNo, &it.Status, &it.InstanceID, &it.DBName, &it.SQLContent, &it.NeedRollback, &it.CurrentVersionNo, &it.CreatedAt, &it.Submitter, &it.BizServiceID); err != nil {
 			return nil, err
 		}
 		out = append(out, it)

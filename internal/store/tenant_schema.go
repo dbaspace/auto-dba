@@ -214,6 +214,8 @@ var tenantScopedTables = []string{
 	"tbl_k8s_audit_logs",
 	"tbl_k8s_operators",
 	"tbl_k8s_db_clusters",
+	"tbl_biz_services",
+	"tbl_biz_service_runtimes",
 	"tbl_ha_controllers",
 	"tbl_ha_clusters",
 	"tbl_proxy_services",

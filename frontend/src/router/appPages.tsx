@@ -44,6 +44,7 @@ import {
   CommonQuery,
   Connectors,
   CreateDb,
+  BizServices,
   Databases,
   DbMonitor,
   DclGrants,
@@ -333,6 +334,7 @@ export function TabPagePanel({ pathname, search }: { pathname: string; search?: 
       <Route path="/config/scheduled-jobs" element={<ScheduledJobs />} />
       <Route path="/metadata/database/manage/connector" element={<Navigate to="/config/connectors" replace />} />
       <Route path="/config/databases" element={<Databases />} />
+      <Route path="/config/services" element={<BizServices />} />
       <Route path="/config/domains" element={<AccessDomains />} />
       <Route path="/config/accounts" element={<Accounts />} />
       <Route path="/metadata/database/manage/account" element={<Navigate to="/config/accounts" replace />} />

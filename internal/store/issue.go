@@ -63,7 +63,7 @@ func (d *DB) CreateIssue(it *Issue) error {
 		); err != nil {
 			return err
 		}
-		if _, err := d.txExec(tx, `UPDATE tbl_issues SET tenant_id=? WHERE id=?`, it.TenantID, it.ID); err != nil {
+		if _, err := d.txExec(tx, `UPDATE tbl_issues SET tenant_id=?, biz_service_id=? WHERE id=?`, it.TenantID, strings.TrimSpace(it.BizServiceID), it.ID); err != nil {
 			return err
 		}
 		return d.insertInitialSQLVersionTx(tx, it)
@@ -77,11 +77,11 @@ func (d *DB) GetIssue(id string) (*Issue, error) {
 	var tid sql.NullString
 	var prog sql.NullString
 	err := d.QueryRow(
-		`SELECT id, ticket_no, issue_type, instance_id, COALESCE(domain,''), database_id, db_name, sql_content, description, status, submitter, assigned_to, reject_reason, need_rollback, scheduled_at, execute_result, COALESCE(assignee_transfer_history,'[]'), created_at, updated_at, COALESCE(tenant_id,''), COALESCE(exec_progress,''), COALESCE(approval_flow,'')
+		`SELECT id, ticket_no, issue_type, instance_id, COALESCE(domain,''), database_id, db_name, sql_content, description, status, submitter, assigned_to, reject_reason, need_rollback, scheduled_at, execute_result, COALESCE(assignee_transfer_history,'[]'), created_at, updated_at, COALESCE(tenant_id,''), COALESCE(exec_progress,''), COALESCE(approval_flow,''), COALESCE(biz_service_id,'')
 		 FROM tbl_issues WHERE id=?`, id,
 	).Scan(
 		&it.ID, &it.TicketNo, &it.IssueType, &it.InstanceID, &it.Domain, &it.DatabaseID, &it.DBName, &it.SQLContent, &it.Description,
-		&it.Status, &it.Submitter, &it.AssignedTo, &it.RejectReason, &it.NeedRollback, &it.ScheduledAt, &exec, &hist, &it.CreatedAt, &it.UpdatedAt, &tid, &prog, &it.ApprovalFlow,
+		&it.Status, &it.Submitter, &it.AssignedTo, &it.RejectReason, &it.NeedRollback, &it.ScheduledAt, &exec, &hist, &it.CreatedAt, &it.UpdatedAt, &tid, &prog, &it.ApprovalFlow, &it.BizServiceID,
 	)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
@@ -100,6 +100,7 @@ func (d *DB) GetIssue(id string) (*Issue, error) {
 	it.Type = it.IssueType
 	attachIssueExec(it)
 	d.attachCurrentVersion(it)
+	d.attachBizService(it)
 	return it, nil
 }
 

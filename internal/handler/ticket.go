@@ -84,6 +84,7 @@ type ticketSubmitReq struct {
 	RowCount          int      `json:"row_count"`
 	ApprovalAssignees []string `json:"approval_assignees"`
 	SensitiveColumns  []string `json:"sensitive_columns"`
+	BizServiceID      string   `json:"biz_service_id"`
 }
 
 func (r ticketSubmitReq) reviewer() string {
@@ -1050,6 +1051,19 @@ func (h *TicketHandler) Submit(c *gin.Context) {
 			}
 		}
 	}
+	bizServiceID := ""
+	if req.Type == store.IssueTypeDDL {
+		id, err := h.ddlServiceSaveID(req)
+		if err != nil {
+			if _, ok := err.(errString); ok {
+				c.JSON(http.StatusBadRequest, gin.H{"message": err.Error()})
+			} else {
+				c.JSON(http.StatusInternalServerError, gin.H{"message": err.Error()})
+			}
+			return
+		}
+		bizServiceID = id
+	}
 	issue := &store.Issue{
 		IssueType:    req.Type,
 		Type:         req.Type,
@@ -1065,6 +1079,7 @@ func (h *TicketHandler) Submit(c *gin.Context) {
 		ApprovalFlow: approvalFlow,
 		NeedRollback: req.NeedRollback,
 		ScheduledAt:  req.ScheduledAt,
+		BizServiceID: bizServiceID,
 	}
 	stampTenantID(c, func(tid string) { issue.TenantID = tid })
 	if store.IssueHasSQLVersion(issue.IssueType) {

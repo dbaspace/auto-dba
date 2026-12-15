@@ -9,6 +9,7 @@ import {
   Modal,
   Select,
   Space,
+  Switch,
   Table,
   Tag,
   Tooltip,
@@ -61,6 +62,7 @@ type Tenant = {
   admin_user_ids?: string[]
   approver_template_id?: string
   approver_template_by_type?: Record<string, string>
+  ddl_require_service?: number
 }
 
 function isSystemTenant(t: Tenant) {
@@ -273,6 +275,7 @@ export default function Tenants() {
       plan: t.plan || 'standard',
       description: t.description,
       admin_user_ids: t.admin_user_ids || [],
+      ddl_require_service: t.ddl_require_service ? 1 : 0,
     })
     setTenantTemplateId(t.approver_template_id || '')
     setTenantTemplateByType(t.approver_template_by_type || {})
@@ -739,6 +742,16 @@ export default function Tenants() {
             <Input.TextArea rows={2} />
           </Form.Item>
           <Form.Item
+            name="ddl_require_service"
+            label="提交 DDL 须选择服务"
+            valuePropName="checked"
+            getValueFromEvent={(checked: boolean) => (checked ? 1 : 0)}
+            getValueProps={(value) => ({ checked: value === 1 })}
+            extra="打开后，这个租户名下的库在新提交 DDL 时要选择已授权的在用服务。默认关闭。"
+          >
+            <Switch />
+          </Form.Item>
+          <Form.Item
             name="admin_user_id"
             label="首位租户管理员"
             extra="不选则由创建者担任。选了其他人时，创建者仍是该租户管理员。"
@@ -841,6 +854,16 @@ export default function Tenants() {
           </Form.Item>
           <Form.Item name="description" label="说明">
             <Input.TextArea rows={2} />
+          </Form.Item>
+          <Form.Item
+            name="ddl_require_service"
+            label="提交 DDL 须选择服务"
+            valuePropName="checked"
+            getValueFromEvent={(checked: boolean) => (checked ? 1 : 0)}
+            getValueProps={(value) => ({ checked: value === 1 })}
+            extra="只影响之后新提交的 DDL。已经提交的工单不回写。"
+          >
+            <Switch />
           </Form.Item>
           <Form.Item
             name="admin_user_ids"

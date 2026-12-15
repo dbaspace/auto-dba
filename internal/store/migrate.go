@@ -1763,7 +1763,32 @@ func (d *DB) ensureFlashbackSchema() error {
 	if err := d.ensureApproverTemplateSchema(); err != nil {
 		return err
 	}
-	return nil
+	if err := d.ensureBizServiceTables(); err != nil {
+		return err
+	}
+	return d.ensureDDLServiceColumns()
+}
+
+func (d *DB) ensureDDLServiceColumns() error {
+	if err := d.addColumnIfMissing("tbl_tenants", "ddl_require_service", "INTEGER NOT NULL DEFAULT 0"); err != nil {
+		return err
+	}
+	return d.addColumnIfMissing("tbl_issues", "biz_service_id", "TEXT NOT NULL DEFAULT ''")
+}
+
+func (d *DB) addColumnIfMissing(table, column, def string) error {
+	var n int
+	err := d.db.QueryRow(`
+		SELECT COUNT(1) FROM information_schema.columns
+		WHERE table_name = $1 AND column_name = $2
+	`, table, column).Scan(&n)
+	if err != nil {
+		return err
+	}
+	if n == 0 {
+		_, err = d.db.Exec(`ALTER TABLE ` + table + ` ADD COLUMN ` + column + ` ` + def)
+	}
+	return err
 }
 
 func (d *DB) ensureUserRegistrationTable() error {

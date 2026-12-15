@@ -10,6 +10,36 @@ import (
 
 // useHistoricalTargets 用生产工单执行结果里已经成功的目标替换库列表。
 // 读不到执行结果时保持原来的范围列表。不把这些库写成已落地。
+func (h *TicketHandler) useHistoricalTargetsMany(issueIDs []string, insts []store.Instance, dbs *[]releaseDB, names *[]string) bool {
+	if dbs == nil || names == nil {
+		return false
+	}
+	seen := map[string]struct{}{}
+	var all []prodDB
+	loaded := false
+	for _, id := range issueIDs {
+		targets, ok := h.loadHistoricalTargets(id, insts)
+		if !ok {
+			continue
+		}
+		loaded = true
+		for _, t := range targets {
+			key := t.InstanceID + "\x00" + strings.ToLower(t.DBName) + "\x00" + t.InstName
+			if _, ok := seen[key]; ok {
+				continue
+			}
+			seen[key] = struct{}{}
+			all = append(all, t)
+		}
+	}
+	if !loaded || len(all) == 0 {
+		return false
+	}
+	*dbs = historicalReleaseDBs(all)
+	*names = prodInstNames(all)
+	return true
+}
+
 func (h *TicketHandler) useHistoricalTargets(issueID string, insts []store.Instance, dbs *[]releaseDB, names *[]string) bool {
 	targets, ok := h.loadHistoricalTargets(issueID, insts)
 	if !ok || len(targets) == 0 || dbs == nil || names == nil {

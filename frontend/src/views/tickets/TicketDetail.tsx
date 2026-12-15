@@ -692,6 +692,13 @@ export default function TicketDetail() {
             ),
           })
         }
+        if (it.biz_service_name || it.biz_service_gone) {
+          fields.push({
+            key: 'biz_service',
+            label: '服务',
+            value: it.biz_service_gone ? '服务已删除' : it.biz_service_name,
+          })
+        }
         if (ddlExtra && (ddlExtra.shardDB || ddlExtra.shardTable)) {
           const lines: string[] = []
           if (ddlExtra.shardDB) {

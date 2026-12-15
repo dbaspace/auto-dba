@@ -130,6 +130,7 @@ export const PAGE_ROUTES = [
   { path: '/config/nacos-admin', title: 'Nacos 配置' },
   { path: '/config/scheduled-jobs', title: '定时任务' },
   { path: '/config/databases', title: '已登记库' },
+  { path: '/config/services', title: '服务管理' },
   { path: '/config/domains', title: '域名管理' },
   { path: '/config/accounts', title: '账号管理' },
   { path: '/config/review-rules', title: '审核规则' },

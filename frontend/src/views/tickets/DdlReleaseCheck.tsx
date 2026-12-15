@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react'
+import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
 import { Button, Input, Modal, Select, Table, Tag } from 'antd'
 import { EyeOutlined } from '@ant-design/icons'
@@ -13,12 +13,16 @@ type Row = {
   test_ticket_id: string
   prod_ticket_no?: string
   prod_ticket_id?: string
+  prod_tickets?: { ticket_no: string; ticket_id: string }[]
+  test_submitter?: string
+  test_created_at?: string
   sql_snippet: string
   prod_instances: string[]
   prod_scope: number
   prod_done: number
   databases?: DBRow[]
   history_note?: string
+  service_names?: string[]
 }
 
 const STATUSES = ['未提交', '已提交未执行', '部分执行', '已执行', '历史已执行']
@@ -89,6 +93,69 @@ function OverflowText(props: { text: string; title: string }) {
     <CellPreview text={text} title={props.title}>
       <div style={{ whiteSpace: 'pre-wrap', wordBreak: 'break-all' }}>{text}</div>
     </CellPreview>
+  )
+}
+
+function ProdTickets(props: { tickets: { ticket_no: string; ticket_id: string }[]; onOpen: (id: string) => void }) {
+  const box = useRef<HTMLDivElement>(null)
+  const [overflow, setOverflow] = useState(false)
+  const [open, setOpen] = useState(false)
+  const tickets = props.tickets.filter((t) => (t.ticket_no || '').trim() !== '')
+  const key = tickets.map((t) => t.ticket_id || t.ticket_no).join('|')
+
+  useLayoutEffect(() => {
+    const el = box.current
+    if (!el) return
+    const measure = () => setOverflow(el.scrollWidth > el.clientWidth + 1)
+    measure()
+    if (typeof ResizeObserver === 'undefined') return
+    const ro = new ResizeObserver(measure)
+    ro.observe(el)
+    return () => ro.disconnect()
+  }, [key])
+
+  if (!tickets.length) return <>未提交</>
+  const link = (t: { ticket_no: string; ticket_id: string }) => (
+    <Button
+      type="link"
+      onClick={() => t.ticket_id && props.onOpen(t.ticket_id)}
+      style={{ padding: 0, height: 22, lineHeight: '22px', whiteSpace: 'nowrap' }}
+    >
+      {t.ticket_no}
+    </Button>
+  )
+  return (
+    <div style={{ display: 'flex', alignItems: 'center', gap: 4, minWidth: 0 }}>
+      <div ref={box} style={{ flex: 1, minWidth: 0, overflow: 'hidden', whiteSpace: 'nowrap', height: 22 }}>
+        {tickets.map((t, i) => (
+          <span key={t.ticket_id || t.ticket_no}>
+            {i ? '、' : ''}
+            {link(t)}
+          </span>
+        ))}
+      </div>
+      {overflow ? (
+        <Button
+          type="text"
+          size="small"
+          aria-label="查看全部"
+          icon={<EyeOutlined />}
+          onClick={() => setOpen(true)}
+          style={{ width: 22, height: 22, padding: 0, flex: 'none' }}
+        />
+      ) : null}
+      <Modal
+        open={open}
+        title="生产工单"
+        footer={null}
+        onCancel={() => setOpen(false)}
+        destroyOnClose
+      >
+        {tickets.map((t) => (
+          <div key={t.ticket_id || t.ticket_no} style={{ padding: '4px 0' }}>{link(t)}</div>
+        ))}
+      </Modal>
+    </div>
   )
 }
 
@@ -189,11 +256,20 @@ export default function DdlReleaseCheck() {
             render: (v: string, r: Row) => ticketLink(v, () => navigate('/ops/tickets/' + r.test_ticket_id)),
           },
           {
-            title: '生产工单', dataIndex: 'prod_ticket_no', width: '13%',
-            render: (v: string, r: Row) => v ? ticketLink(v, () => navigate('/ops/tickets/' + r.prod_ticket_id)) : '未提交',
+            title: '生产工单', width: '12%',
+            render: (_: unknown, r: Row) => {
+              const tickets = (r.prod_tickets && r.prod_tickets.length)
+                ? r.prod_tickets
+                : (r.prod_ticket_no ? [{ ticket_no: r.prod_ticket_no, ticket_id: r.prod_ticket_id || '' }] : [])
+              return <ProdTickets tickets={tickets} onOpen={(id) => navigate('/ops/tickets/' + id)} />
+            },
           },
           {
-            title: '生产实例', width: '16%',
+            title: '服务', width: '8%',
+            render: (_: unknown, r: Row) => <OverflowText title="服务" text={(r.service_names || []).join('、')} />,
+          },
+          {
+            title: '生产实例', width: '14%',
             render: (_: unknown, r: Row) => <OverflowList title="生产实例" items={r.prod_instances || []} />,
           },
           {
@@ -224,8 +300,16 @@ export default function DdlReleaseCheck() {
             render: (v: string) => <OverflowText title="逻辑 SHA" text={v || ''} />,
           },
           {
-            title: '语句', dataIndex: 'sql_snippet', width: '11%',
+            title: '语句', dataIndex: 'sql_snippet', width: '9%',
             render: (v: string) => <OverflowText title="语句" text={v || ''} />,
+          },
+          {
+            title: '创建者', dataIndex: 'test_submitter', width: '8%',
+            render: (v: string) => v || '—',
+          },
+          {
+            title: '创建时间', dataIndex: 'test_created_at', width: '11%',
+            render: (v: string) => v || '—',
           },
         ]}
       />

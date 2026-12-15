@@ -65,6 +65,7 @@ type Tenant struct {
 	Description            string            `json:"description,omitempty"`
 	ApproverTemplateID     string            `json:"approver_template_id,omitempty"`
 	ApproverTemplateByType map[string]string `json:"approver_template_by_type,omitempty"`
+	DDLRequireService      int               `json:"ddl_require_service"`
 	AdminNames             []string          `json:"admin_names,omitempty"`    // 仅列表返回，不入库
 	AdminUserIDs           []string          `json:"admin_user_ids,omitempty"` // 仅列表返回，不入库
 	CreatedAt              string            `json:"created_at"`
@@ -134,9 +135,12 @@ func (d *DB) CreateTenant(t *Tenant) error {
 	}
 	t.Plan = plan
 	t.CreatedAt, t.UpdatedAt = now, now
-	_, err = d.Exec(`INSERT INTO tbl_tenants(id, code, name, status, plan, description, created_at, updated_at)
-		VALUES(?,?,?,?,?,?,?,?)`,
-		t.ID, t.Code, t.Name, t.Status, t.Plan, t.Description, t.CreatedAt, t.UpdatedAt)
+	if t.DDLRequireService != 0 {
+		t.DDLRequireService = 1
+	}
+	_, err = d.Exec(`INSERT INTO tbl_tenants(id, code, name, status, plan, description, ddl_require_service, created_at, updated_at)
+		VALUES(?,?,?,?,?,?,?,?,?)`,
+		t.ID, t.Code, t.Name, t.Status, t.Plan, t.Description, t.DDLRequireService, t.CreatedAt, t.UpdatedAt)
 	return err
 }
 
@@ -154,9 +158,12 @@ func (d *DB) UpdateTenant(t *Tenant) error {
 		return err
 	}
 	t.Plan = plan
+	if t.DDLRequireService != 0 {
+		t.DDLRequireService = 1
+	}
 	t.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
-	_, err = d.Exec(`UPDATE tbl_tenants SET name=?, status=?, plan=?, description=?, updated_at=? WHERE id=?`,
-		t.Name, t.Status, t.Plan, t.Description, t.UpdatedAt, t.ID)
+	_, err = d.Exec(`UPDATE tbl_tenants SET name=?, status=?, plan=?, description=?, ddl_require_service=?, updated_at=? WHERE id=?`,
+		t.Name, t.Status, t.Plan, t.Description, t.DDLRequireService, t.UpdatedAt, t.ID)
 	return err
 }
 
@@ -309,11 +316,11 @@ func (d *DB) GetTenant(id string) (*Tenant, error) {
 	if id == "" {
 		return nil, nil
 	}
-	row := d.QueryRow(`SELECT id, code, name, status, plan, description, created_at, updated_at, COALESCE(approver_template_id,''), COALESCE(approver_template_by_type,'') FROM tbl_tenants WHERE id=?`, id)
+	row := d.QueryRow(`SELECT id, code, name, status, plan, description, created_at, updated_at, COALESCE(approver_template_id,''), COALESCE(approver_template_by_type,''), COALESCE(ddl_require_service,0) FROM tbl_tenants WHERE id=?`, id)
 	var t Tenant
 	var plan, desc sql.NullString
 	var byType string
-	if err := row.Scan(&t.ID, &t.Code, &t.Name, &t.Status, &plan, &desc, &t.CreatedAt, &t.UpdatedAt, &t.ApproverTemplateID, &byType); err != nil {
+	if err := row.Scan(&t.ID, &t.Code, &t.Name, &t.Status, &plan, &desc, &t.CreatedAt, &t.UpdatedAt, &t.ApproverTemplateID, &byType, &t.DDLRequireService); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, nil
 		}
@@ -330,11 +337,11 @@ func (d *DB) GetTenantByCode(code string) (*Tenant, error) {
 	if code == "" {
 		return nil, nil
 	}
-	row := d.QueryRow(`SELECT id, code, name, status, plan, description, created_at, updated_at, COALESCE(approver_template_id,''), COALESCE(approver_template_by_type,'') FROM tbl_tenants WHERE code=?`, code)
+	row := d.QueryRow(`SELECT id, code, name, status, plan, description, created_at, updated_at, COALESCE(approver_template_id,''), COALESCE(approver_template_by_type,''), COALESCE(ddl_require_service,0) FROM tbl_tenants WHERE code=?`, code)
 	var t Tenant
 	var plan, desc sql.NullString
 	var byType string
-	if err := row.Scan(&t.ID, &t.Code, &t.Name, &t.Status, &plan, &desc, &t.CreatedAt, &t.UpdatedAt, &t.ApproverTemplateID, &byType); err != nil {
+	if err := row.Scan(&t.ID, &t.Code, &t.Name, &t.Status, &plan, &desc, &t.CreatedAt, &t.UpdatedAt, &t.ApproverTemplateID, &byType, &t.DDLRequireService); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, nil
 		}
@@ -351,7 +358,7 @@ func (d *DB) ListTenants() ([]Tenant, error) {
 }
 
 func (d *DB) ListTenantsContext(ctx context.Context) ([]Tenant, error) {
-	rows, err := d.QueryContext(ctx, `SELECT id, code, name, status, plan, description, created_at, updated_at, COALESCE(approver_template_id,''), COALESCE(approver_template_by_type,'') FROM tbl_tenants ORDER BY code`)
+	rows, err := d.QueryContext(ctx, `SELECT id, code, name, status, plan, description, created_at, updated_at, COALESCE(approver_template_id,''), COALESCE(approver_template_by_type,''), COALESCE(ddl_require_service,0) FROM tbl_tenants ORDER BY code`)
 	if err != nil {
 		return nil, err
 	}
@@ -361,7 +368,7 @@ func (d *DB) ListTenantsContext(ctx context.Context) ([]Tenant, error) {
 		var t Tenant
 		var plan, desc sql.NullString
 		var byType string
-		if err := rows.Scan(&t.ID, &t.Code, &t.Name, &t.Status, &plan, &desc, &t.CreatedAt, &t.UpdatedAt, &t.ApproverTemplateID, &byType); err != nil {
+		if err := rows.Scan(&t.ID, &t.Code, &t.Name, &t.Status, &plan, &desc, &t.CreatedAt, &t.UpdatedAt, &t.ApproverTemplateID, &byType, &t.DDLRequireService); err != nil {
 			return nil, err
 		}
 		t.Plan = plan.String
@@ -1068,6 +1075,12 @@ func (d *DB) resourceOwnerTenantID(resourceType, resourceID string) (string, err
 		return strings.TrimSpace(it.TenantID), nil
 	case "connector":
 		it, err := d.GetConnector(resourceID)
+		if err != nil || it == nil {
+			return "", err
+		}
+		return strings.TrimSpace(it.TenantID), nil
+	case ResourceTypeBizService:
+		it, err := d.GetBizService(resourceID, "")
 		if err != nil || it == nil {
 			return "", err
 		}

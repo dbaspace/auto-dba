@@ -27,18 +27,28 @@ type prodDB struct {
 }
 
 type releaseRow struct {
-	LogicalSHA    string      `json:"logical_sha"`
-	Conclusion    string      `json:"conclusion"`
-	TestTicketNo  string      `json:"test_ticket_no"`
-	TestTicketID  string      `json:"test_ticket_id"`
-	ProdTicketNo  string      `json:"prod_ticket_no,omitempty"`
-	ProdTicketID  string      `json:"prod_ticket_id,omitempty"`
-	SQLSnippet    string      `json:"sql_snippet"`
-	ProdInstances []string    `json:"prod_instances"`
-	ProdScope     int         `json:"prod_scope"`
-	ProdDone      int         `json:"prod_done"`
-	Databases     []releaseDB `json:"databases"`
-	HistoryNote   string      `json:"history_note,omitempty"`
+	LogicalSHA    string       `json:"logical_sha"`
+	Conclusion    string       `json:"conclusion"`
+	TestTicketNo  string       `json:"test_ticket_no"`
+	TestTicketID  string       `json:"test_ticket_id"`
+	ProdTicketNo  string       `json:"prod_ticket_no,omitempty"`
+	ProdTicketID  string       `json:"prod_ticket_id,omitempty"`
+	ProdTickets   []prodTicket `json:"prod_tickets,omitempty"`
+	TestSubmitter string       `json:"test_submitter,omitempty"`
+	TestCreatedAt string       `json:"test_created_at,omitempty"`
+	SQLSnippet    string       `json:"sql_snippet"`
+	ProdInstances []string     `json:"prod_instances"`
+	ProdScope     int          `json:"prod_scope"`
+	ProdDone      int          `json:"prod_done"`
+	Databases     []releaseDB  `json:"databases"`
+	HistoryNote   string       `json:"history_note,omitempty"`
+	ServiceNames  []string     `json:"service_names,omitempty"`
+	serviceIDs    []string     `json:"-"`
+}
+
+type prodTicket struct {
+	TicketNo string `json:"ticket_no"`
+	TicketID string `json:"ticket_id"`
 }
 
 type releaseDB struct {
@@ -95,22 +105,17 @@ func (h *TicketHandler) DDLReleaseCheck(c *gin.Context) {
 			continue
 		}
 		seen[test.sha] = struct{}{}
-		var prod *releaseSide
-		historicalProd := false
+		var prods []*releaseSide
 		for i := range rows {
 			p := &rows[i]
 			if p.group != ticketenv.CodeProd || p.sha != test.sha || p.engine != test.engine {
 				continue
 			}
-			if prod == nil || p.issue.CreatedAt > prod.issue.CreatedAt {
-				prod = p
-			}
+			prods = append(prods, p)
 		}
-		prodTicket := prod != nil
-		if prodTicket && prod.issue.Status == store.StatusExecuted && prod.issue.CurrentVersionNo == 0 && test.issue.CurrentVersionNo == 0 {
-			historicalProd = true
-		}
-		scope := h.prodScope(insts, groupOf, test, prod)
+		prodTicket := len(prods) > 0
+		historicalProd := prodTicket && test.issue.CurrentVersionNo == 0 && allHistoricalProd(prods)
+		scope := h.prodScope(insts, groupOf, test, prods)
 		done := 0
 		dbs := make([]releaseDB, 0, len(scope))
 		for _, db := range scope {
@@ -126,16 +131,26 @@ func (h *TicketHandler) DDLReleaseCheck(c *gin.Context) {
 		item := releaseRow{
 			LogicalSHA: test.sha, Conclusion: conclusion,
 			TestTicketNo: test.issue.TicketNo, TestTicketID: test.issue.ID,
-			SQLSnippet: snippet, ProdInstances: names, ProdScope: len(scope), ProdDone: done,
-			Databases: dbs,
+			TestSubmitter: strings.TrimSpace(test.issue.Submitter),
+			TestCreatedAt: strings.TrimSpace(test.issue.CreatedAt),
+			SQLSnippet:    snippet, ProdInstances: names, ProdScope: len(scope), ProdDone: done,
+			Databases: dbs, ProdTickets: prodTicketRefs(prods),
 		}
-		if prod != nil {
-			item.ProdTicketNo = prod.issue.TicketNo
-			item.ProdTicketID = prod.issue.ID
+		if len(prods) > 0 {
+			item.ProdTicketNo = prods[0].issue.TicketNo
+			item.ProdTicketID = prods[0].issue.ID
 		}
-		if conclusion == ticketver.ConclusionHistoryDone && prod != nil {
+		item.serviceIDs = []string{test.issue.BizServiceID}
+		for _, p := range prods {
+			item.serviceIDs = append(item.serviceIDs, p.issue.BizServiceID)
+		}
+		if conclusion == ticketver.ConclusionHistoryDone && len(prods) > 0 {
 			item.HistoryNote = "无逐库落地记录"
-			if !h.useHistoricalTargets(prod.issue.ID, insts, &item.Databases, &item.ProdInstances) {
+			ids := make([]string, 0, len(prods))
+			for _, p := range prods {
+				ids = append(ids, p.issue.ID)
+			}
+			if !h.useHistoricalTargetsMany(ids, insts, &item.Databases, &item.ProdInstances) {
 				markHistoricalDBs(item.Databases)
 			}
 		}
@@ -144,7 +159,44 @@ func (h *TicketHandler) DDLReleaseCheck(c *gin.Context) {
 	if out == nil {
 		out = []releaseRow{}
 	}
+	h.fillReleaseServiceNames(out)
 	c.JSON(http.StatusOK, gin.H{"data": out})
+}
+
+func (h *TicketHandler) fillReleaseServiceNames(rows []releaseRow) {
+	if h == nil || h.Store == nil {
+		return
+	}
+	var ids []string
+	for _, row := range rows {
+		for _, raw := range row.serviceIDs {
+			ids = append(ids, strings.Split(raw, ",")...)
+		}
+	}
+	names, err := h.Store.BizServiceNames(ids)
+	if err != nil {
+		return
+	}
+	for i := range rows {
+		seen := map[string]struct{}{}
+		for _, raw := range rows[i].serviceIDs {
+			for _, id := range strings.Split(raw, ",") {
+				id = strings.TrimSpace(id)
+				if id == "" {
+					continue
+				}
+				name := strings.TrimSpace(names[id])
+				if name == "" {
+					continue
+				}
+				if _, ok := seen[name]; ok {
+					continue
+				}
+				seen[name] = struct{}{}
+				rows[i].ServiceNames = append(rows[i].ServiceNames, name)
+			}
+		}
+	}
 }
 
 func (h *TicketHandler) envGroupOf(c *gin.Context) func(*store.Instance) string {
@@ -177,7 +229,30 @@ func (h *TicketHandler) envGroupOf(c *gin.Context) func(*store.Instance) string 
 	}
 }
 
-func (h *TicketHandler) prodScope(insts []store.Instance, groupOf func(*store.Instance) string, test releaseSide, prod *releaseSide) []prodDB {
+func allHistoricalProd(prods []*releaseSide) bool {
+	if len(prods) == 0 {
+		return false
+	}
+	for _, p := range prods {
+		if p.issue.Status != store.StatusExecuted || p.issue.CurrentVersionNo != 0 {
+			return false
+		}
+	}
+	return true
+}
+
+func prodTicketRefs(prods []*releaseSide) []prodTicket {
+	out := make([]prodTicket, 0, len(prods))
+	for _, p := range prods {
+		if p == nil || strings.TrimSpace(p.issue.TicketNo) == "" {
+			continue
+		}
+		out = append(out, prodTicket{TicketNo: p.issue.TicketNo, TicketID: p.issue.ID})
+	}
+	return out
+}
+
+func (h *TicketHandler) prodScope(insts []store.Instance, groupOf func(*store.Instance) string, test releaseSide, prods []*releaseSide) []prodDB {
 	prefix := ""
 	var extra struct {
 		ShardDB       bool   `json:"shard_db"`
@@ -189,6 +264,7 @@ func (h *TicketHandler) prodScope(insts []store.Instance, groupOf func(*store.In
 	}
 	wantName := strings.TrimSpace(test.issue.DBName)
 	var out []prodDB
+	seenDB := map[string]struct{}{}
 	consider := func(inst *store.Instance) {
 		if inst == nil || groupOf(inst) != ticketenv.CodeProd {
 			return
@@ -213,10 +289,18 @@ func (h *TicketHandler) prodScope(insts []store.Instance, groupOf func(*store.In
 			} else if !strings.EqualFold(name, wantName) {
 				continue
 			}
+			key := inst.ID + "\x00" + strings.ToLower(name)
+			if _, ok := seenDB[key]; ok {
+				continue
+			}
+			seenDB[key] = struct{}{}
 			out = append(out, prodDB{InstanceID: inst.ID, DBName: name, InstName: label})
 		}
 	}
-	if prod != nil {
+	for _, prod := range prods {
+		if prod == nil {
+			continue
+		}
 		for _, id := range ddlDataSourceIDs(prod.issue.NeedRollback, prod.issue.InstanceID) {
 			consider(findInst(insts, id))
 		}

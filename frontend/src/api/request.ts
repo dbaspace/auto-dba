@@ -170,7 +170,11 @@ client.interceptors.response.use(
     } else if (!(err.config as AxiosRequestConfig)?.silent && !isBenignCdcMiss(err.config?.url, status)) {
       const url = String(err.config?.url || '')
       const isQueryRun = String(err.config?.method || '').toLowerCase() === 'post' && /\/query$/.test(url)
-      if (!err.response && err.code === 'ECONNABORTED' && isQueryRun) {
+      const isServiceSync = String(err.config?.method || '').toLowerCase() === 'post' && /\/config\/services\/sync$/.test(url)
+      if (!err.response && err.code === 'ECONNABORTED' && isServiceSync) {
+        msg = '同步超时。服务端可能仍在读取集群，请稍后刷新列表。'
+        err.message = msg
+      } else if (!err.response && err.code === 'ECONNABORTED' && isQueryRun) {
         msg = '网络较慢，结果在 90 秒内没有传完。可缩小时间范围或少查字段后再试。'
         err.message = msg
       }

@@ -41,6 +41,25 @@ func TestHistoricalExecTargetsUsesEnvThenIDC(t *testing.T) {
 	}
 }
 
+func TestAllHistoricalProdRequiresEveryTicket(t *testing.T) {
+	ok := &releaseSide{issue: store.ReleaseDDL{Status: store.StatusExecuted, CurrentVersionNo: 0}}
+	pending := &releaseSide{issue: store.ReleaseDDL{Status: store.StatusPending, CurrentVersionNo: 0}}
+	versioned := &releaseSide{issue: store.ReleaseDDL{Status: store.StatusExecuted, CurrentVersionNo: 1}}
+	if !allHistoricalProd([]*releaseSide{ok, ok}) {
+		t.Fatal("all executed version 0 should be historical")
+	}
+	if allHistoricalProd([]*releaseSide{ok, pending}) || allHistoricalProd([]*releaseSide{ok, versioned}) || allHistoricalProd(nil) {
+		t.Fatal("mixed or empty prod tickets are not historical")
+	}
+	refs := prodTicketRefs([]*releaseSide{
+		{issue: store.ReleaseDDL{TicketNo: "Pa", ID: "1"}},
+		{issue: store.ReleaseDDL{TicketNo: "Pb", ID: "2"}},
+	})
+	if len(refs) != 2 || refs[0].TicketNo != "Pa" || refs[1].TicketID != "2" {
+		t.Fatalf("refs=%+v", refs)
+	}
+}
+
 func TestHistoricalExecTargetsEmpty(t *testing.T) {
 	if historicalExecTargets("", nil, nil) != nil {
 		t.Fatal("empty result should be nil")

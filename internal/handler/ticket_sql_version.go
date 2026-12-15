@@ -174,6 +174,10 @@ func (h *TicketHandler) Revise(c *gin.Context) {
 	if reviewer == "" {
 		reviewer = it.AssignedTo
 	}
+	if err := h.alignRevisedDDLService(it, body); err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"message": err.Error()})
+		return
+	}
 	if err := h.Store.ReviseIssueSQL(it, body.SQLContent, body.NeedRollback, body.Description, body.InstanceID, body.Domain, body.DatabaseID, body.DBName, reviewer, approvalFlow,
 		ticketver.RawSHA(body.SQLContent),
 		ticketver.LogicalSHA(body.Type, body.SQLContent, body.NeedRollback),

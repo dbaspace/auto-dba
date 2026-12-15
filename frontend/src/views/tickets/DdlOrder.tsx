@@ -145,6 +145,140 @@ function levelLabel(lv: string): string {
   return lv || '—'
 }
 
+function splitServiceIds(raw: string): string[] {
+  return [...new Set(String(raw || '').split(',').map((it) => it.trim()).filter(Boolean))].sort()
+}
+
+function joinServiceIds(ids: string[]): string {
+  return splitServiceIds(ids.join(','))
+}
+
+function ServicePick({
+  locked,
+  services,
+  selected,
+  onChange,
+}: {
+  locked: boolean
+  services: { id: string; name: string }[]
+  selected: string[]
+  onChange: (ids: string[]) => void
+}) {
+  const filterRef = useRef<InputRef>(null)
+  const [filter, setFilter] = useState('')
+  const [open, setOpen] = useState(false)
+  const keyword = filter.trim().toLowerCase()
+  const shown = services.filter((it) => !keyword || String(it.name || '').toLowerCase().includes(keyword))
+  const shownIds = shown.map((it) => it.id)
+  const selectedShown = shownIds.filter((id) => selected.includes(id))
+  const allChecked = shownIds.length > 0 && selectedShown.length === shownIds.length
+  const someChecked = selectedShown.length > 0 && !allChecked
+  function selectShown(checked: boolean) {
+    if (checked) {
+      onChange(splitServiceIds([...selected, ...shownIds].join(',')))
+      return
+    }
+    onChange(splitServiceIds(selected.filter((id) => !shownIds.includes(id)).join(',')))
+  }
+  function invertShown() {
+    const keep = selected.filter((id) => !shownIds.includes(id))
+    const flipped = shownIds.filter((id) => !selected.includes(id))
+    onChange(splitServiceIds([...keep, ...flipped].join(',')))
+  }
+  function toggle(id: string) {
+    const next = selected.includes(id) ? selected.filter((it) => it !== id) : [...selected, id]
+    onChange(splitServiceIds(next.join(',')))
+  }
+  return (
+    <Select
+      mode="multiple"
+      className="ds-select"
+      popupClassName="ds-select-dropdown"
+      style={{ width: '100%' }}
+      disabled={locked}
+      open={locked ? false : open}
+      showSearch={false}
+      suffixIcon={null}
+      menuItemSelectedIcon={null}
+      placeholder="请选择服务"
+      maxTagCount={open ? undefined : 2}
+      value={selected}
+      options={services.map((it) => ({ value: it.id, label: it.name }))}
+      onChange={(ids) => onChange(splitServiceIds((ids as string[]).join(',')))}
+      onDropdownVisibleChange={(next) => {
+        if (locked) return
+        setOpen(next)
+        if (!next) setFilter('')
+      }}
+      dropdownRender={() => (
+        <div className="ds-select-dropdown-panel">
+          <div
+            className="ds-select-dropdown-filter"
+            onMouseDown={(e) => {
+              e.preventDefault()
+              e.stopPropagation()
+              queueMicrotask(() => filterRef.current?.focus({ preventScroll: true }))
+            }}
+          >
+            <Input
+              ref={filterRef}
+              allowClear
+              value={filter}
+              placeholder="输入关键字过滤服务名称"
+              onChange={(e) => setFilter(e.target.value)}
+              onMouseDown={(e) => e.stopPropagation()}
+              onClick={(e) => e.stopPropagation()}
+              onKeyDown={(e) => e.stopPropagation()}
+            />
+          </div>
+          <div
+            className="ds-select-match-bar"
+            onMouseDown={(e) => e.preventDefault()}
+            onKeyDown={(e) => e.stopPropagation()}
+          >
+            <Checkbox
+              checked={allChecked}
+              indeterminate={someChecked}
+              disabled={!shown.length}
+              onChange={(e) => selectShown(e.target.checked)}
+            >
+              全选
+            </Checkbox>
+            <Button
+              type="link"
+              size="small"
+              className="ds-select-invert-btn"
+              disabled={!shown.length}
+              onClick={invertShown}
+            >
+              反选
+            </Button>
+          </div>
+          {!shown.length ? (
+            <div className="ds-select-empty">{services.length ? '没有匹配的服务' : '没有可选服务'}</div>
+          ) : (
+            <div className="ds-select-options" role="listbox">
+              {shown.map((it) => (
+                <div
+                  key={it.id}
+                  className="ds-select-option"
+                  role="option"
+                  aria-selected={selected.includes(it.id)}
+                  onMouseDown={(e) => e.preventDefault()}
+                  onClick={() => toggle(it.id)}
+                >
+                  <Checkbox className="ds-opt-check" checked={selected.includes(it.id)} />
+                  <span className="ds-opt-main">{it.name}</span>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
+    />
+  )
+}
+
 function levelClass(lv: string): string {
   const x = String(lv || '').toUpperCase()
   if (x === 'ERROR') return 'lv-error'
@@ -188,6 +322,16 @@ export default function DdlOrder() {
   const [reviewerLoading, setReviewerLoading] = useState(false)
   const [checkLoading, setCheckLoading] = useState(false)
   const [submitting, setSubmitting] = useState(false)
+  const [bizServiceIds, setBizServiceIds] = useState<string[]>([])
+  const [serviceView, setServiceView] = useState<{
+    required?: boolean
+    split?: boolean
+    locked?: boolean
+    message?: string
+    service_id?: string
+    service_name?: string
+    services?: { id: string; name: string }[]
+  } | null>(null)
   const [structureLoading, setStructureLoading] = useState(false)
   const [structureRows, setStructureRows] = useState<{ name: string }[]>([])
   const [structureHint, setStructureHint] = useState('')
@@ -658,6 +802,48 @@ export default function DdlOrder() {
     schedulePersist()
   }, [form, schedulePersist])
 
+  useEffect(() => {
+    const timer = window.setTimeout(() => {
+      const f = formRef.current
+      if (!f.data_source_ids.length || !f.db_name) {
+        setServiceView(null)
+        setBizServiceIds([])
+        return
+      }
+      const picked = (
+        selectedDomainSources.length
+          ? selectedDomainSources
+          : (f.data_source_ids.map((k) => parseSourceKey(k)).filter(Boolean) as { instance_id: string; domain: string }[])
+      ).map((p) => ({ instance_id: p.instance_id, domain: p.domain }))
+      const instanceIds = [...new Set(picked.map((d) => d.instance_id))]
+      const primary = picked[0]
+      api.post('/tickets/ddl-service', {
+        type: 'ddl',
+        instance_id: primary?.instance_id || '',
+        db_name: f.db_name,
+        sql_content: String(f.sql_content || ''),
+        need_rollback: JSON.stringify({
+          data_source_ids: instanceIds,
+          data_sources: picked,
+          domain: primary?.domain || '',
+          shard_db: f.shard_db,
+          shard_db_prefix: String(f.shard_db_prefix || '').trim(),
+          shard_table: f.shard_table,
+          shard_table_prefix: String(f.shard_table_prefix || '').trim(),
+        }),
+      }, { silent: true }).then(({ data }) => {
+        const view = data.data || null
+        setServiceView(view)
+        if (view?.locked && view.service_id) setBizServiceIds(splitServiceIds(view.service_id))
+        else if (!view?.required) setBizServiceIds([])
+      }).catch(() => setServiceView(null))
+    }, 400)
+    return () => window.clearTimeout(timer)
+  }, [
+    form.data_source_ids, form.db_name, form.sql_content, form.shard_db, form.shard_db_prefix,
+    form.shard_table, form.shard_table_prefix, selectedDomainSources,
+  ])
+
   async function submit() {
     try {
       await antdForm.validateFields()
@@ -681,6 +867,14 @@ export default function DdlOrder() {
     }
     if (!submitAllowed) {
       message.warning(submitDisabledReason)
+      return
+    }
+    if (serviceView?.required && serviceView.message) {
+      message.warning(serviceView.message)
+      return
+    }
+    if (serviceView?.required && !serviceView.locked && !bizServiceIds.length) {
+      message.warning('请选择服务')
       return
     }
     const rec = pickPrimary()
@@ -726,6 +920,7 @@ export default function DdlOrder() {
           approval_assignees: flowStages.length ? stageAssignees : undefined,
           scheduled_at: f.scheduled_at || '',
           need_rollback: JSON.stringify(extra),
+          biz_service_id: serviceView?.required ? (serviceView.locked ? serviceView.service_id || joinServiceIds(bizServiceIds) : joinServiceIds(bizServiceIds)) : '',
         },
         { silent: true },
       )
@@ -982,6 +1177,17 @@ export default function DdlOrder() {
                 options={dbNameOptions.map((d) => ({ value: d.value, label: d.label, search: d.value }))}
               />
             </Form.Item>
+
+            {serviceView?.required && (
+              <Form.Item label="服务" required extra={serviceView.message || '只列出已授权给该库所属租户、并且在用的服务'}>
+                <ServicePick
+                  locked={!!serviceView.locked}
+                  services={serviceView.services || []}
+                  selected={serviceView.locked ? splitServiceIds(serviceView.service_id || '') : bizServiceIds}
+                  onChange={setBizServiceIds}
+                />
+              </Form.Item>
+            )}
 
             {!isStarRocks && (
               <>

@@ -730,6 +730,7 @@ func (d *DB) seedMenus(now string) error {
 		{"m-cfg-accounts", "m-db-config", "账号管理", "/config/accounts", "um.sidebar.config-accounts", "查看账号管理", "user", 4},
 		{"m-cfg-review", "m-db-config", "审核规则", "/config/review-rules", "um.sidebar.config-review-rules", "查看审核规则", "document", 5},
 		{"m-cfg-sql-insight", "m-db-config", "SQL 洞察设置", "/config/sql-insight", "um.sidebar.config-sql-insight", "查看 SQL 洞察设置", "setting", 6},
+		{"m-cfg-services", "m-db-config", "服务管理", "/config/services", URNSidebarConfigServices, "查看服务管理", "appstore", 7},
 	}
 	for _, it := range items {
 		m := &Menu{
@@ -1364,6 +1365,7 @@ func (d *DB) ensureDbConfigMenuTree(now string) error {
 		{"m-cfg-accounts", "m-db-config", "账号管理", "/config/accounts", "um.sidebar.config-accounts", "查看账号管理", "user", 4},
 		{"m-cfg-review", "m-db-config", "审核规则", "/config/review-rules", "um.sidebar.config-review-rules", "查看审核规则", "document", 5},
 		{"m-cfg-sql-insight", "m-db-config", "SQL 洞察设置", "/config/sql-insight", "um.sidebar.config-sql-insight", "查看 SQL 洞察设置", "setting", 6},
+		{"m-cfg-services", "m-db-config", "服务管理", "/config/services", URNSidebarConfigServices, "查看服务管理", "appstore", 7},
 	}
 	for _, it := range items {
 		m := &Menu{
@@ -1375,6 +1377,28 @@ func (d *DB) ensureDbConfigMenuTree(now string) error {
 			return err
 		}
 		if err := d.GrantMenuFollowingParent(m.ID, m.ParentID); err != nil {
+			return err
+		}
+	}
+	return d.ensureBizServiceActionMenus(now)
+}
+
+// ensureBizServiceActionMenus 新建、编辑、删除、同步不随父菜单自动勾选。
+func (d *DB) ensureBizServiceActionMenus(now string) error {
+	actions := []seedMenu{
+		{"m-act-svc-create", "m-cfg-services", "新建服务", "", URNBizServicesCreate, "新建业务服务", "plus", 90},
+		{"m-act-svc-edit", "m-cfg-services", "编辑服务", "", URNBizServicesEdit, "编辑业务服务", "edit", 91},
+		{"m-act-svc-delete", "m-cfg-services", "删除服务", "", URNBizServicesDelete, "删除业务服务", "delete", 92},
+		{"m-act-svc-sync", "m-cfg-services", "同步服务", "", URNBizServicesSync, "从集群同步服务", "refresh", 93},
+		{"m-act-svc-grant", "m-cfg-services", "授权服务", "", URNBizServicesGrant, "把服务授权给租户或撤销", "share", 94},
+	}
+	for _, it := range actions {
+		m := &Menu{
+			ID: it.ID, ParentID: it.Parent, Title: it.Title, Path: it.Path,
+			URN: it.URN, PermissionDesc: it.Perm, Icon: it.Icon, SortOrder: it.Sort, Enabled: true,
+			CreatedAt: now, UpdatedAt: now,
+		}
+		if err := d.EnsureMenu(m); err != nil {
 			return err
 		}
 	}

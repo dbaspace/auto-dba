@@ -1,6 +1,7 @@
 package handler
 
 import (
+	"encoding/json"
 	"errors"
 	"log"
 	"net/http"
@@ -149,10 +150,20 @@ func (h *TenantHandler) Update(c *gin.Context) {
 		c.JSON(http.StatusNotFound, gin.H{"message": "租户不存在"})
 		return
 	}
-	var req updateTenantReq
-	if err := c.ShouldBindJSON(&req); err != nil {
+	body, err := c.GetRawData()
+	if err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"message": "参数无效"})
 		return
+	}
+	var req updateTenantReq
+	if err := json.Unmarshal(body, &req); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"message": "参数无效"})
+		return
+	}
+	var present map[string]json.RawMessage
+	_ = json.Unmarshal(body, &present)
+	if _, ok := present["ddl_require_service"]; !ok {
+		req.DDLRequireService = exist.DDLRequireService
 	}
 	if req.AdminUserIDs != nil {
 		for _, id := range *req.AdminUserIDs {
