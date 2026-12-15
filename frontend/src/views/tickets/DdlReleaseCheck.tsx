@@ -177,16 +177,19 @@ export default function DdlReleaseCheck() {
   const [loading, setLoading] = useState(false)
   const [ticketQ, setTicketQ] = useState('')
   const [statusQ, setStatusQ] = useState<string | undefined>(undefined)
+  const [creatorQ, setCreatorQ] = useState('')
   const [page, setPage] = useState(1)
 
   const shown = useMemo(() => {
     const q = ticketQ.trim().toLowerCase()
+    const creator = creatorQ.trim().toLowerCase()
     return rows.filter((r) => {
       if (statusQ && r.conclusion !== statusQ) return false
+      if (creator && !(r.test_submitter || '').toLowerCase().includes(creator)) return false
       if (!q) return true
       return (r.test_ticket_no || '').toLowerCase().includes(q) || (r.prod_ticket_no || '').toLowerCase().includes(q)
     })
-  }, [rows, ticketQ, statusQ])
+  }, [rows, ticketQ, statusQ, creatorQ])
 
   function load() {
     setLoading(true)
@@ -237,6 +240,16 @@ export default function DdlReleaseCheck() {
             setPage(1)
           }}
           options={STATUSES.map((s) => ({ value: s, label: s }))}
+        />
+        <Input
+          allowClear
+          placeholder="创建者"
+          style={{ width: 160 }}
+          value={creatorQ}
+          onChange={(e) => {
+            setCreatorQ(e.target.value)
+            setPage(1)
+          }}
         />
         <Button onClick={load}>刷新</Button>
         <div style={{ marginLeft: 'auto', color: '#646a73', fontSize: 13 }}>
