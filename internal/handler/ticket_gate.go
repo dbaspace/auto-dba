@@ -419,6 +419,22 @@ func (h *TicketHandler) gateItem(test, prod *releaseSide, q ticketver.GateReques
 	if !item.Blocking && q.Expect == ticketver.ExpectApproved && found && item.Conclusion != ticketver.ConclusionDone && item.Conclusion != ticketver.ConclusionHistoryDone {
 		item.Message = "SQL 版本已审：" + firstTicket(test, prod)
 	}
+	if historical && prod != nil {
+		dbs := item.Databases
+		names := item.ProdInstances
+		if h.useHistoricalTargets(prod.issue.ID, insts, &dbs, &names) {
+			if len(dbs) > gateDatabaseLimit {
+				item.DatabasesOmitted = len(dbs) - gateDatabaseLimit
+				dbs = dbs[:gateDatabaseLimit]
+			} else {
+				item.DatabasesOmitted = 0
+			}
+			item.Databases = dbs
+			item.ProdInstances = names
+		} else {
+			markHistoricalDBs(item.Databases)
+		}
+	}
 	return item
 }
 

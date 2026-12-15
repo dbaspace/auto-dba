@@ -2,6 +2,10 @@ import { describe, expect, it } from 'vitest'
 import reducer, { openTab, resolveOpenTabTitle } from './tabsSlice'
 
 describe('resolveOpenTabTitle', () => {
+  it('ddl release tab follows the page route title', () => {
+    expect(resolveOpenTabTitle('/ops/ddl-release', 'DDL 上线对照')).toBe('DDL 版本管理')
+  })
+
   it('云资源页签用登记标题，不用菜单短名', () => {
     expect(resolveOpenTabTitle('/ops/cloud/postgres', 'PostgreSQL')).toBe('云 PostgreSQL')
     expect(resolveOpenTabTitle('/ops/cloud/mysql', 'MySQL')).toBe('云 MySQL')

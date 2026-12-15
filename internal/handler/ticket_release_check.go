@@ -38,6 +38,7 @@ type releaseRow struct {
 	ProdScope     int         `json:"prod_scope"`
 	ProdDone      int         `json:"prod_done"`
 	Databases     []releaseDB `json:"databases"`
+	HistoryNote   string      `json:"history_note,omitempty"`
 }
 
 type releaseDB struct {
@@ -45,6 +46,7 @@ type releaseDB struct {
 	InstanceName string `json:"instance_name"`
 	DBName       string `json:"db_name"`
 	Landed       bool   `json:"landed"`
+	Historical   bool   `json:"historical,omitempty"`
 }
 
 func (h *TicketHandler) DDLReleaseCheck(c *gin.Context) {
@@ -121,9 +123,6 @@ func (h *TicketHandler) DDLReleaseCheck(c *gin.Context) {
 		names := prodInstNames(scope)
 		conclusion := ticketver.ReleaseConclusion(prodTicket, done, len(scope), historicalProd && done == 0)
 		snippet := strings.TrimSpace(test.issue.SQLContent)
-		if len(snippet) > 180 {
-			snippet = snippet[:180]
-		}
 		item := releaseRow{
 			LogicalSHA: test.sha, Conclusion: conclusion,
 			TestTicketNo: test.issue.TicketNo, TestTicketID: test.issue.ID,
@@ -133,6 +132,12 @@ func (h *TicketHandler) DDLReleaseCheck(c *gin.Context) {
 		if prod != nil {
 			item.ProdTicketNo = prod.issue.TicketNo
 			item.ProdTicketID = prod.issue.ID
+		}
+		if conclusion == ticketver.ConclusionHistoryDone && prod != nil {
+			item.HistoryNote = "无逐库落地记录"
+			if !h.useHistoricalTargets(prod.issue.ID, insts, &item.Databases, &item.ProdInstances) {
+				markHistoricalDBs(item.Databases)
+			}
 		}
 		out = append(out, item)
 	}

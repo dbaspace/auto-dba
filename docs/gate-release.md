@@ -1,6 +1,6 @@
 # Git / Harness 的 SQL 版本门禁
 
-KeePlus 已能按逻辑 SHA256 对照测试和生产的 DDL。页面「DDL 上线对照」只给登录后的人看，不拦截发布。Git 仓库里的 Harness 另走下面这组只读接口：接口回答能不能过，流水线自己失败退出。
+KeePlus 已能按逻辑 SHA256 对照测试和生产的 DDL。页面「DDL 版本管理」只给登录后的人看，不拦截发布。Git 仓库里的 Harness 另走下面这组只读接口：接口回答能不能过，流水线自己失败退出。
 
 不改工单，不写落地记录，不返回 SQL 正文。个人访问令牌不能调用。DML、DQL 可以按工单号查状态，不进入发布挡住列表。
 
@@ -169,7 +169,7 @@ curl -sS -H "X-Gate-Token: ${GATE_TOKEN}" \
 | 参数 | 作用 |
 | --- | --- |
 | `ticket_no` | 指定一张工单。和逻辑 SHA、库、前缀至少要有一项，除非这条调用是在声明当前版本无 DDL |
-| `logical_sha` | 页面上线对照里的逻辑 SHA256 |
+| `logical_sha` | 页面「DDL 版本管理」里的逻辑 SHA256 |
 | `db_name` | 指定库名 |
 | `db_prefix` | 分库前缀 |
 | `table_prefix` | 分表前缀 |

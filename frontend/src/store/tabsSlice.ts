@@ -87,7 +87,7 @@ export function resolveOpenTabTitle(path: string, title: string | undefined, men
   if (cloudTitle) return cloudTitle
   const routeTitle = pageRouteTitle(p)
   const t = (title || '').trim()
-  if (routeTitle && QUERY_TAB_ROUTE_PATHS.has(p)) return routeTitle
+  if (routeTitle && (QUERY_TAB_ROUTE_PATHS.has(p) || p === '/ops/ddl-release')) return routeTitle
   if (t) return t
   if (routeTitle) return routeTitle
   return titleForPath(p, menus)
@@ -110,7 +110,7 @@ function normalizeCachedTabTitle(path: string, title: string, menus?: MenuNode[]
   const cloudTitle = cloudRouteTitle(p)
   if (cloudTitle) return cloudTitle
   const routeTitle = pageRouteTitle(p)
-  if (routeTitle && QUERY_TAB_ROUTE_PATHS.has(p)) return routeTitle
+  if (routeTitle && (QUERY_TAB_ROUTE_PATHS.has(p) || p === '/ops/ddl-release')) return routeTitle
   return clusterDeployEngineTitle(p) || title || titleForPath(p, menus)
 }
 

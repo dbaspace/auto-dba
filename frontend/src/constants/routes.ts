@@ -6,7 +6,7 @@ export const PAGE_ROUTES = [
   { path: '/ops/kafka-query', title: 'Kafka 查询' },
   { path: '/ops/redis-query', title: 'Redis 查询' },
   { path: '/ops/tickets', title: '工单列表' },
-  { path: '/ops/ddl-release', title: 'DDL 上线对照' },
+  { path: '/ops/ddl-release', title: 'DDL 版本管理' },
   { path: '/ops/ddl', title: 'DDL 工单' },
   { path: '/ops/dml', title: 'DML 工单' },
   { path: '/ops/dql', title: '数据导出' },

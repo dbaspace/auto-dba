@@ -103,6 +103,26 @@ func (d *DB) GetIssue(id string) (*Issue, error) {
 	return it, nil
 }
 
+// IssueExecuteResult 只取工单执行结果 JSON。历史对照用它列出成功目标，不读落地记录。
+func (d *DB) IssueExecuteResult(id string) (string, error) {
+	if d == nil {
+		return "", errors.New("存储未就绪")
+	}
+	id = strings.TrimSpace(id)
+	if id == "" {
+		return "", nil
+	}
+	var exec sql.NullString
+	err := d.QueryRow(`SELECT execute_result FROM tbl_issues WHERE id=?`, id).Scan(&exec)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", nil
+	}
+	if err != nil {
+		return "", err
+	}
+	return exec.String, nil
+}
+
 func (d *DB) GetIssueInTenant(id, tenantID string) (*Issue, error) {
 	it, err := d.GetIssue(id)
 	if err != nil || it == nil {
