@@ -60,6 +60,65 @@ func TestAllHistoricalProdRequiresEveryTicket(t *testing.T) {
 	}
 }
 
+func TestLandScopeCountsLaterSuccess(t *testing.T) {
+	scope := []prodDB{{InstanceID: "i1", DBName: "App", InstName: "prod"}}
+	hits := map[string]struct{}{}
+	mergeExecSuccess(hits, `{"records":[{"instance_id":"i1","db":"app","status":"failed"}]}`)
+	mergeExecSuccess(hits, `{"records":[{"instance_id":"i1","db":"App","status":"success"}]}`)
+	got := landScope(scope, func(string, string) bool { return false }, hits, true)
+	if got.RevisionDone != 0 || got.Done != 1 || !got.Databases[0].Landed {
+		t.Fatalf("landing=%+v", got)
+	}
+	conclusion, dbs, done := finishReleaseLanding(true, len(scope), false, got)
+	if conclusion != "已执行" || done != 1 || !dbs[0].Landed {
+		t.Fatalf("conclusion=%s done=%d dbs=%+v", conclusion, done, dbs)
+	}
+}
+
+func TestLandScopeFailedOnlyStaysPending(t *testing.T) {
+	scope := []prodDB{{InstanceID: "i1", DBName: "app", InstName: "prod"}}
+	hits := execSuccessKeys(`{"records":[{"instance_id":"i1","db":"app","status":"failed"}]}`)
+	got := landScope(scope, func(string, string) bool { return false }, hits, true)
+	conclusion, _, done := finishReleaseLanding(true, 1, false, got)
+	if conclusion != "已提交未执行" || done != 0 {
+		t.Fatalf("conclusion=%s done=%d", conclusion, done)
+	}
+}
+
+func TestHistoricalSetIgnoresExecSuccess(t *testing.T) {
+	scope := []prodDB{{InstanceID: "i1", DBName: "app", InstName: "prod"}}
+	hits := execSuccessKeys(`{"records":[{"instance_id":"i1","db":"app","status":"success"}]}`)
+	got := landScope(scope, func(string, string) bool { return false }, hits, true)
+	conclusion, dbs, done := finishReleaseLanding(true, len(scope), true, got)
+	if conclusion != "历史已执行" || done != 0 || dbs[0].Landed {
+		t.Fatalf("conclusion=%s done=%d dbs=%+v", conclusion, done, dbs)
+	}
+	mixed := historicalReleaseSet(nil, []*releaseSide{
+		{issue: store.ReleaseDDL{Status: store.StatusExecuted, CurrentVersionNo: 0}},
+		{issue: store.ReleaseDDL{Status: store.StatusFailed, CurrentVersionNo: 0}},
+	})
+	if mixed {
+		t.Fatal("a failed prod ticket keeps the row out of historical")
+	}
+}
+
+func TestPartialCoverage(t *testing.T) {
+	scope := []prodDB{
+		{InstanceID: "i1", DBName: "a", InstName: "prod"},
+		{InstanceID: "i1", DBName: "b", InstName: "prod"},
+	}
+	hits := execSuccessKeys(`{"records":[{"instance_id":"i1","db":"a","status":"success"}]}`)
+	got := landScope(scope, func(id, name string) bool { return id == "i1" && name == "b" }, hits, false)
+	if got.RevisionDone != 1 || got.Done != 1 || got.Databases[0].Landed {
+		t.Fatalf("revision-only=%+v", got)
+	}
+	withExec := landScope(scope, func(id, name string) bool { return id == "i1" && name == "b" }, hits, true)
+	conclusion, _, done := finishReleaseLanding(true, len(scope), false, withExec)
+	if conclusion != "已执行" || done != 2 {
+		t.Fatalf("conclusion=%s done=%d", conclusion, done)
+	}
+}
+
 func TestHistoricalExecTargetsEmpty(t *testing.T) {
 	if historicalExecTargets("", nil, nil) != nil {
 		t.Fatal("empty result should be nil")

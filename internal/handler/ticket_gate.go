@@ -265,12 +265,12 @@ func (h *TicketHandler) buildGateRelease(q ticketver.GateRequest) (gateReleaseBo
 	var items []gateItem
 	for i := range tests {
 		test := tests[i]
-		var prod *releaseSide
+		var prods []*releaseSide
 		mismatch := gateShapeMismatch(&test, q)
 		if !mismatch {
-			prod = matchProd(test, rows, q)
+			prods = matchProds(test, rows, q)
 		}
-		items = append(items, h.gateItem(&test, prod, q, insts, groupOf, codeOf, mismatch))
+		items = append(items, h.gateItem(&test, prods, q, insts, groupOf, codeOf, mismatch))
 	}
 	return summarizeGate(items, q), nil
 }
@@ -321,28 +321,31 @@ func (h *TicketHandler) gateByTicket(q ticketver.GateRequest, rows []releaseSide
 		}
 		return summarizeGate([]gateItem{item}, q), nil
 	}
-	var testSide, prodSide *releaseSide
+	var testSide *releaseSide
+	var prods []*releaseSide
 	if side.group == ticketenv.CodeProd {
-		prodSide = side
 		if t := matchTest(*side, rows, q); t != nil {
 			testSide = t
+			prods = matchProds(*testSide, rows, q)
+		}
+		if len(prods) == 0 {
+			prods = sameSHAProds(side, rows)
 		}
 	} else {
 		testSide = side
 		if !gateShapeMismatch(side, q) {
-			if p := matchProd(*side, rows, q); p != nil {
-				prodSide = p
-			}
+			prods = matchProds(*side, rows, q)
 		}
 	}
 	mismatch := testSide != nil && gateShapeMismatch(testSide, q)
 	if mismatch {
-		prodSide = nil
+		prods = nil
 	}
-	return summarizeGate([]gateItem{h.gateItem(testSide, prodSide, q, insts, groupOf, codeOf, mismatch)}, q), nil
+	return summarizeGate([]gateItem{h.gateItem(testSide, prods, q, insts, groupOf, codeOf, mismatch)}, q), nil
 }
 
-func (h *TicketHandler) gateItem(test, prod *releaseSide, q ticketver.GateRequest, insts []store.Instance, groupOf func(*store.Instance) string, codeOf func(*store.Instance) string, shapeMismatch bool) gateItem {
+func (h *TicketHandler) gateItem(test *releaseSide, prods []*releaseSide, q ticketver.GateRequest, insts []store.Instance, groupOf func(*store.Instance) string, codeOf func(*store.Instance) string, shapeMismatch bool) gateItem {
+	prod := preferExecutedProd(prods)
 	item := gateItem{
 		SourceShape: q.Source.Kind, TargetShape: q.Target.Kind,
 		ProdInstances: []string{}, Databases: []releaseDB{},
@@ -365,17 +368,12 @@ func (h *TicketHandler) gateItem(test, prod *releaseSide, q ticketver.GateReques
 			item.LogicalSHA = prod.sha
 		}
 	}
-	scope := h.gateProdScope(insts, groupOf, codeOf, test, prod, q)
-	done := 0
+	scope := h.gateProdScope(insts, groupOf, codeOf, test, prods, q)
 	sha := item.LogicalSHA
-	dbs := make([]releaseDB, 0, len(scope))
-	for _, db := range scope {
-		landed := sha != "" && h.Store.HasDBRevision(db.InstanceID, db.DBName, sha)
-		if landed {
-			done++
-		}
-		dbs = append(dbs, releaseDB{InstanceID: db.InstanceID, InstanceName: db.InstName, DBName: db.DBName, Landed: landed})
-	}
+	counted := landScope(scope, func(instanceID, dbName string) bool {
+		return sha != "" && h.Store.HasDBRevision(instanceID, dbName, sha)
+	}, h.prodExecHits(prods), true)
+	conclusion, dbs, done := finishReleaseLanding(len(prods) > 0, len(scope), historicalReleaseSet(test, prods), counted)
 	item.ProdDone = done
 	item.ProdScope = len(scope)
 	item.ProdInstances = prodInstNames(scope)
@@ -384,13 +382,7 @@ func (h *TicketHandler) gateItem(test, prod *releaseSide, q ticketver.GateReques
 		dbs = dbs[:gateDatabaseLimit]
 	}
 	item.Databases = dbs
-	historical := false
-	if prod != nil && prod.issue.Status == store.StatusExecuted && prod.issue.CurrentVersionNo == 0 && done == 0 {
-		if test == nil || test.issue.CurrentVersionNo == 0 {
-			historical = true
-		}
-	}
-	item.Conclusion = ticketver.ReleaseConclusion(prod != nil, done, len(scope), historical)
+	item.Conclusion = conclusion
 	reviewSide := prod
 	if reviewSide == nil {
 		reviewSide = test
@@ -419,10 +411,16 @@ func (h *TicketHandler) gateItem(test, prod *releaseSide, q ticketver.GateReques
 	if !item.Blocking && q.Expect == ticketver.ExpectApproved && found && item.Conclusion != ticketver.ConclusionDone && item.Conclusion != ticketver.ConclusionHistoryDone {
 		item.Message = "SQL 版本已审：" + firstTicket(test, prod)
 	}
-	if historical && prod != nil {
+	if item.Conclusion == ticketver.ConclusionHistoryDone && len(prods) > 0 {
 		dbs := item.Databases
 		names := item.ProdInstances
-		if h.useHistoricalTargets(prod.issue.ID, insts, &dbs, &names) {
+		ids := make([]string, 0, len(prods))
+		for _, p := range prods {
+			if p != nil {
+				ids = append(ids, p.issue.ID)
+			}
+		}
+		if h.useHistoricalTargetsMany(ids, insts, &dbs, &names) {
 			if len(dbs) > gateDatabaseLimit {
 				item.DatabasesOmitted = len(dbs) - gateDatabaseLimit
 				dbs = dbs[:gateDatabaseLimit]
@@ -504,7 +502,7 @@ func (h *TicketHandler) gateEnvFns() (func(*store.Instance) string, func(*store.
 	return groupOf, codeOf
 }
 
-func (h *TicketHandler) gateProdScope(insts []store.Instance, groupOf func(*store.Instance) string, codeOf func(*store.Instance) string, test, prod *releaseSide, q ticketver.GateRequest) []prodDB {
+func (h *TicketHandler) gateProdScope(insts []store.Instance, groupOf func(*store.Instance) string, codeOf func(*store.Instance) string, test *releaseSide, prods []*releaseSide, q ticketver.GateRequest) []prodDB {
 	allow := map[string]struct{}{}
 	for _, c := range q.EnvCodes {
 		c = strings.ToLower(strings.TrimSpace(c))
@@ -515,10 +513,11 @@ func (h *TicketHandler) gateProdScope(insts []store.Instance, groupOf func(*stor
 	engine := ""
 	if test != nil {
 		engine = test.engine
-	} else if prod != nil {
-		engine = prod.engine
+	} else if p := preferExecutedProd(prods); p != nil {
+		engine = p.engine
 	}
 	var out []prodDB
+	seen := map[string]struct{}{}
 	consider := func(inst *store.Instance) {
 		if inst == nil || groupOf(inst) != ticketenv.CodeProd {
 			return
@@ -544,10 +543,18 @@ func (h *TicketHandler) gateProdScope(insts []store.Instance, groupOf func(*stor
 			if !gateDBNameMatch(name, test, q) {
 				continue
 			}
+			key := inst.ID + "\x00" + strings.ToLower(name)
+			if _, ok := seen[key]; ok {
+				continue
+			}
+			seen[key] = struct{}{}
 			out = append(out, prodDB{InstanceID: inst.ID, DBName: name, InstName: label})
 		}
 	}
-	if prod != nil {
+	for _, prod := range prods {
+		if prod == nil {
+			continue
+		}
 		for _, id := range ddlDataSourceIDs(prod.issue.NeedRollback, prod.issue.InstanceID) {
 			consider(findInst(insts, id))
 		}
@@ -622,8 +629,8 @@ func gateShapeMismatch(test *releaseSide, q ticketver.GateRequest) bool {
 	return !ticketver.ShapeApplies(test.issue.SQLContent, q.Source.Filled(test.issue.NeedRollback))
 }
 
-func matchProd(test releaseSide, rows []releaseSide, q ticketver.GateRequest) *releaseSide {
-	var prod *releaseSide
+func matchProds(test releaseSide, rows []releaseSide, q ticketver.GateRequest) []*releaseSide {
+	var out []*releaseSide
 	for i := range rows {
 		p := &rows[i]
 		if p.group != ticketenv.CodeProd || p.engine != test.engine {
@@ -632,11 +639,50 @@ func matchProd(test releaseSide, rows []releaseSide, q ticketver.GateRequest) *r
 		if !gatePair(test, *p, q) {
 			continue
 		}
-		if prod == nil || p.issue.CreatedAt > prod.issue.CreatedAt {
-			prod = p
+		out = append(out, p)
+	}
+	return out
+}
+
+func matchProd(test releaseSide, rows []releaseSide, q ticketver.GateRequest) *releaseSide {
+	return preferExecutedProd(matchProds(test, rows, q))
+}
+
+func sameSHAProds(prod *releaseSide, rows []releaseSide) []*releaseSide {
+	if prod == nil {
+		return nil
+	}
+	var out []*releaseSide
+	for i := range rows {
+		p := &rows[i]
+		if p.group != ticketenv.CodeProd || p.engine != prod.engine || p.sha == "" || p.sha != prod.sha {
+			continue
+		}
+		out = append(out, p)
+	}
+	if len(out) == 0 {
+		return []*releaseSide{prod}
+	}
+	return out
+}
+
+func preferExecutedProd(prods []*releaseSide) *releaseSide {
+	var executed, any *releaseSide
+	for _, p := range prods {
+		if p == nil {
+			continue
+		}
+		if any == nil || p.issue.CreatedAt > any.issue.CreatedAt {
+			any = p
+		}
+		if p.issue.Status == store.StatusExecuted && (executed == nil || p.issue.CreatedAt > executed.issue.CreatedAt) {
+			executed = p
 		}
 	}
-	return prod
+	if executed != nil {
+		return executed
+	}
+	return any
 }
 
 func matchTest(prod releaseSide, rows []releaseSide, q ticketver.GateRequest) *releaseSide {

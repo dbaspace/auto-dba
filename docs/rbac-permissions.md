@@ -169,6 +169,21 @@ API：
 - Hub：`/ops/cluster-deploy`；StarRocks 工作台：`/ops/cluster-deploy/starrocks`（旧 `/ops/sr-cluster` 前端重定向）
 - 写接口一期仍挂 `/api/v1/sr-cluster/*` 与页面权限；方案见 [sr-cluster.md](sr-cluster.md)
 
+## 服务管理（增量）
+
+- 页面：资源配置下 `m-cfg-services` → `/config/services`，URN `um.sidebar.config-services`
+- 页面菜单随资源配置父级授予。下面的操作只登记菜单，不自动勾给已有角色：
+
+| 操作 | Title | URN |
+|------|-------|-----|
+| 新建 | 新建服务 | `um.action.biz-services.create` |
+| 编辑 | 编辑服务 | `um.action.biz-services.edit` |
+| 删除 | 删除服务 | `um.action.biz-services.delete` |
+| 同步 | 同步服务 | `um.action.biz-services.sync` |
+| 授权 / 撤销 | 授权服务 | `um.action.biz-services.grant` |
+
+- 导入沿用新建服务权限。租户上的「提交 DDL 须选择服务」在租户管理编辑，不是这里的角色项。
+
 ## 域名管理（增量）
 
 - 页面：资源配置下 `m-cfg-domains` → `/config/domains`，URN `um.sidebar.config-domains`

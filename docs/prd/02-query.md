@@ -18,7 +18,7 @@
 | Kafka | `/ops/kafka-query` | 按本租户可见的 Kafka 域名看 Topic，并抽样消息 |
 | Redis | `/ops/redis-query` | 按环境、域名、逻辑库执行允许的只读命令 |
 
-不包含：通过查询页改数据、建 Topic、改 Redis 键。这些走对应工单。
+不包含：通过查询页改数据、建 Topic、改 Redis 键。这些走对应工单。查询目录不使用「服务管理」里的服务名称。
 
 ## 数据库查询
 

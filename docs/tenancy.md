@@ -10,12 +10,13 @@ KeePlus 采用共享部署 + 元库行级 `tenant_id`。默认严格隔离；跨
 |------|------|
 | `tbl_tenants` | 租户实体（code 唯一） |
 | `tbl_tenant_members` | 用户↔租户成员 + 租户内 `role_ids` |
-| `tbl_tenant_grants` | 跨租户资源授权（实例 / 已登记库 / 域名 / SR 集群 / 部署集群读路径已接） |
+| `tbl_tenant_grants` | 跨租户资源授权（实例 / 已登记库 / 域名 / SR 集群 / 部署集群读路径已接）。服务授权的 `resource_type` 为 `biz_service`，在服务管理里授予，不改变服务所属租户 |
 | `tbl_access_domains` | 访问域名资源（自实例 `domains` 同步；`UNIQUE(domain, db_type)`；可独立划拨） |
 | `tbl_tenant_audit_logs` | 切租户 / 成员 / grant / impersonate 审计 |
 | JWT `tid` / `tcode` | 活跃租户；`imp` 表示平台审计进入 |
 | `X-Tenant-Id` | 前端随请求携带，仅校验与 JWT 一致，不能覆盖 |
 | `plan` 套餐 | 推荐 `free` / `standard` / `enterprise`，亦可自定义（小写 `[a-z0-9._-]`，≤64；配额未接） |
+| `ddl_require_service` | 租户开关「提交 DDL 须选择服务」，默认 0。只影响之后新提交的 DDL，不改已有工单。是否出现服务项看库或实例的归属租户，不看提交人当前租户。见 [PRD 工单](prd/03-tickets.md) |
 
 用户是平台级账号；业务权限看当前 `tid` 下成员 `role_ids`。平台 URN（租户治理 / 用户 / 菜单 / LDAP）走全局角色。
 

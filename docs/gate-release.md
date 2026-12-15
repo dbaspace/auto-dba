@@ -205,7 +205,7 @@ curl -sS -H "X-Gate-Token: ${GATE_TOKEN}" \
 | `checked_at` | 这次检查的时间 |
 | `items` | 每一条对照 |
 
-`items` 里每条含 `conclusion`、`blocking`、`message`、`logical_sha`、`test_ticket_no`、`test_status`、`prod_ticket_no`、`prod_status`、`review_status`、`land_status`、`source_shape`、`target_shape`、`prod_done`、`prod_scope`、`prod_instances`、`databases`。没有生产工单时 `prod_ticket_no` 为空，`conclusion` 为未提交。`databases` 最多 50 条；被截掉的条数在 `databases_omitted`，是否挡发布仍按完整的 `prod_done` / `prod_scope`。
+`items` 里每条含 `conclusion`、`blocking`、`message`、`logical_sha`、`test_ticket_no`、`test_status`、`prod_ticket_no`、`prod_status`、`review_status`、`land_status`、`source_shape`、`target_shape`、`prod_done`、`prod_scope`、`prod_instances`、`databases`。没有生产工单时 `prod_ticket_no` 为空，`conclusion` 为未提交。同一逻辑 SHA 对上多张生产单时，落地和 `blocking` 按全部生产单一起算：落地表有记录，或某张已执行生产单的执行结果里该库成功，都算落地。先失败后成功不再整条停在「生产已提交未执行」。`prod_ticket_no` 优先取已执行的那张。测试和生产全部已执行、版本号都是 0、又没有落地记录时，仍是历史已执行，不拦截。`databases` 最多 50 条；被截掉的条数在 `databases_omitted`，是否挡发布仍按完整的 `prod_done` / `prod_scope`。响应不含服务名称，服务也不改变 `blocking`。页面上的服务列和结论口径见 [ticket-version.md](ticket-version.md)。
 
 按工单号查询的正文字段：`ticket_no`、`issue_type`、`status`、`current_version_no`、`review_status`、`land_status`、`logical_sha`、`message`、`blocking`、`expect`、`release_version`、`checked_at`。
 

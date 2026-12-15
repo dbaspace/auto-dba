@@ -6,10 +6,108 @@ import (
 
 	"auto-dba/internal/store"
 	"auto-dba/internal/ticketexec"
+	"auto-dba/internal/ticketver"
 )
 
 // useHistoricalTargets 用生产工单执行结果里已经成功的目标替换库列表。
 // 读不到执行结果时保持原来的范围列表。不把这些库写成已落地。
+
+func landKey(instanceID, dbName string) string {
+	return strings.TrimSpace(instanceID) + "\x00" + strings.ToLower(strings.TrimSpace(dbName))
+}
+
+// execSuccessKeys 取出一份执行结果里已经成功的实例和库。失败目标不进入。
+func execSuccessKeys(raw string) map[string]struct{} {
+	out := map[string]struct{}{}
+	for _, t := range historicalExecTargets(raw, nil, nil) {
+		if strings.TrimSpace(t.InstanceID) == "" || strings.TrimSpace(t.DBName) == "" {
+			continue
+		}
+		out[landKey(t.InstanceID, t.DBName)] = struct{}{}
+	}
+	return out
+}
+
+func mergeExecSuccess(dst map[string]struct{}, raw string) {
+	if dst == nil {
+		return
+	}
+	for k := range execSuccessKeys(raw) {
+		dst[k] = struct{}{}
+	}
+}
+
+type scopeLanding struct {
+	Databases    []releaseDB
+	Done         int
+	RevisionDone int
+}
+
+// landScope 统计范围内每个库是否落地。落地表命中，或已执行工单的成功目标命中，都算落地。
+// countExec 为 false 时只看落地表，供全部版本号为 0 的历史已执行使用。
+func landScope(scope []prodDB, hasRevision func(instanceID, dbName string) bool, hits map[string]struct{}, countExec bool) scopeLanding {
+	out := scopeLanding{Databases: make([]releaseDB, 0, len(scope))}
+	for _, db := range scope {
+		rev := hasRevision != nil && hasRevision(db.InstanceID, db.DBName)
+		if rev {
+			out.RevisionDone++
+		}
+		landed := rev
+		if countExec {
+			if _, ok := hits[landKey(db.InstanceID, db.DBName)]; ok {
+				landed = true
+			}
+		}
+		if landed {
+			out.Done++
+		}
+		out.Databases = append(out.Databases, releaseDB{
+			InstanceID: db.InstanceID, InstanceName: db.InstName, DBName: db.DBName, Landed: landed,
+		})
+	}
+	return out
+}
+
+// finishReleaseLanding 在全部是版本号 0 的已执行、且没有落地记录时保持历史已执行。
+// 其它情况用覆盖数：全部覆盖为已执行，一部分为部分执行，都没有为已提交未执行。
+func finishReleaseLanding(hasProd bool, scopeN int, historicalSet bool, counted scopeLanding) (conclusion string, dbs []releaseDB, done int) {
+	if historicalSet && counted.RevisionDone == 0 {
+		dbs = append([]releaseDB(nil), counted.Databases...)
+		for i := range dbs {
+			dbs[i].Landed = false
+		}
+		return ticketver.ReleaseConclusion(hasProd, 0, scopeN, true), dbs, 0
+	}
+	return ticketver.ReleaseConclusion(hasProd, counted.Done, scopeN, false), counted.Databases, counted.Done
+}
+
+func (h *TicketHandler) prodExecHits(prods []*releaseSide) map[string]struct{} {
+	hits := map[string]struct{}{}
+	if h == nil || h.Store == nil {
+		return hits
+	}
+	for _, p := range prods {
+		if p == nil || p.issue.Status != store.StatusExecuted {
+			continue
+		}
+		raw, err := h.Store.IssueExecuteResult(p.issue.ID)
+		if err != nil {
+			continue
+		}
+		mergeExecSuccess(hits, raw)
+	}
+	return hits
+}
+
+func historicalReleaseSet(test *releaseSide, prods []*releaseSide) bool {
+	if !allHistoricalProd(prods) {
+		return false
+	}
+	if test != nil && test.issue.CurrentVersionNo != 0 {
+		return false
+	}
+	return true
+}
 func (h *TicketHandler) useHistoricalTargetsMany(issueIDs []string, insts []store.Instance, dbs *[]releaseDB, names *[]string) bool {
 	if dbs == nil || names == nil {
 		return false

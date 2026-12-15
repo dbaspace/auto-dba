@@ -114,19 +114,12 @@ func (h *TicketHandler) DDLReleaseCheck(c *gin.Context) {
 			prods = append(prods, p)
 		}
 		prodTicket := len(prods) > 0
-		historicalProd := prodTicket && test.issue.CurrentVersionNo == 0 && allHistoricalProd(prods)
 		scope := h.prodScope(insts, groupOf, test, prods)
-		done := 0
-		dbs := make([]releaseDB, 0, len(scope))
-		for _, db := range scope {
-			landed := h.Store.HasDBRevision(db.InstanceID, db.DBName, test.sha)
-			if landed {
-				done++
-			}
-			dbs = append(dbs, releaseDB{InstanceID: db.InstanceID, InstanceName: db.InstName, DBName: db.DBName, Landed: landed})
-		}
+		counted := landScope(scope, func(instanceID, dbName string) bool {
+			return h.Store.HasDBRevision(instanceID, dbName, test.sha)
+		}, h.prodExecHits(prods), true)
+		conclusion, dbs, done := finishReleaseLanding(prodTicket, len(scope), historicalReleaseSet(&test, prods), counted)
 		names := prodInstNames(scope)
-		conclusion := ticketver.ReleaseConclusion(prodTicket, done, len(scope), historicalProd && done == 0)
 		snippet := strings.TrimSpace(test.issue.SQLContent)
 		item := releaseRow{
 			LogicalSHA: test.sha, Conclusion: conclusion,
