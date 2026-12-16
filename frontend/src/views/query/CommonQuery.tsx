@@ -1421,7 +1421,13 @@ export default function CommonQuery() {
 
   function onTreeSelect(_: React.Key[], info: any) {
     const data = info?.node?.raw || {}
-    if (!data || data.type === 'env' || data.type === 'empty') return
+    if (data.type === 'env') {
+      setExpandedKeys((keys) => keys.includes(data.id)
+        ? keys.filter((key) => key !== data.id)
+        : [...keys, data.id])
+      return
+    }
+    if (data.type === 'empty') return
     const db = databases.find((d) => d.id === data.dbId || d.id === data.id)
     if (!db) return
     if (data.type === 'table') {
@@ -1434,6 +1440,10 @@ export default function CommonQuery() {
       selectTab(targetKey)
       return
     }
+    // 从树上选库时节点已经可见，跳过页签切换时的自动展开和加载。
+    revealDbRef.current = db.id
+    pendingRevealRef.current = false
+    setSelectedKeys([db.id])
     openDB(db)
   }
 
@@ -2326,7 +2336,7 @@ export default function CommonQuery() {
                   expandedKeys={expandedKeys}
                   selectedKeys={selectedKeys}
                   onExpand={(keys) => setExpandedKeys(keys)}
-                  expandAction="click"
+                  expandAction={false}
                   titleRender={renderNodeTitle}
                   onSelect={onTreeSelect}
                   blockNode
