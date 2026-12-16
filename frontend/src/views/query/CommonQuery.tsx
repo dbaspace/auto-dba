@@ -927,31 +927,12 @@ export default function CommonQuery() {
     }
     if (hidden) return
     setSelectedKeys((prev) => (prev.length === 1 && prev[0] === db.id ? prev : [db.id]))
-    const node = findTreeNode(treeData, db.id)
-    if (!node) return
+    if (!findTreeNode(treeData, db.id)) return
     pendingRevealRef.current = false
+    // 页签切换、关闭和恢复只定位到库。保留手动展开状态，表由箭头展开时懒加载。
     const envKey = `env:${envName}`
-    setExpandedKeys((prev) => {
-      if (prev.includes(envKey) && prev.includes(db.id)) return prev
-      return Array.from(new Set([...prev, envKey, db.id]))
-    })
-    if (node.children?.length) return
-    const inst = instMap[db.instance_id] || {}
-    void fetchTables(db.id).then(({ names, error }) => {
-      const children = !names.length
-        ? [buildNode({ id: `${db.id}__empty`, label: error || '暂无表', type: 'empty' }, true)]
-        : [...names].sort(cmpName).map((name) => buildNode({
-          id: `${db.id}__${name}`,
-          label: name,
-          type: 'table',
-          dbId: db.id,
-          table: name,
-          env: envName,
-          dbType: inst.db_type,
-        }, true))
-      updateTreeChildren(db.id, children)
-    })
-  }, [current?.dbId, databases, filterKeyword, envFilter, treeData, dbEnv, matchKeyword, fetchTables, buildNode, instMap])
+    setExpandedKeys((prev) => prev.includes(envKey) ? prev : [...prev, envKey])
+  }, [current?.dbId, databases, filterKeyword, envFilter, treeData, dbEnv, matchKeyword])
 
   useLayoutEffect(() => {
     const el = treeBoxRef.current
@@ -1440,7 +1421,7 @@ export default function CommonQuery() {
       selectTab(targetKey)
       return
     }
-    // 从树上选库时节点已经可见，跳过页签切换时的自动展开和加载。
+    // 从树上选库时节点已经可见，无需再次定位。
     revealDbRef.current = db.id
     pendingRevealRef.current = false
     setSelectedKeys([db.id])
