@@ -150,7 +150,7 @@ function splitServiceIds(raw: string): string[] {
 }
 
 function joinServiceIds(ids: string[]): string {
-  return splitServiceIds(ids.join(','))
+  return splitServiceIds(ids.join(',')).join(',')
 }
 
 function ServicePick({

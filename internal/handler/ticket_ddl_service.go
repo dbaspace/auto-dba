@@ -111,7 +111,7 @@ func (h *TicketHandler) previewDDLService(req ticketSubmitReq, submitting bool) 
 	}
 	requested := ""
 	if submitting {
-		requested = req.BizServiceID
+		requested = string(req.BizServiceID)
 	}
 	out := ddlsvc.Choose(requiring, anchors, requested, func(id string) ddlsvc.Known {
 		return h.knownDDLService(owner, id)

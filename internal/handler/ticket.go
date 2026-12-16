@@ -1,6 +1,7 @@
 package handler
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -21,6 +22,7 @@ import (
 	"auto-dba/internal/colmask"
 	"auto-dba/internal/dbmig"
 	"auto-dba/internal/dbprobe"
+	"auto-dba/internal/ddlsvc"
 	"auto-dba/internal/flashback"
 	"auto-dba/internal/goinception"
 	"auto-dba/internal/middleware"
@@ -61,30 +63,61 @@ type ticketCheckReq struct {
 }
 
 type ticketSubmitReq struct {
-	InstanceID        string   `json:"instance_id"`
-	Domain            string   `json:"domain"`
-	DBName            string   `json:"db_name"`
-	DatabaseID        string   `json:"database_id"`
-	Type              string   `json:"type"`
-	SQLContent        string   `json:"sql_content"`
-	Description       string   `json:"description"`
-	DBType            string   `json:"db_type"`
-	Username          string   `json:"username"`    // DCL 目标账号
-	Permissions       []string `json:"permissions"` // DCL: r/c/u/d
-	AssignedTo        string   `json:"assigned_to"`
-	AssignedToA       string   `json:"AssignedTo"`
-	Reviewer          string   `json:"reviewer"`
-	Approver          string   `json:"approver"`
-	NeedRollback      string   `json:"need_rollback"`
-	ScheduledAt       string   `json:"scheduled_at"`
-	NeedSensitive     bool     `json:"need_sensitive_data"`
-	EncryptExport     bool     `json:"encrypt_export"`
-	DBAAssigned       string   `json:"dba_assigned_to"`
-	SecAssigned       string   `json:"security_assigned_to"`
-	RowCount          int      `json:"row_count"`
-	ApprovalAssignees []string `json:"approval_assignees"`
-	SensitiveColumns  []string `json:"sensitive_columns"`
-	BizServiceID      string   `json:"biz_service_id"`
+	InstanceID        string            `json:"instance_id"`
+	Domain            string            `json:"domain"`
+	DBName            string            `json:"db_name"`
+	DatabaseID        string            `json:"database_id"`
+	Type              string            `json:"type"`
+	SQLContent        string            `json:"sql_content"`
+	Description       string            `json:"description"`
+	DBType            string            `json:"db_type"`
+	Username          string            `json:"username"`    // DCL 目标账号
+	Permissions       []string          `json:"permissions"` // DCL: r/c/u/d
+	AssignedTo        string            `json:"assigned_to"`
+	AssignedToA       string            `json:"AssignedTo"`
+	Reviewer          string            `json:"reviewer"`
+	Approver          string            `json:"approver"`
+	NeedRollback      string            `json:"need_rollback"`
+	ScheduledAt       string            `json:"scheduled_at"`
+	NeedSensitive     bool              `json:"need_sensitive_data"`
+	EncryptExport     bool              `json:"encrypt_export"`
+	DBAAssigned       string            `json:"dba_assigned_to"`
+	SecAssigned       string            `json:"security_assigned_to"`
+	RowCount          int               `json:"row_count"`
+	ApprovalAssignees []string          `json:"approval_assignees"`
+	SensitiveColumns  []string          `json:"sensitive_columns"`
+	BizServiceID      bizServiceIDValue `json:"biz_service_id"`
+}
+
+// bizServiceIDValue 接受字符串或字符串数组，收成同一组逗号分隔的服务号。
+type bizServiceIDValue string
+
+var errBizServiceID = errors.New("服务号须是字符串或字符串数组")
+
+func (v *bizServiceIDValue) UnmarshalJSON(b []byte) error {
+	b = bytes.TrimSpace(b)
+	if len(b) == 0 || string(b) == "null" {
+		*v = ""
+		return nil
+	}
+	switch b[0] {
+	case '"':
+		var s string
+		if err := json.Unmarshal(b, &s); err != nil {
+			return errBizServiceID
+		}
+		*v = bizServiceIDValue(ddlsvc.NormalizeServiceSet(s))
+		return nil
+	case '[':
+		var ids []string
+		if err := json.Unmarshal(b, &ids); err != nil {
+			return errBizServiceID
+		}
+		*v = bizServiceIDValue(ddlsvc.NormalizeServiceSet(strings.Join(ids, ",")))
+		return nil
+	default:
+		return errBizServiceID
+	}
 }
 
 func (r ticketSubmitReq) reviewer() string {
