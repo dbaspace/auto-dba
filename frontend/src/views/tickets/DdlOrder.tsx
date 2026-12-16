@@ -22,6 +22,7 @@ import ResponsiveTable from '../../components/ResponsiveTable'
 import type { ColumnsType } from 'antd/es/table'
 import dayjs, { Dayjs } from 'dayjs'
 import api from '../../api/request'
+import { canPrepare, type Release } from './ddlRelease'
 import { dbLabel } from '../../utils/db'
 import { domainMatchesKeyword } from '../../utils/keywordMatch'
 import SourceOptionList from './SourceOptionList'
@@ -290,6 +291,13 @@ function levelClass(lv: string): string {
 export default function DdlOrder() {
   const navigate = useNavigate()
   const location = useLocation()
+  const params = new URLSearchParams(location.search)
+  const source = params.get('source') || ''
+  const targetInstance = params.get('instance') || ''
+  const targetDB = params.get('db') || ''
+  const [origin, setOrigin] = useState<Release>()
+  const [sourceError, setSourceError] = useState('')
+  const [confirmedSQL, confirmSQL] = useState('')
   const dispatch = useAppDispatch()
   const menus = useAppSelector((s) => s.auth.menus)
   const ticketFreeze = useTicketSubmitFreeze()
@@ -781,10 +789,10 @@ export default function DdlOrder() {
   }
 
   const { restoreDraft, saveNow: saveDraft, clearOnSubmitSuccess, schedulePersist } = useWorkOrderDraft({
-    type: 'ddl',
-    label: 'DDL工单',
-    path: '/ops/ddl',
-    getValues: () => ({ ...formRef.current }),
+    type: source ? 'ddl-' + location.search : 'ddl',
+    label: source ? '生产 DDL · ' + targetDB : 'DDL工单',
+    path: '/ops/ddl' + location.search,
+    getValues: () => source && !origin ? null : ({ ...formRef.current }),
     applyValues: (d) => {
       const next: FormState = {
         ...emptyForm(),
@@ -891,6 +899,15 @@ export default function DdlOrder() {
           }[])
     ).map((p) => ({ instance_id: p.instance_id, domain: p.domain }))
     const instanceIds = [...new Set(dataSources.map((d) => d.instance_id))]
+    if (source && (!origin || f.env !== 'prod' || instanceIds.length !== 1 || instanceIds[0] !== targetInstance ||
+      rec.db_name !== targetDB || f.shard_db || !rec.database_id)) {
+      message.warning('请核对来源指定的生产实例和数据库，按单库提交')
+      return
+    }
+    if (origin && sql !== origin.sql_snippet && confirmedSQL !== sql) {
+      message.warning('请先确认与测试版本的 SQL 差异')
+      return
+    }
     const extra = {
       env: f.env,
       instance_type: f.instance_type,
@@ -909,6 +926,8 @@ export default function DdlOrder() {
         '/tickets',
         {
           type: 'ddl',
+          release_source: source || undefined,
+          release_changed: source ? confirmedSQL === sql : undefined,
           db_type: f.instance_type,
           instance_id: rec.instance_id,
           database_id: rec.database_id,
@@ -981,8 +1000,28 @@ export default function DdlOrder() {
 
   useEffect(() => {
     ;(async () => {
-      restoreDraft()
+      if (!source) restoreDraft()
       const domains = (await loadMeta()) || []
+      if (source) {
+        const { data } = await api.get('/tickets/ddl-release-check', { silent: true })
+        const row: Release | undefined = data.data?.find((r: Release) => r.test_ticket_id === source)
+        const db = row?.databases?.find(t => t.instance_id === targetInstance && t.db_name === targetDB)
+        if (!row || !db || !canPrepare(row, db)) {
+          setSourceError('该目标已处理或不在可申请范围，请返回版本管理刷新。')
+          return
+        }
+        setOrigin(row)
+        if (!restoreDraft()) {
+          const sources = sourcesFromAccessDomains(filterAccessDomainsByGroup(domains, {
+            groupCode: 'prod', groups: envGroupsRef.current, dbType: row.engine,
+          })).filter(s => s.instance_id === targetInstance)
+          const next = { ...emptyForm(), env: 'prod', instance_type: row.engine, db_name: targetDB,
+            data_source_ids: sources.length === 1 ? [sources[0].key] : [],
+            sql_content: row.sql_snippet, description: '关联测试工单 ' + row.test_tickets[0].ticket_no }
+          formRef.current = next
+          setForm(next)
+        }
+      }
       const cur = formRef.current
       const validKeys = new Set(
         sourcesFromAccessDomains(
@@ -999,7 +1038,10 @@ export default function DdlOrder() {
       }
       const records = await loadDatabases(nextKeys)
       await loadApprovers(nextKeys, formRef.current.db_name, records)
-    })()
+    })().catch(() => {
+      if (source) setSourceError('加载生产变更失败，请重新打开工单。')
+      else message.error('加载 DDL 工单信息失败')
+    })
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
 
@@ -1038,6 +1080,13 @@ export default function DdlOrder() {
 
   return (
     <div className="order-page">
+      {source && <Alert type={sourceError ? 'error' : 'info'} showIcon message={sourceError || (origin
+        ? '测试工单 ' + origin.test_tickets[0].ticket_no + ' → ' + origin.databases?.find(t => t.instance_id === targetInstance)?.instance_name + ' / ' + targetDB + '，请核对生产数据源、SQL 和审批人'
+        : '正在核对测试工单及生产目标…')} />}
+      {origin && form.sql_content.trim() !== origin.sql_snippet && <Alert type="warning" message={
+        <Checkbox checked={confirmedSQL === form.sql_content.trim()} onChange={e => confirmSQL(e.target.checked ? form.sql_content.trim() : '')}>
+          SQL 与测试版本不同，我已核对差异并确认提交修改后的版本
+        </Checkbox>} />}
       {ticketFreeze.enabled ? (
         <Alert type="warning" showIcon style={{ marginBottom: 12 }} message={ticketFreeze.message} />
       ) : null}
@@ -1360,7 +1409,7 @@ export default function DdlOrder() {
                     <Button
                       type="primary"
                       loading={submitting}
-                      disabled={ticketFreeze.enabled || !submitAllowed}
+                      disabled={ticketFreeze.enabled || !submitAllowed || !!source && (!origin || !!sourceError)}
                       onClick={submit}
                     >
                       提交

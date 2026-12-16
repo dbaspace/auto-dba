@@ -104,7 +104,7 @@ func (h *TicketHandler) previewDDLService(req ticketSubmitReq, submitting bool) 
 	}
 	var anchors []string
 	if strings.TrimSpace(req.SQLContent) != "" {
-		anchors, err = h.ddlServiceAnchors(req.SQLContent, req.NeedRollback)
+		anchors, err = h.ddlServiceAnchors(owner, req)
 		if err != nil {
 			return view, "", err
 		}
@@ -162,20 +162,32 @@ func (h *TicketHandler) ddlOwnerTenants(primaryInstance, dbName, needRollback st
 	return out, nil
 }
 
-func (h *TicketHandler) ddlServiceAnchors(sql, needRollback string) ([]string, error) {
-	sha := ticketver.LogicalSHA(store.IssueTypeDDL, sql, needRollback)
-	if sha == "" {
+func (h *TicketHandler) ddlServiceAnchors(owner string, req ticketSubmitReq) ([]string, error) {
+	if owner == "" || req.DBName == "" {
 		return nil, nil
 	}
-	rows, err := h.Store.ListDDLServiceRows()
+	inst, err := h.Store.GetInstance(req.InstanceID)
+	if err != nil || inst == nil {
+		return nil, err
+	}
+	rows, err := h.Store.ListDDLServiceRows(owner)
 	if err != nil {
 		return nil, err
 	}
 	var out []string
+	sha := ticketver.LogicalSHA(store.IssueTypeDDL, req.SQLContent, req.NeedRollback)
 	for _, row := range rows {
-		if ticketver.LogicalSHA(store.IssueTypeDDL, row.SQL, row.NeedRollback) == sha {
-			out = append(out, row.ServiceID)
+		if row.DBName != req.DBName || ticketver.LogicalSHA(store.IssueTypeDDL, row.SQL, row.NeedRollback) != sha || !sameDDLText(req.SQLContent, row.SQL) {
+			continue
 		}
+		other, err := h.Store.GetInstance(row.InstanceID)
+		if err != nil {
+			return nil, err
+		}
+		if other == nil || !strings.EqualFold(other.DBType, inst.DBType) || resourceTenantID(h.Store, row.InstanceID, row.DBName) != owner {
+			continue
+		}
+		out = append(out, row.ServiceID)
 	}
 	return out, nil
 }
@@ -205,10 +217,6 @@ func (h *TicketHandler) alignRevisedDDLService(it *store.Issue, body ticketSubmi
 	}
 	oldSHA := ticketver.LogicalSHA(it.IssueType, it.SQLContent, it.NeedRollback)
 	newSHA := ticketver.LogicalSHA(body.Type, body.SQLContent, body.NeedRollback)
-	anchors, err := h.ddlServiceAnchors(body.SQLContent, body.NeedRollback)
-	if err != nil {
-		return err
-	}
 	owners, err := h.ddlOwnerTenants(body.InstanceID, body.DBName, body.NeedRollback)
 	if err != nil {
 		return err
@@ -217,11 +225,17 @@ func (h *TicketHandler) alignRevisedDDLService(it *store.Issue, body ticketSubmi
 		t, err := h.Store.GetTenant(id)
 		return err == nil && t != nil && t.DDLRequireService != 0
 	})
+	if len(requiring) == 0 {
+		return nil
+	}
+	if len(requiring) > 1 {
+		return errString("所选库分属多个要求选择服务的租户，请按租户分开提交")
+	}
+	anchors, err := h.ddlServiceAnchors(requiring[0], body)
+	if err != nil {
+		return err
+	}
 	it.BizServiceID = ddlsvc.ReviseServiceID(oldSHA, newSHA, it.BizServiceID, anchors, func(id string) bool {
-		if len(requiring) != 1 {
-			k := h.knownDDLService("", id)
-			return k.Found && k.Active
-		}
 		k := h.knownDDLService(requiring[0], id)
 		return k.Found && k.Active && k.Granted
 	})

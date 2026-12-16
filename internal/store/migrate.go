@@ -250,7 +250,12 @@ func (d *DB) migrate() error {
 	if err := d.ensureUserRoleID(); err != nil {
 		return err
 	}
-	return d.ensureCloudSchema()
+	if err := d.ensureCloudSchema(); err != nil {
+		return err
+	}
+	// 访问域回填按完整实例列读数据，必须晚于租户、审批和云账号列。
+	_, err := d.BackfillAccessDomainsFromInstances()
+	return err
 }
 
 func (d *DB) ensureUserRoleID() error {
@@ -367,6 +372,9 @@ func (d *DB) ensureInstanceTagsColumn() error {
 }
 
 func (d *DB) ensureInstanceACLColumns() error {
+	if err := d.ensureInstanceCloudAccountColumn(); err != nil {
+		return err
+	}
 	for _, spec := range []struct {
 		col, def string
 	}{
@@ -395,6 +403,10 @@ func (d *DB) ensureInstanceACLColumns() error {
 }
 
 func (d *DB) ensureDatabaseMetaColumns() error {
+	// 新库先补齐归属列，再创建下方租户索引。
+	if err := d.ensureColumnIfMissing("tbl_databases", "tenant_id", "TEXT NOT NULL DEFAULT '"+DefaultTenantID+"'"); err != nil {
+		return err
+	}
 	for _, spec := range []struct {
 		col, def string
 	}{
@@ -1745,10 +1757,13 @@ func (d *DB) ensureFlashbackSchema() error {
 	if err := d.ensureSyncSlotOpLogsTable(); err != nil {
 		return err
 	}
-	if err := d.ensureAccessDomainsTable(); err != nil {
+	if err := d.ensureTenantTables(); err != nil {
 		return err
 	}
-	if _, err := d.BackfillAccessDomainsFromInstances(); err != nil {
+	if err := d.ensureApproverTemplateSchema(); err != nil {
+		return err
+	}
+	if err := d.ensureAccessDomainsTable(); err != nil {
 		return err
 	}
 	if err := d.ensureSystemNoticeTables(); err != nil {
@@ -1758,9 +1773,6 @@ func (d *DB) ensureFlashbackSchema() error {
 		return err
 	}
 	if err := d.ensureDQLApprovalSettingsTable(); err != nil {
-		return err
-	}
-	if err := d.ensureApproverTemplateSchema(); err != nil {
 		return err
 	}
 	if err := d.ensureBizServiceTables(); err != nil {

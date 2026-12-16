@@ -121,6 +121,9 @@ func buildPGCreateTableSQL(ctx context.Context, src *sql.DB, ss, ts, table strin
 	}
 
 	for _, c := range info.Constraints {
+		if c.Type == "n" {
+			return "", fmt.Errorf("表 %s.%s 的非空约束 %s 含 NOT VALID 或 NO INHERIT，请手动建表", ss, table, c.Name)
+		}
 		if c.Type == "p" || c.Type == "f" {
 			continue
 		}
@@ -319,6 +322,10 @@ func buildPGAlterFixSQL(ctx context.Context, src *sql.DB, ss, ts string, item *T
 		case "constraint", "foreign_key":
 			if srcOnly {
 				c, ok := conMap[strings.ToLower(d.Name)]
+				if c.Type == "n" {
+					b.WriteString(fmt.Sprintf("-- 非空约束 %s 含 NOT VALID 或 NO INHERIT，需人工处理\n", d.Name))
+					continue
+				}
 				if !ok || strings.TrimSpace(c.Def) == "" {
 					b.WriteString(fmt.Sprintf("-- 无法解析约束 %s\n", d.Name))
 					continue

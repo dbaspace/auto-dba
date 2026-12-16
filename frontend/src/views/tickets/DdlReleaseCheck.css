@@ -1,0 +1,30 @@
+.ddl-board {
+  overflow: auto;
+}
+.ddl-board > .ant-space .ant-input-affix-wrapper,
+.ddl-board input[type='date'] {
+  width: 160px;
+}
+.ddl-counts {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin: 16px 0 10px;
+}
+.ddl-board > .ant-table-wrapper {
+  margin-top: 12px;
+}
+.ddl-info {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 14px;
+  overflow-wrap: anywhere;
+}
+.ddl-info pre {
+  padding: 12px;
+  margin: 0;
+  background: var(--app-content-bg, #f6f8fa);
+  white-space: pre-wrap;
+  max-height: 360px;
+  overflow: auto;
+}

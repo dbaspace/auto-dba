@@ -1,13 +1,13 @@
 package handler
 
 import (
-	"encoding/json"
 	"net/http"
 	"strings"
 
 	"github.com/gin-gonic/gin"
 
 	"auto-dba/internal/config"
+	"auto-dba/internal/middleware"
 	"auto-dba/internal/store"
 	"auto-dba/internal/ticketenv"
 	"auto-dba/internal/ticketver"
@@ -27,6 +27,20 @@ type prodDB struct {
 }
 
 type releaseRow struct {
+	CanCreate bool   `json:"can_create"`
+	Intent    string `json:"intent,omitempty"`
+	Version   string `json:"release_version,omitempty"`
+
+	Method  string           `json:"method"`
+	Review  bool             `json:"review"`
+	Mapping []string         `json:"mapping,omitempty"`
+	Events  []store.DDLEvent `json:"events,omitempty"`
+
+	TestDB         string `json:"test_db"`
+	Engine         string `json:"engine"`
+	Tenant         string `json:"tenant"`
+	RequireService bool   `json:"require_service"`
+
 	LogicalSHA    string       `json:"logical_sha"`
 	Conclusion    string       `json:"conclusion"`
 	TestTicketNo  string       `json:"test_ticket_no"`
@@ -48,11 +62,13 @@ type releaseRow struct {
 }
 
 type prodTicket struct {
+	Status   string `json:"status,omitempty"`
 	TicketNo string `json:"ticket_no"`
 	TicketID string `json:"ticket_id"`
 }
 
 type releaseDB struct {
+	Blocked      string `json:"blocked,omitempty"`
 	InstanceID   string `json:"instance_id"`
 	InstanceName string `json:"instance_name"`
 	DBName       string `json:"db_name"`
@@ -60,27 +76,71 @@ type releaseDB struct {
 	Historical   bool   `json:"historical,omitempty"`
 }
 
+type releaseBoard struct {
+	Data    []releaseRow    `json:"data"`
+	Targets []releaseTarget `json:"targets"`
+	Manage  bool            `json:"manage"`
+	Audit   bool            `json:"audit"`
+	Scanned int             `json:"scanned"`
+	Limit   int             `json:"limit"`
+}
+
 func (h *TicketHandler) DDLReleaseCheck(c *gin.Context) {
+	if result := h.loadReleaseBoard(c); result != nil {
+		c.JSON(http.StatusOK, result)
+	}
+}
+func (h *TicketHandler) loadReleaseBoard(c *gin.Context) *releaseBoard {
 	if h == nil || h.Store == nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"message": "存储未就绪"})
-		return
+		return nil
 	}
 	tid := effectiveListTenantID(h.Store, c)
+	if tid == "" && !auditScope(h.Store, c) {
+		c.JSON(403, gin.H{"message": "请选择租户"})
+		return nil
+	}
 	issues, err := h.Store.ListDDLForRelease(tid)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"message": err.Error()})
-		return
+		return nil
 	}
 	insts, err := h.Store.ListInstancesInTenant(tid, "", "")
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"message": err.Error()})
-		return
+		return nil
 	}
 	byID := map[string]*store.Instance{}
 	for i := range insts {
 		byID[insts[i].ID] = &insts[i]
 	}
 	groupOf := h.envGroupOf(c)
+	dbs, err := h.Store.ListDatabasesInTenant(tid, "", "")
+	if err != nil {
+		c.JSON(500, gin.H{"message": "读取生产库失败"})
+		return nil
+	}
+	var targets []releaseTarget
+	owners := map[string]string{}
+	for _, db := range dbs {
+		inst := byID[db.InstanceID]
+		if inst == nil {
+			continue
+		}
+		owner := db.TenantID
+		if owner == "" {
+			owner = inst.TenantID
+		}
+		owners[landKey(db.InstanceID, db.DBName)] = owner
+		if groupOf(inst) == ticketenv.CodeProd && owner == inst.TenantID {
+			targets = append(targets, releaseTarget{db.ID, inst.ID, inst.Name, db.DBName, strings.ToLower(inst.DBType), owner})
+		}
+	}
+	events, err := h.Store.DDLEvents(tid)
+	if err != nil {
+		c.JSON(500, gin.H{"message": "读取变更关联失败"})
+		return nil
+	}
 	var rows []releaseSide
 	for _, it := range issues {
 		inst := byID[it.InstanceID]
@@ -96,27 +156,91 @@ func (h *TicketHandler) DDLReleaseCheck(c *gin.Context) {
 			sha: ticketver.LogicalSHA(store.IssueTypeDDL, it.SQLContent, it.NeedRollback),
 		})
 	}
+	tenants, err := h.Store.ListTenants()
+	if err != nil {
+		c.JSON(500, gin.H{"message": "读取租户策略失败"})
+		return nil
+	}
+	policies := map[string]store.Tenant{}
+	for _, t := range tenants {
+		policies[t.ID] = t
+	}
 	var out []releaseRow
-	for _, g := range assembleReleaseGroups(rows) {
-		out = append(out, h.releaseRowFromGroup(g, insts, groupOf))
+	board := newBoardIndex(rows, targets, events)
+	for _, g := range board.groups(rows) {
+		test := g.tests[0].issue
+		scope, stale := board.scope(g.tests[0], g.prods)
+		item := h.releaseRowFromGroup(g.releaseGroup, scope)
+		item.Method = g.method
+		item.Review = g.review || stale
+		item.Mapping = board.mappings[mapKey(g.tests[0])]
+		for _, t := range append(append([]releaseSide{}, g.tests...), g.prods...) {
+			for _, event := range board.history[t.issue.ID] {
+				if t.issue.ID == test.ID {
+					switch event.Kind {
+					case "intent":
+						item.Intent = event.Value
+					case "version":
+						item.Version = event.Value
+					}
+				}
+				event.Source = ""
+				item.Events = append(item.Events, event)
+			}
+		}
+		owner := owners[landKey(test.InstanceID, test.DBName)]
+		if owner == "" {
+			owner = byID[test.InstanceID].TenantID
+		}
+		policy := policies[owner]
+		item.RequireService = policy.DDLRequireService != 0
+		item.Tenant = policies[test.TenantID].Name
+		for i := range item.Databases {
+			db := &item.Databases[i]
+			for _, p := range g.prods {
+				if coversTarget(p, releaseTarget{Tenant: test.TenantID, Engine: item.Engine, Instance: db.InstanceID, DB: db.DBName}) {
+					switch p.issue.Status {
+					case store.StatusPending, store.StatusApproved, store.StatusRunning:
+						db.Blocked = "已有在途生产工单"
+					case store.StatusExecuted:
+						if !db.Landed {
+							db.Blocked = "已有成功工单，请核对逐库记录"
+						}
+					}
+				}
+			}
+		}
+		out = append(out, item)
 	}
 	if out == nil {
 		out = []releaseRow{}
 	}
 	h.fillReleaseServiceNames(out)
-	c.JSON(http.StatusOK, gin.H{"data": out})
+	manage := h.canManageRelease(c)
+	for i := range out {
+		out[i].CanCreate = !auditScope(h.Store, c) && (manage || out[i].TestSubmitter == middleware.Username(c))
+	}
+	if !manage {
+		targets = nil
+	}
+	return &releaseBoard{Data: out, Targets: targets, Manage: manage, Audit: auditScope(h.Store, c), Scanned: len(issues), Limit: 1000}
 }
 
-func (h *TicketHandler) releaseRowFromGroup(g releaseGroup, insts []store.Instance, groupOf func(*store.Instance) string) releaseRow {
+func (h *TicketHandler) releaseRowFromGroup(g releaseGroup, scope []prodDB) releaseRow {
 	rep := groupRep(g)
 	prods := g.prodPtrs()
-	scope := h.prodScope(insts, groupOf, rep, prods)
+
 	counted := landScope(scope, func(instanceID, dbName string) bool {
-		return h.Store.HasDBRevision(instanceID, dbName, g.sha)
+		for _, p := range prods {
+			if p.sha == g.sha && sameDDLText(g.sql, p.issue.SQLContent) && h.Store.HasReleaseRevision(p.issue.TenantID, p.issue.ID, instanceID, dbName, g.sha) {
+				return true
+			}
+		}
+		return false
 	}, h.prodExecHits(prods), true)
 	conclusion, dbs, done := finishReleaseLanding(len(prods) > 0, len(scope), historicalReleaseSet(&rep, prods), counted)
 	item := releaseRow{
-		LogicalSHA: g.sha, Conclusion: conclusion,
+		TestDB: rep.issue.DBName, Engine: rep.engine, LogicalSHA: g.sha, Conclusion: conclusion,
 		TestTicketNo: g.tests[0].issue.TicketNo, TestTicketID: g.tests[0].issue.ID,
 		TestTickets:   testTicketRefs(g.tests),
 		TestSubmitter: distinctSubmitters(g.tests),
@@ -136,13 +260,7 @@ func (h *TicketHandler) releaseRowFromGroup(g releaseGroup, insts []store.Instan
 	}
 	if conclusion == ticketver.ConclusionHistoryDone && len(prods) > 0 {
 		item.HistoryNote = "无逐库落地记录"
-		ids := make([]string, 0, len(prods))
-		for _, p := range prods {
-			ids = append(ids, p.issue.ID)
-		}
-		if !h.useHistoricalTargetsMany(ids, insts, &item.Databases, &item.ProdInstances) {
-			markHistoricalDBs(item.Databases)
-		}
+		markHistoricalDBs(item.Databases)
 	}
 	return item
 }
@@ -171,7 +289,14 @@ func (h *TicketHandler) fillReleaseServiceNames(rows []releaseRow) {
 				}
 				name := strings.TrimSpace(names[id])
 				if name == "" {
-					continue
+					for _, event := range rows[i].Events {
+						if old := event.Services[id]; old != "" {
+							name = old + "（历史）"
+						}
+					}
+					if name == "" {
+						name = "服务已删除"
+					}
 				}
 				if _, ok := seen[name]; ok {
 					continue
@@ -231,68 +356,7 @@ func prodTicketRefs(prods []*releaseSide) []prodTicket {
 		if p == nil || strings.TrimSpace(p.issue.TicketNo) == "" {
 			continue
 		}
-		out = append(out, prodTicket{TicketNo: p.issue.TicketNo, TicketID: p.issue.ID})
-	}
-	return out
-}
-
-func (h *TicketHandler) prodScope(insts []store.Instance, groupOf func(*store.Instance) string, test releaseSide, prods []*releaseSide) []prodDB {
-	prefix := ""
-	var extra struct {
-		ShardDB       bool   `json:"shard_db"`
-		ShardDBPrefix string `json:"shard_db_prefix"`
-	}
-	_ = json.Unmarshal([]byte(test.issue.NeedRollback), &extra)
-	if extra.ShardDB {
-		prefix = strings.TrimSpace(extra.ShardDBPrefix)
-	}
-	wantName := strings.TrimSpace(test.issue.DBName)
-	var out []prodDB
-	seenDB := map[string]struct{}{}
-	consider := func(inst *store.Instance) {
-		if inst == nil || groupOf(inst) != ticketenv.CodeProd {
-			return
-		}
-		if strings.ToLower(strings.TrimSpace(inst.DBType)) != test.engine {
-			return
-		}
-		dbs, err := h.Store.ListDatabases(inst.ID, "")
-		if err != nil {
-			return
-		}
-		label := strings.TrimSpace(inst.Name)
-		if label == "" {
-			label = inst.ID
-		}
-		for _, db := range dbs {
-			name := strings.TrimSpace(db.DBName)
-			if prefix != "" {
-				if !strings.HasPrefix(strings.ToLower(name), strings.ToLower(prefix)) {
-					continue
-				}
-			} else if !strings.EqualFold(name, wantName) {
-				continue
-			}
-			key := inst.ID + "\x00" + strings.ToLower(name)
-			if _, ok := seenDB[key]; ok {
-				continue
-			}
-			seenDB[key] = struct{}{}
-			out = append(out, prodDB{InstanceID: inst.ID, DBName: name, InstName: label})
-		}
-	}
-	for _, prod := range prods {
-		if prod == nil {
-			continue
-		}
-		for _, id := range ddlDataSourceIDs(prod.issue.NeedRollback, prod.issue.InstanceID) {
-			consider(findInst(insts, id))
-		}
-	}
-	if len(out) == 0 {
-		for i := range insts {
-			consider(&insts[i])
-		}
+		out = append(out, prodTicket{TicketNo: p.issue.TicketNo, TicketID: p.issue.ID, Status: p.issue.Status})
 	}
 	return out
 }

@@ -50,14 +50,15 @@ func splitBizServiceIDs(raw string) []string {
 
 // DDLServiceRow 是已经写下服务号的 DDL，用来按逻辑 SHA 对照。
 type DDLServiceRow struct {
-	SQL          string
-	NeedRollback string
-	ServiceID    string
+	InstanceID, DBName string
+	SQL                string
+	NeedRollback       string
+	ServiceID          string
 }
 
-func (d *DB) ListDDLServiceRows() ([]DDLServiceRow, error) {
-	rows, err := d.Query(`SELECT COALESCE(sql_content,''), COALESCE(need_rollback,''), COALESCE(biz_service_id,'')
-		FROM tbl_issues WHERE issue_type=? AND COALESCE(biz_service_id,'')<>''`, IssueTypeDDL)
+func (d *DB) ListDDLServiceRows(tenantID string) ([]DDLServiceRow, error) {
+	rows, err := d.Query(`SELECT COALESCE(sql_content,''), COALESCE(need_rollback,''), COALESCE(biz_service_id,''),COALESCE(instance_id,''),COALESCE(db_name,'')
+ FROM tbl_issues WHERE issue_type=? AND COALESCE(biz_service_id,'')<>'' AND tenant_id=?`, IssueTypeDDL, tenantID)
 	if err != nil {
 		return nil, err
 	}
@@ -65,7 +66,7 @@ func (d *DB) ListDDLServiceRows() ([]DDLServiceRow, error) {
 	var out []DDLServiceRow
 	for rows.Next() {
 		var it DDLServiceRow
-		if err := rows.Scan(&it.SQL, &it.NeedRollback, &it.ServiceID); err != nil {
+		if err := rows.Scan(&it.SQL, &it.NeedRollback, &it.ServiceID, &it.InstanceID, &it.DBName); err != nil {
 			return nil, err
 		}
 		out = append(out, it)

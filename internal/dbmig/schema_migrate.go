@@ -635,6 +635,9 @@ func buildPGMigrationPlan(ss, st, ts, tt string, info *pgMigTable, pairs []pgTab
 		colParts = append(colParts, buildMigColumnDef(c, ss, ts))
 	}
 	for _, c := range info.Constraints {
+		if c.Type == "n" {
+			return nil, fmt.Errorf("表 %s.%s 的非空约束 %s 含 NOT VALID 或 NO INHERIT，请手动建表后迁移", ss, st, c.Name)
+		}
 		if c.Type == "f" || strings.TrimSpace(c.Def) == "" {
 			continue
 		}
@@ -748,7 +751,7 @@ func buildMigColumnDef(c migCol, ss, ts string) string {
 			parts = append(parts, "DEFAULT "+rewriteNextvalSchema(c.Default, ss, ts))
 		}
 	}
-	if c.NotNull && c.Generated == "" {
+	if c.NotNull {
 		parts = append(parts, "NOT NULL")
 	}
 	return strings.Join(parts, " ")

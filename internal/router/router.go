@@ -684,6 +684,7 @@ func Init(e *gin.Engine, d Deps) {
 	t.GET("/target-approvers", d.Ticket.GetTargetApprovers)
 	t.GET("/env-groups", d.Ticket.EnvGroups)
 	t.GET("/ddl-release-check", d.Ticket.DDLReleaseCheck)
+	t.POST("/ddl-release-events", d.Ticket.EditDDLRelease)
 	t.POST("/ddl-service", d.Ticket.DDLServiceRequirement)
 	t.POST("/check-sql", d.Ticket.CheckSQL)
 	t.GET("/stats", d.Ticket.Stats)

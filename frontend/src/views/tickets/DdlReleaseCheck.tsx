@@ -1,331 +1,346 @@
-import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
-import { useNavigate } from 'react-router-dom'
-import { Button, Input, Modal, Select, Table, Tag } from 'antd'
-import { EyeOutlined } from '@ant-design/icons'
+import React, { useMemo, useState } from 'react'
+import { useLocation, useNavigate } from 'react-router-dom'
+import { Alert, Button, Drawer, Input, Select, Space, Table, Tag, Typography } from 'antd'
 import api from '../../api/request'
+import { useReloadOnTabActive } from '../../hooks/useReloadOnTabActive'
+import ReleaseVersions from './ReleaseVersions'
+import { useAppSelector } from '../../store'
+import { collectPaths, pathAllowed } from '../../constants/routes'
+import ReleaseActions from './ReleaseActions'
+import { canPrepare, ProductionDB, coverage, labels, Release, statusOf, summarize, TicketRef } from './ddlRelease'
+import './DdlReleaseCheck.css'
 
-type DBRow = { instance_name: string; db_name: string; landed: boolean; historical?: boolean }
+const tone = (s: string) =>
+  ({
+    已上线: 'green',
+    执行失败: 'red',
+    部分执行: 'orange',
+    待核实: 'orange',
+    执行中: 'blue',
+    待执行: 'gold',
+    待审批: 'blue',
+  })[s] || 'default'
 
-type Row = {
-  logical_sha: string
-  conclusion: string
-  test_ticket_no: string
-  test_ticket_id: string
-  test_tickets?: { ticket_no: string; ticket_id: string }[]
-  prod_ticket_no?: string
-  prod_ticket_id?: string
-  prod_tickets?: { ticket_no: string; ticket_id: string }[]
-  test_submitter?: string
-  test_created_at?: string
-  sql_snippet: string
-  prod_instances: string[]
-  prod_scope: number
-  prod_done: number
-  databases?: DBRow[]
-  history_note?: string
-  service_names?: string[]
-}
-
-const STATUSES = ['未提交', '已提交未执行', '部分执行', '已执行', '历史已执行']
-
-const color: Record<string, string> = {
-  未提交: 'red',
-  已提交未执行: 'orange',
-  部分执行: 'gold',
-  已执行: 'green',
-  历史已执行: 'default',
-}
-
-const PREVIEW_LEN = 10
-
-function previewChars(text: string) {
-  const chars = Array.from(text)
-  return { shown: chars.slice(0, PREVIEW_LEN).join(''), more: chars.length > PREVIEW_LEN }
-}
-
-function CellPreview(props: { text: string; title: string; children: React.ReactNode }) {
-  const [open, setOpen] = useState(false)
-  const text = props.text || ''
-  if (!text.trim()) return <>—</>
-  const { shown, more } = previewChars(text)
+function Tickets({ items, full = false }: { items?: TicketRef[]; full?: boolean }) {
+  const navigate = useNavigate()
+  if (!items?.length) return <>—</>
   return (
-    <div style={{ display: 'flex', alignItems: 'center', gap: 4, minWidth: 0, height: 22 }}>
-      <span style={{ whiteSpace: 'nowrap', overflow: 'hidden', lineHeight: '22px' }}>{shown}</span>
-      {more ? (
+    <Space wrap size={4}>
+      {(full ? items : items.slice(0, 1)).map((t) => (
         <Button
-          type="text"
+          key={t.ticket_id}
+          type="link"
           size="small"
-          aria-label="查看全部"
-          icon={<EyeOutlined />}
-          onClick={() => setOpen(true)}
-          style={{ width: 22, height: 22, padding: 0, flex: 'none' }}
-        />
-      ) : null}
-      <Modal
-        open={open}
-        title={props.title}
-        footer={null}
-        onCancel={() => setOpen(false)}
-        destroyOnClose
-        styles={{ body: { maxHeight: '70vh', overflow: 'auto' } }}
-      >
-        {props.children}
-      </Modal>
-    </div>
-  )
-}
-
-function OverflowList(props: { items: string[]; title: string; note?: string }) {
-  const items = props.items.filter((it) => it.trim() !== '')
-  const note = (props.note || '').trim()
-  return (
-    <CellPreview text={items.join('、')} title={props.title}>
-      {items.map((it, i) => (
-        <div key={i} style={{ wordBreak: 'break-all', padding: '4px 0' }}>{it}</div>
+          style={{ padding: 0 }}
+          onClick={() => navigate('/ops/tickets/' + t.ticket_id)}
+        >
+          {t.ticket_no}
+          {full && t.status ? ' · ' + (labels[t.status] || t.status) : ''}
+        </Button>
       ))}
-      {note ? <div style={{ color: '#8c8c8c', marginTop: 8 }}>{note}</div> : null}
-    </CellPreview>
+      {!full && items.length > 1 && <Tag title="在详情中查看全部">+{items.length - 1}</Tag>}
+    </Space>
   )
 }
 
-function OverflowText(props: { text: string; title: string }) {
-  const text = props.text || ''
-  return (
-    <CellPreview text={text} title={props.title}>
-      <div style={{ whiteSpace: 'pre-wrap', wordBreak: 'break-all' }}>{text}</div>
-    </CellPreview>
-  )
+type Response = {
+  manage: boolean
+  targets?: ProductionDB[]
+  user: string
+  data: Release[]
+  limit: number
+  scanned: number
+  audit: boolean
 }
-
-function ProdTickets(props: { tickets: { ticket_no: string; ticket_id: string }[]; title: string; onOpen: (id: string) => void }) {
-  const box = useRef<HTMLDivElement>(null)
-  const [overflow, setOverflow] = useState(false)
-  const [open, setOpen] = useState(false)
-  const tickets = props.tickets.filter((t) => (t.ticket_no || '').trim() !== '')
-  const key = tickets.map((t) => t.ticket_id || t.ticket_no).join('|')
-
-  useLayoutEffect(() => {
-    const el = box.current
-    if (!el) return
-    const measure = () => setOverflow(el.scrollWidth > el.clientWidth + 1)
-    measure()
-    if (typeof ResizeObserver === 'undefined') return
-    const ro = new ResizeObserver(measure)
-    ro.observe(el)
-    return () => ro.disconnect()
-  }, [key])
-
-  if (!tickets.length) return <>未提交</>
-  const link = (t: { ticket_no: string; ticket_id: string }) => (
-    <Button
-      type="link"
-      onClick={() => t.ticket_id && props.onOpen(t.ticket_id)}
-      style={{ padding: 0, height: 22, lineHeight: '22px', whiteSpace: 'nowrap' }}
-    >
-      {t.ticket_no}
-    </Button>
-  )
-  return (
-    <div style={{ display: 'flex', alignItems: 'center', gap: 4, minWidth: 0 }}>
-      <div ref={box} style={{ flex: 1, minWidth: 0, overflow: 'hidden', whiteSpace: 'nowrap', height: 22 }}>
-        {tickets.map((t, i) => (
-          <span key={t.ticket_id || t.ticket_no}>
-            {i ? '、' : ''}
-            {link(t)}
-          </span>
-        ))}
-      </div>
-      {overflow ? (
-        <Button
-          type="text"
-          size="small"
-          aria-label="查看全部"
-          icon={<EyeOutlined />}
-          onClick={() => setOpen(true)}
-          style={{ width: 22, height: 22, padding: 0, flex: 'none' }}
-        />
-      ) : null}
-      <Modal
-        open={open}
-        title={props.title}
-        footer={null}
-        onCancel={() => setOpen(false)}
-        destroyOnClose
-      >
-        {tickets.map((t) => (
-          <div key={t.ticket_id || t.ticket_no} style={{ padding: '4px 0' }}>{link(t)}</div>
-        ))}
-      </Modal>
-    </div>
-  )
+const blank = {
+  version: '',
+  ticket: '',
+  db: '',
+  text: '',
+  creator: '',
+  service: '',
+  status: '',
+  start: '',
+  end: '',
 }
 
 export default function DdlReleaseCheck() {
+  const location = useLocation()
   const navigate = useNavigate()
-  const [rows, setRows] = useState<Row[]>([])
-  const [loading, setLoading] = useState(false)
-  const [ticketQ, setTicketQ] = useState('')
-  const [statusQ, setStatusQ] = useState<string | undefined>(undefined)
-  const [creatorQ, setCreatorQ] = useState('')
+  const ddlAllowed = pathAllowed('/ops/ddl', collectPaths(useAppSelector((s) => s.auth.menus)))
+  const [query, set] = useState({ ...blank, ticket: new URLSearchParams(location.search).get('ticket') || '' })
+  const [result, setResult] = useState<Response>()
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState(false)
+  const [selected, select] = useState('')
   const [page, setPage] = useState(1)
-
-  const shown = useMemo(() => {
-    const q = ticketQ.trim().toLowerCase()
-    const creator = creatorQ.trim().toLowerCase()
-    return rows.filter((r) => {
-      if (statusQ && r.conclusion !== statusQ) return false
-      if (creator && !(r.test_submitter || '').toLowerCase().includes(creator)) return false
-      if (!q) return true
-      const tickets = [
-        r.test_ticket_no || '',
-        r.prod_ticket_no || '',
-        ...(r.test_tickets || []).map((t) => t.ticket_no || ''),
-        ...(r.prod_tickets || []).map((t) => t.ticket_no || ''),
-      ]
-      return tickets.some((no) => no.toLowerCase().includes(q))
-    })
-  }, [rows, ticketQ, statusQ, creatorQ])
-
-  function load() {
-    setLoading(true)
-    api.get('/tickets/ddl-release-check', { silent: true })
-      .then(({ data }) => setRows(data?.data || []))
-      .catch(() => setRows([]))
-      .finally(() => setLoading(false))
+  const request = React.useRef(0)
+  async function load() {
+    const id = ++request.current
+    setBusy(true)
+    try {
+      const res = await api.get('/tickets/ddl-release-check', { silent: true })
+      if (id !== request.current) return
+      setResult(res.data)
+      setError(false)
+    } catch {
+      if (id === request.current) setError(true)
+    } finally {
+      if (id === request.current) setBusy(false)
+    }
   }
-
-  useEffect(() => { load() }, [])
-
+  useReloadOnTabActive('/ops/ddl-release' + location.search, load)
+  const rows = useMemo(
+    () =>
+      (result?.data || []).map((row) => ({
+        ...row,
+        ...summarize(row.sql_snippet),
+        state: statusOf(row),
+      })),
+    [result],
+  )
+  const detail = rows.find((r) => r.test_ticket_id === selected)
+  const services = result?.audit || rows.some((r) => r.require_service)
+  const change = (key: keyof typeof blank, value?: string) => {
+    set((prev) => ({ ...prev, [key]: value || '' }))
+    setPage(1)
+  }
+  const contains = (s: string | undefined, q: string) => (s || '').toLowerCase().includes(q.trim().toLowerCase())
+  const base = rows.filter((r) => {
+    const date = (r.test_created_at || '').slice(0, 10)
+    return (
+      [...r.test_tickets, ...(r.prod_tickets || [])].some((t) => contains(t.ticket_no, query.ticket)) &&
+      contains(r.release_version, query.version) &&
+      contains(r.test_submitter, query.creator) &&
+      contains([r.test_db, ...(r.databases || []).map((t) => t.db_name)].join(' '), query.db) &&
+      contains(r.sql_snippet, query.text) &&
+      (!services || !query.service || r.service_names?.includes(query.service)) &&
+      (!query.start || date >= query.start) &&
+      (!query.end || date <= query.end)
+    )
+  })
+  const shown = base.filter((r) => !query.status || r.state === query.status)
+  const counts = new Map<string, number>()
+  for (const r of base) counts.set(r.state, (counts.get(r.state) || 0) + 1)
+  const filters = {
+    version: '发布版本',
+    ticket: '测试 / 生产工单号',
+    db: '数据库',
+    text: '表名 / SQL',
+    creator: '测试提交人',
+  }
   return (
-    <div className="ops-page ddl-release-check" style={{ overflowX: 'hidden' }}>
-      <style>{`
-        .ddl-release-check .ant-table-wrapper,
-        .ddl-release-check .ant-table-content,
-        .ddl-release-check .ant-table-body {
-          overflow-x: hidden !important;
-        }
-        .ddl-release-check table {
-          table-layout: fixed;
-          width: 100%;
-        }
-        .ddl-release-check .ant-table-cell {
-          white-space: normal;
-          text-overflow: clip;
-          vertical-align: middle;
-        }
-      `}</style>
-      <div style={{ display: 'flex', alignItems: 'center', marginBottom: 12, gap: 8, flexWrap: 'wrap' }}>
-        <Input
-          allowClear
-          placeholder="工单号"
-          style={{ width: 180 }}
-          value={ticketQ}
-          onChange={(e) => {
-            setTicketQ(e.target.value)
+    <div className="ops-page ddl-board">
+      <Space wrap>
+        {Object.entries(filters).map(([key, title]) => (
+          <Input
+            key={key}
+            allowClear
+            placeholder={title}
+            value={query[key]}
+            onChange={(e) => change(key as keyof typeof blank, e.target.value)}
+          />
+        ))}
+        {services && (
+          <Select
+            allowClear
+            showSearch
+            placeholder="关联服务"
+            style={{ width: 175 }}
+            value={query.service || undefined}
+            onChange={(v) => change('service', v)}
+            options={[...new Set(rows.flatMap((r) => r.service_names || []))].sort().map((value) => ({ value }))}
+          />
+        )}
+        <span>测试提交日期</span>
+        {(['start', 'end'] as const).map((k) => (
+          <Input
+            key={k}
+            type="date"
+            aria-label={k === 'start' ? '开始日期' : '结束日期'}
+            value={query[k]}
+            onChange={(e) => change(k, e.target.value)}
+          />
+        ))}
+        <Button
+          onClick={() => {
+            set(blank)
             setPage(1)
           }}
-        />
-        <Select
-          allowClear
-          placeholder="状态"
-          style={{ width: 160 }}
-          value={statusQ}
-          onChange={(v) => {
-            setStatusQ(v)
-            setPage(1)
-          }}
-          options={STATUSES.map((s) => ({ value: s, label: s }))}
-        />
-        <Input
-          allowClear
-          placeholder="创建者"
-          style={{ width: 160 }}
-          value={creatorQ}
-          onChange={(e) => {
-            setCreatorQ(e.target.value)
-            setPage(1)
-          }}
-        />
-        <Button onClick={load}>刷新</Button>
-        <div style={{ marginLeft: 'auto', color: '#646a73', fontSize: 13 }}>
-          测试已执行的结构变更，对照生产是未提交、未执行还是已执行。这里不拦截发布。
-        </div>
+        >
+          重置
+        </Button>
+        <Button onClick={load} loading={busy}>
+          刷新
+        </Button>
+      </Space>
+      {error && (
+        <Alert type="error" showIcon message={result ? '刷新失败，当前显示上次结果' : '加载失败，请重试'} />
+      )}
+      <div className="ddl-counts">
+        {[['', base.length] as const, ...counts].map(([state, n]) => (
+          <Button
+            key={state}
+            type={query.status === state ? 'primary' : 'default'}
+            onClick={() => change('status', state)}
+          >
+            {state || '全部变更'} · {n}
+          </Button>
+        ))}
+        {query.status && !counts.has(query.status) && (
+          <Button onClick={() => change('status')}>{query.status} · 0 ×</Button>
+        )}
       </div>
+      <Typography.Text type="secondary">
+        从最近 {result?.scanned ?? '—'} 张 DDL 工单（上限 {result?.limit || 1000}
+        ）对照测试已执行变更，同组计一次。只反映执行记录，不校验实时库结构，不改变发布门禁。
+      </Typography.Text>
       <Table
-        tableLayout="fixed"
-        rowKey={(r) => `${r.logical_sha}|${(r.test_tickets && r.test_tickets.length ? r.test_tickets : [{ ticket_id: r.test_ticket_id }]).map((t) => t.ticket_id).join(',')}`}
-        loading={loading}
+        size="middle"
+        rowKey="test_ticket_id"
+        loading={busy}
         dataSource={shown}
-        pagination={{ current: page, pageSize: 20, onChange: (p) => setPage(p) }}
+        scroll={{ x: 1460 }}
+        tableLayout="fixed"
+        locale={{ emptyText: error ? '数据不可用' : '当前范围没有匹配的测试变更' }}
+        pagination={{
+          current: Math.min(page, Math.max(1, Math.ceil(shown.length / 20))),
+          pageSize: 20,
+          showSizeChanger: false,
+          onChange: setPage,
+        }}
         columns={[
-          { title: '状态', dataIndex: 'conclusion', width: '11%', render: (v: string) => <Tag color={color[v] || 'blue'}>{v}</Tag> },
           {
-            title: '测试工单', width: '13%',
-            render: (_: unknown, r: Row) => {
-              const tickets = (r.test_tickets && r.test_tickets.length)
-                ? r.test_tickets
-                : (r.test_ticket_no ? [{ ticket_no: r.test_ticket_no, ticket_id: r.test_ticket_id || '' }] : [])
-              return <ProdTickets title="测试工单" tickets={tickets} onOpen={(id) => navigate('/ops/tickets/' + id)} />
-            },
+            title: '上线状态',
+            width: 130,
+            fixed: 'left',
+            render: (_, r) => <Tag color={tone(r.state)}>{r.state}</Tag>,
           },
+          ...(result?.audit ? [{ title: '租户', dataIndex: 'tenant', width: 130, ellipsis: true }] : []),
+          ...(services
+            ? [
+                {
+                  title: '关联服务',
+                  width: 150,
+                  ellipsis: true,
+                  render: (_, r: Release) => r.service_names?.join('、') || '—',
+                },
+              ]
+            : []),
+          { title: '发布版本', width: 130, ellipsis: true, render: (_, r) => r.release_version || '—' },
+          { title: '测试库', dataIndex: 'test_db', width: 150, ellipsis: true },
+          { title: '首条变更对象', dataIndex: 'object', width: 170, ellipsis: true },
+          { title: '变更摘要', dataIndex: 'summary', ellipsis: true, width: 220 },
+          { title: '测试工单', width: 184, render: (_, r) => <Tickets items={r.test_tickets} /> },
+          { title: '生产工单', width: 184, render: (_, r) => <Tickets items={r.prod_tickets} /> },
+          { title: '生产覆盖', width: 110, render: (_, r) => coverage(r) },
+          { title: '测试提交人', dataIndex: 'test_submitter', width: 120, ellipsis: true },
+          { title: '测试提交时间', dataIndex: 'test_created_at', width: 190, ellipsis: true },
           {
-            title: '生产工单', width: '12%',
-            render: (_: unknown, r: Row) => {
-              const tickets = (r.prod_tickets && r.prod_tickets.length)
-                ? r.prod_tickets
-                : (r.prod_ticket_no ? [{ ticket_no: r.prod_ticket_no, ticket_id: r.prod_ticket_id || '' }] : [])
-              return <ProdTickets title="生产工单" tickets={tickets} onOpen={(id) => navigate('/ops/tickets/' + id)} />
-            },
-          },
-          {
-            title: '服务', width: '8%',
-            render: (_: unknown, r: Row) => <OverflowText title="服务" text={(r.service_names || []).join('、')} />,
-          },
-          {
-            title: '生产实例', width: '14%',
-            render: (_: unknown, r: Row) => <OverflowList title="生产实例" items={r.prod_instances || []} />,
-          },
-          {
-            title: '已落地/范围', width: '10%',
-            render: (_: unknown, r: Row) => (r.conclusion === '历史已执行' ? '历史' : `${r.prod_done}/${r.prod_scope}`),
-          },
-          {
-            title: '生产库', width: '16%',
-            render: (_: unknown, r: Row) => {
-              const historical = r.conclusion === '历史已执行'
-              const items = (r.databases || []).map((db) => {
-                const name = db.instance_name || ''
-                const base = `${name}/${db.db_name}`
-                if (historical || db.historical || db.landed) return base
-                return `${base} 未落地`
-              })
-              return (
-                <OverflowList
-                  title="生产库"
-                  items={items}
-                  note={historical ? (r.history_note || '无逐库落地记录') : ''}
-                />
-              )
-            },
-          },
-          {
-            title: '逻辑 SHA', dataIndex: 'logical_sha', width: '10%',
-            render: (v: string) => <OverflowText title="逻辑 SHA" text={v || ''} />,
-          },
-          {
-            title: '语句', dataIndex: 'sql_snippet', width: '9%',
-            render: (v: string) => <OverflowText title="语句" text={v || ''} />,
-          },
-          {
-            title: '创建者', dataIndex: 'test_submitter', width: '8%',
-            render: (v: string) => v || '—',
-          },
-          {
-            title: '创建时间', dataIndex: 'test_created_at', width: '11%',
-            render: (v: string) => v || '—',
+            title: '操作',
+            width: 82,
+            fixed: 'right',
+            render: (_, r) => (
+              <Button type="link" onClick={() => select(r.test_ticket_id)}>
+                详情
+              </Button>
+            ),
           },
         ]}
       />
+      <Drawer title="DDL 变更详情" width={760} open={!!detail} onClose={() => select('')}>
+        {detail && (
+          <div className="ddl-info">
+            <div>
+              <Tag color={tone(detail.state)}>{detail.state}</Tag>
+              {detail.engine} · {detail.test_db} · {detail.object}
+            </div>
+            <div>
+              发布意图　{detail.intent || '正常'}　发布版本　{detail.release_version || '未关联'}
+            </div>
+            <div>
+              匹配方式　{detail.method} ·{' '}
+              {detail.mapping?.length
+                ? '按已配置的生产库映射'
+                : detail.prod_tickets?.length
+                  ? '按同名库及生产工单目标估算'
+                  : '按同名库估算'}
+            </div>
+            {detail.review && (
+              <Alert
+                type="warning"
+                message="存在多条候选、SQL 差异或失效目标，请核对工单和映射后再判断上线情况。"
+              />
+            )}
+            <div>关联服务　{detail.service_names?.join('、') || '—'}</div>
+            <div>
+              测试工单　
+              <Tickets full items={detail.test_tickets} />
+            </div>
+            <div>
+              生产工单　
+              <Tickets full items={detail.prod_tickets} />
+            </div>
+            {result && !error && (
+              <ReleaseActions
+                key={detail.test_ticket_id}
+                row={detail}
+                manage={result.manage}
+                targets={result.targets || []}
+                reload={load}
+              />
+            )}
+            <strong>生产覆盖　{coverage(detail)}</strong>
+            {!detail.prod_scope && (
+              <Alert type="warning" message="尚未识别生产目标，请核对生产库映射、实例及元数据。" />
+            )}
+            {detail.conclusion === '历史已执行' && <Alert message="历史工单已执行，缺少逐库记录。" />}
+            <Table
+              size="small"
+              rowKey={(r) => r.instance_id + '/' + r.db_name}
+              dataSource={detail.databases || []}
+              pagination={{ pageSize: 8 }}
+              columns={[
+                { title: '生产实例', dataIndex: 'instance_name' },
+                { title: '生产库', dataIndex: 'db_name' },
+                {
+                  title: '执行记录',
+                  render: (_, r) => (r.historical ? '历史记录' : r.landed ? '成功' : r.blocked || '未确认成功'),
+                },
+                {
+                  title: '操作',
+                  render: (_, db) =>
+                    ddlAllowed && !error && canPrepare(detail, db) ? (
+                      <Button
+                        type="link"
+                        onClick={() =>
+                          navigate(
+                            '/ops/ddl?' +
+                              new URLSearchParams({
+                                source: detail.test_ticket_id,
+                                instance: db.instance_id,
+                                db: db.db_name,
+                              }),
+                          )
+                        }
+                      >
+                        {detail.prod_tickets?.length ? '补充工单' : '创建生产工单'}
+                      </Button>
+                    ) : (
+                      '—'
+                    ),
+                },
+              ]}
+            />
+            <Typography.Text copyable={{ text: detail.logical_sha }}>
+              逻辑 SHA　{detail.logical_sha}
+            </Typography.Text>
+            <strong>测试 SQL</strong>
+            <pre>{detail.sql_snippet}</pre>
+            <ReleaseVersions key={detail.test_ticket_id} row={detail} />
+          </div>
+        )}
+      </Drawer>
     </div>
   )
 }

@@ -66,6 +66,17 @@ func (d *DB) CreateIssue(it *Issue) error {
 		if _, err := d.txExec(tx, `UPDATE tbl_issues SET tenant_id=?, biz_service_id=? WHERE id=?`, it.TenantID, strings.TrimSpace(it.BizServiceID), it.ID); err != nil {
 			return err
 		}
+		if it.IssueType == IssueTypeDDL && it.ReleaseSource != "" {
+			if err := guardReleaseCreate(tx, it); err != nil {
+				return err
+			}
+			if err := d.addDDLEvent(tx, DDLEvent{Kind: "create", TenantID: it.TenantID, TestID: it.ReleaseSource, ProdID: it.ID, Value: it.TicketNo, Actor: it.Submitter, Reason: "从测试变更创建生产工单"}); err != nil {
+				return err
+			}
+		}
+		if err := d.snapshotDDLService(tx, it); err != nil {
+			return err
+		}
 		return d.insertInitialSQLVersionTx(tx, it)
 	})
 }

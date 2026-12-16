@@ -63,6 +63,8 @@ type ticketCheckReq struct {
 }
 
 type ticketSubmitReq struct {
+	ReleaseSource     string            `json:"release_source"`
+	ReleaseChanged    bool              `json:"release_changed"`
 	InstanceID        string            `json:"instance_id"`
 	Domain            string            `json:"domain"`
 	DBName            string            `json:"db_name"`
@@ -1119,7 +1121,17 @@ func (h *TicketHandler) Submit(c *gin.Context) {
 		issue.VersionLogicalSHA = ticketver.LogicalSHA(issue.IssueType, issue.SQLContent, issue.NeedRollback)
 		issue.VersionTargetSnap = ticketver.CanonicalTarget(issue.InstanceID, issue.Domain, issue.DatabaseID, issue.DBName, issue.NeedRollback)
 	}
+	if req.ReleaseSource != "" {
+		if !h.validateReleaseSource(c, issue, req.ReleaseSource, req.ReleaseChanged) {
+			return
+		}
+		issue.ReleaseSource = req.ReleaseSource
+	}
 	if err := h.Store.CreateIssue(issue); err != nil {
+		if errors.Is(err, store.ErrDuplicateRelease) {
+			c.JSON(http.StatusConflict, gin.H{"message": err.Error()})
+			return
+		}
 		c.JSON(http.StatusInternalServerError, gin.H{"message": err.Error()})
 		return
 	}

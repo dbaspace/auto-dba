@@ -274,6 +274,9 @@ JOIN pg_class cl ON c.conrelid = cl.oid
 JOIN pg_namespace n ON cl.relnamespace = n.oid
 WHERE n.nspname = $1
 	AND cl.relname = $2
+	-- PG18+ also records column NOT NULL in pg_constraint. attnotnull
+	-- already covers it except for NOT VALID and NO INHERIT semantics.
+	AND (c.contype <> 'n' OR NOT c.convalidated OR c.connoinherit)
 ORDER BY
 	CASE c.contype
 		WHEN 'p' THEN 1

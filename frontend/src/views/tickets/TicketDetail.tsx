@@ -1751,6 +1751,9 @@ export default function TicketDetail() {
         <button type="button" className="back-link" onClick={backToTicketList}>
           ← 返回工单列表
         </button>
+        {item?.issue_type === 'ddl' && (
+          <Button type="link" onClick={() => navigate('/ops/ddl-release?ticket=' + encodeURIComponent(item.ticket_no))}>查看关联版本</Button>
+        )}
       </div>
       {!item && loading ? (
         <div style={{ padding: '48px 0', textAlign: 'center' }}>

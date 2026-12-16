@@ -67,6 +67,15 @@ const FLYOUT_CLOSE_MS = 400
 /** 悬停切换/打开延迟，掠过邻项不误切 */
 const FLYOUT_SWITCH_MS = 250
 
+// 版本页沿用工单列表权限；已配置独立菜单时保留管理员的布局。
+function withReleaseMenu(nodes: MenuNode[]): MenuNode[] {
+  if (collectPaths(nodes).includes('/ops/ddl-release')) return nodes
+  return nodes.flatMap((node) => {
+    if (node.path === '/ops/tickets') return [node, { id: 'ddl-release', title: 'DDL 版本管理', path: '/ops/ddl-release', icon: 'list' }]
+    return [node.children ? { ...node, children: withReleaseMenu(node.children) } : node]
+  })
+}
+
 function topLevelMenus(nodes: MenuNode[] | undefined): MenuNode[] {
   return (nodes || []).filter((n) => n.title)
 }
@@ -102,7 +111,8 @@ export default function AppLayout() {
   const dispatch = useAppDispatch()
   const user = useAppSelector((s) => s.auth.user)
   const tenantId = String((user as { current_tenant?: { id?: string } })?.current_tenant?.id || '')
-  const menus = useAppSelector((s) => s.auth.menus)
+  const authMenus = useAppSelector((s) => s.auth.menus)
+  const menus = useMemo(() => withReleaseMenu(authMenus || []), [authMenus])
   const tabs = useAppSelector((s) => s.tabs.tabs)
   const activeKey = useAppSelector((s) => s.tabs.activeKey)
   const activeTab = useMemo(() => tabs.find((t) => t.key === activeKey), [tabs, activeKey])
