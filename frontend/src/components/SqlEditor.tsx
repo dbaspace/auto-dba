@@ -1,4 +1,4 @@
-import React, { forwardRef, useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import React, { forwardRef, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { highlightSql } from '../utils/highlightSql'
 import './SqlEditor.css'
 
@@ -160,7 +160,8 @@ const SqlEditor = forwardRef<HTMLTextAreaElement, SqlEditorProps>(function SqlEd
 
   const onPaste = (e: React.ClipboardEvent<HTMLTextAreaElement>) => {
     if (disabled) return
-    const text = e.clipboardData.getData('text/plain')
+    // textarea 的选区按 LF 计数，粘贴 CRLF 时光标也必须使用相同的长度。
+    const text = e.clipboardData.getData('text/plain').replace(/\r\n?/g, '\n')
     if (!text) return
     const ta = e.currentTarget
     const { selectionStart: s, selectionEnd: t } = ta
@@ -170,13 +171,23 @@ const SqlEditor = forwardRef<HTMLTextAreaElement, SqlEditorProps>(function SqlEd
     placeCursor(s + text.length)
   }
 
-  const syncScroll = () => {
+  const syncScroll = useCallback(() => {
     const ta = localRef.current
     const pre = preRef.current
     if (!ta || !pre) return
     pre.scrollTop = ta.scrollTop
     pre.scrollLeft = ta.scrollLeft
-  }
+  }, [])
+
+  // 更新高亮或重新显示编辑器时，两层的滚动范围可能变化但不触发输入框滚动。
+  useLayoutEffect(syncScroll, [syncScroll, text, syncKey])
+  useLayoutEffect(() => {
+    const ta = localRef.current
+    if (!ta) return
+    const observer = new ResizeObserver(syncScroll)
+    observer.observe(ta)
+    return () => observer.disconnect()
+  }, [syncScroll])
 
   return (
     <div
@@ -186,6 +197,7 @@ const SqlEditor = forwardRef<HTMLTextAreaElement, SqlEditorProps>(function SqlEd
       <pre
         ref={preRef}
         className="sql-hl-pre"
+        data-final-line={/[\r\n]$/.test(text) || undefined}
         aria-hidden
         dangerouslySetInnerHTML={{ __html: html || '&nbsp;' }}
       />

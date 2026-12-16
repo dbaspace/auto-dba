@@ -34,7 +34,13 @@
   height: 100%;
   font-family: Menlo, Consolas, Monaco, monospace;
   font-size: 13px;
-  line-height: 1.6;
+  line-height: 21px;
+  font-weight: 400;
+  font-style: normal;
+  font-variant-ligatures: none;
+  letter-spacing: normal;
+  word-spacing: normal;
+  word-break: normal;
   white-space: pre-wrap;
   word-wrap: break-word;
   overflow-wrap: break-word;
@@ -52,6 +58,11 @@
   color: var(--app-text, #1f2937);
   background: transparent;
   z-index: 0;
+}
+
+/* pre 末尾的换行不会产生下一行，只在显示层补齐 textarea 的空行。 */
+.sql-hl-pre[data-final-line]::after {
+  content: '\200b';
 }
 
 .sql-hl-input {
@@ -101,4 +112,11 @@
 
 .sql-id {
   color: #6e40c9;
+}
+
+/* 高亮只改变颜色，避免字体切换改变换行位置。 */
+.sql-hl-pre .sql-kw,
+.sql-hl-pre .sql-cmt {
+  font-weight: inherit;
+  font-style: inherit;
 }
