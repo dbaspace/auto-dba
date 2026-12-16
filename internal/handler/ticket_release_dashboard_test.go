@@ -4,6 +4,7 @@ import (
 	"auto-dba/internal/middleware"
 	"auto-dba/internal/store"
 	"auto-dba/internal/ticketenv"
+	"auto-dba/internal/ticketexec"
 	"auto-dba/internal/ticketver"
 	"encoding/json"
 	"github.com/gin-gonic/gin"
@@ -100,7 +101,7 @@ func TestBoardPostgres(t *testing.T) {
 	test, prod := makeIssue("test", "test_orders"), makeIssue("prod", "orders")
 	must(db.InsertDBRevision(prod, prod.InstanceID, prod.DatabaseID, prod.DBName, prod.VersionLogicalSHA))
 	h := TicketHandler{Store: db}
-	value := ""
+	value, basis := "", ""
 	request := func(role, kind string, want int) releaseRow {
 		t.Helper()
 		w := httptest.NewRecorder()
@@ -108,7 +109,7 @@ func TestBoardPostgres(t *testing.T) {
 		c.Set(middleware.CtxTenantID, ten.ID)
 		c.Set(middleware.CtxUsername, "u")
 		c.Set(middleware.CtxRole, role)
-		raw, _ := json.Marshal(gin.H{"test": test.ID, "prod": prod.TicketNo, "kind": kind, "value": value, "targets": []string{prod.DatabaseID}, "reason": "test"})
+		raw, _ := json.Marshal(gin.H{"basis": basis, "test": test.ID, "prod": prod.TicketNo, "kind": kind, "value": value, "targets": []string{prod.DatabaseID}, "reason": "test"})
 		c.Request = httptest.NewRequest("POST", "/", strings.NewReader(string(raw)))
 		c.Request.Header.Set("Content-Type", "application/json")
 		if kind == "" {
@@ -129,12 +130,33 @@ func TestBoardPostgres(t *testing.T) {
 		if len(res.Data) != 1 {
 			t.Fatalf("expected one change: %s", w.Body)
 		}
+		basis = res.Data[0].Basis
 		return res.Data[0]
 	}
 	if r := request("admin", "", 200); r.ProdScope != 0 || len(r.ProdTickets) != 0 {
 		t.Fatal(r)
 	}
+	// Reproduce the reported case with no registered production target.
+	_, err = db.Exec("UPDATE tbl_issues SET db_name=?,current_version_no=1 WHERE id=?", test.DBName, prod.ID)
+	must(err)
+	if r := request("admin", "", 200); r.Auto != "生产已执行" || r.ProdScope != 0 || len(r.ProdTickets) != 1 {
+		t.Fatal(r)
+	}
+	value = "已上线"
+	request("admin", "status_override", 200)
+	if r := request("admin", "", 200); r.Override != "已上线" || r.ProdScope != 0 || r.ProdDone != 0 {
+		t.Fatal(r)
+	}
+	request("admin", "status_reset", 200)
+	if r := request("admin", "", 200); r.Override != "" || r.Auto != "生产已执行" {
+		t.Fatal(r)
+	}
+	_, err = db.Exec("UPDATE tbl_issues SET db_name=?,current_version_no=? WHERE id=?", prod.DBName, prod.CurrentVersionNo, prod.ID)
+	must(err)
 	request("member", "map", 403)
+	if menu, err := db.GetMenu("m-act-ddl-release-correct"); err != nil || menu == nil || menu.URN != store.URNReleaseCorrect {
+		t.Fatal(menu, err)
+	}
 	request("admin", "map", 200)
 	if r := request("admin", "", 200); r.ProdDone != 1 || len(r.ProdTickets) != 1 {
 		t.Fatal(r)
@@ -144,10 +166,29 @@ func TestBoardPostgres(t *testing.T) {
 		t.Fatal(r)
 	}
 	request("admin", "link", 200)
-	if r := request("admin", "", 200); r.ProdDone != 1 || r.Method != "明确关联" || len(r.Events) != 3 {
+	if r := request("admin", "", 200); r.ProdDone != 1 || r.Method != "明确关联" || len(r.Events) != 5 {
 		t.Fatal(r)
 	}
 
+	must(h.persistExec(prod, &ticketexec.Result{Success: true}))
+	if r := request("admin", "", 200); r.Snapshot == nil || r.Snapshot.Done != 1 || r.Snapshot.Value != "已上线" {
+		t.Fatal(r)
+	}
+	value = "无效状态"
+	request("admin", "status_override", 400)
+	value = "未上线"
+	request("member", "status_override", 403)
+	request("admin", "status_override", 200)
+	request("admin", "status_override", 409)
+	if r := request("admin", "", 200); r.Override != "未上线" || r.Auto != "已上线" || r.CanCreate || r.ProdDone != 1 || r.Events[len(r.Events)-1].Previous != "已上线" {
+		t.Fatal(r)
+	}
+	request("admin", "status_reset", 200)
+	if r := request("admin", "", 200); r.Override != "" || r.Auto != "已上线" {
+		t.Fatal(r)
+	}
+	basis = "stale"
+	request("admin", "status_override", 409)
 	value = "v2.1"
 	request("admin", "version", 200)
 	value = "暂缓"
@@ -193,5 +234,98 @@ func TestBoardPostgres(t *testing.T) {
 	check(false)
 	if r := request("admin", "", 200); r.ProdDone != 1 || r.ProdScope != 2 || len(r.ProdTickets) != 2 || r.Intent != "" {
 		t.Fatal(r)
+	}
+
+	// A shared instance can belong to another tenant. Only the registered database owner is visible.
+	_, err = db.Exec("UPDATE tbl_instances SET tenant_id=? WHERE id=?", ten.ID+"-shared", prod.InstanceID)
+	must(err)
+	defer db.Exec("UPDATE tbl_instances SET tenant_id=? WHERE id=?", ten.ID, prod.InstanceID)
+	if r := request("admin", "", 200); r.ProdScope != 2 || r.ProdDone != 1 || r.Databases[0].Env != "prod"+key {
+		t.Fatal(r)
+	}
+	value = "已上线"
+	request("admin", "status_override", 200)
+	if r := request("admin", "", 200); r.Override != "已上线" || r.ProdDone != 1 {
+		t.Fatal(r)
+	}
+	_, err = db.Exec("UPDATE tbl_issues SET status='failed' WHERE id=?", next.ID)
+	must(err)
+	if r := request("admin", "", 200); r.Override != "" || !r.Review || r.Auto != "待核实" {
+		t.Fatal(r)
+	}
+}
+
+func TestReleaseDashboardUnknownScope(t *testing.T) {
+	r := releaseRow{ProdTickets: []prodTicket{{Status: "executed"}}}
+	if r.automaticStatus() != "生产已执行" {
+		t.Fatal(r)
+	}
+	r.Review = true
+	if r.automaticStatus() != "待核实" {
+		t.Fatal(r)
+	}
+	s := releaseSide{engine: "postgres", issue: store.ReleaseDDL{TenantID: "a", DBName: " db_scheduler "}}
+	db := releaseTarget{ID: "1", Engine: s.engine, Tenant: "a", DB: "DB_scheduler", Instance: "p"}
+	other := db
+	other.Tenant = "b"
+	other.Instance = "other"
+	b := newBoardIndex(nil, []releaseTarget{db, other, db}, nil)
+	if scope, problem := b.scope(s, nil); len(scope) != 1 || problem != "" {
+		t.Fatal(scope, problem)
+	}
+	db.DB = "db_scheduler"
+	b.targets = append(b.targets, db)
+	if scope, problem := b.scope(s, nil); len(scope) != 0 || problem == "" {
+		t.Fatal(scope, problem)
+	}
+}
+
+func TestReleaseDashboardShardsAndExpansion(t *testing.T) {
+	test := releaseSideOf(ticketenv.CodeTest, "test", "ALTER TABLE orders ADD COLUMN x int", "1", "u", "", "db_order_000", "")
+	test.issue.TenantID = "a"
+	test.issue.NeedRollback = `{"shard_db":true,"shard_db_prefix":"db_order_"}`
+	p := test
+	p.group = ticketenv.CodeProd
+	p.issue.ID = "p"
+	p.issue.DBName = "db_order_001"
+	p.issue.InstanceID = "inst1"
+	q := p
+	q.issue.ID = "q"
+	q.issue.InstanceID = "inst2"
+	rows := []releaseSide{test, p, q}
+	first := releaseTarget{Tenant: "a", Engine: test.engine, Instance: "inst1", DB: "db_order_000", ID: "1"}
+	second := first
+	second.Instance = "inst2"
+	second.ID = "2"
+	second.DB = "DB_ORDER_003"
+	b := newBoardIndex(rows, []releaseTarget{first, second}, nil)
+	groups := b.groups(rows)
+	if len(groups) != 1 || len(groups[0].prods) != 2 || groups[0].review {
+		t.Fatal(groups)
+	}
+	if scope, problem := b.scope(test, groups[0].prods); problem != "" || len(scope) != 2 {
+		t.Fatal(scope, problem)
+	}
+	test.issue.NeedRollback = `{"shard_db":true}`
+	if scope, problem := b.scope(test, nil); problem == "" || len(scope) > 0 {
+		t.Fatal(scope, problem)
+	}
+	r := releaseRow{TestTicketID: "test", ProdScope: 1, ProdDone: 1, ProdTickets: []prodTicket{{Status: "executed"}}, Databases: []releaseDB{{InstanceID: "inst1", DBName: "db_order_000", Landed: true}}}
+	r.resolveStatus(groups[0])
+	e := store.DDLEvent{TestID: "test", Kind: "scope_snapshot", Done: 1, Value: r.Auto}
+	r.annotateEvent(&e)
+	e.Basis = r.snapshotKey
+	r.Events = []store.DDLEvent{e}
+	r.ProdScope = 2
+	r.Databases = append(r.Databases, releaseDB{InstanceID: "inst2", DBName: "db_order_003"})
+	r.resolveStatus(groups[0])
+	if r.Auto != "已上线" || r.ProdDone != 1 || len(r.NewTargets) != 1 {
+		t.Fatal(r)
+	}
+	r.Databases[0].Landed = false
+	r.ProdDone = 0
+	r.resolveStatus(groups[0])
+	if r.Auto == "已上线" {
+		t.Fatal("lost evidence must not count")
 	}
 }

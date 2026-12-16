@@ -6,13 +6,14 @@ import { useReloadOnTabActive } from '../../hooks/useReloadOnTabActive'
 import ReleaseVersions from './ReleaseVersions'
 import { useAppSelector } from '../../store'
 import { collectPaths, pathAllowed } from '../../constants/routes'
-import ReleaseActions from './ReleaseActions'
+import ReleaseActions, { StatusCorrection } from './ReleaseActions'
 import { canPrepare, ProductionDB, coverage, labels, Release, statusOf, summarize, TicketRef } from './ddlRelease'
 import './DdlReleaseCheck.css'
 
 const tone = (s: string) =>
   ({
     已上线: 'green',
+    生产已执行: 'cyan',
     执行失败: 'red',
     部分执行: 'orange',
     待核实: 'orange',
@@ -45,6 +46,7 @@ function Tickets({ items, full = false }: { items?: TicketRef[]; full?: boolean 
 
 type Response = {
   manage: boolean
+  correct: boolean
   targets?: ProductionDB[]
   user: string
   data: Release[]
@@ -72,6 +74,8 @@ export default function DdlReleaseCheck() {
   const [result, setResult] = useState<Response>()
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState(false)
+  const [batch, setBatch] = useState<Release[]>()
+  const [editing, edit] = useState<{ row: Release; initial: string }>()
   const [selected, select] = useState('')
   const [page, setPage] = useState(1)
   const request = React.useRef(0)
@@ -99,6 +103,7 @@ export default function DdlReleaseCheck() {
       })),
     [result],
   )
+  const canCorrect = result?.correct && !error && !busy
   const detail = rows.find((r) => r.test_ticket_id === selected)
   const services = result?.audit || rows.some((r) => r.require_service)
   const change = (key: keyof typeof blank, value?: string) => {
@@ -120,6 +125,7 @@ export default function DdlReleaseCheck() {
     )
   })
   const shown = base.filter((r) => !query.status || r.state === query.status)
+  const pending = shown.filter((r) => !r.override && ['待核实', '生产已执行', '历史已执行'].includes(r.state))
   const counts = new Map<string, number>()
   for (const r of base) counts.set(r.state, (counts.get(r.state) || 0) + 1)
   const filters = {
@@ -173,10 +179,14 @@ export default function DdlReleaseCheck() {
         <Button onClick={load} loading={busy}>
           刷新
         </Button>
+        {canCorrect && pending.length > 0 && (
+          <Button onClick={() => setBatch(pending)}>批量核查 · {pending.length}</Button>
+        )}
       </Space>
-      {error && (
-        <Alert type="error" showIcon message={result ? '刷新失败，当前显示上次结果' : '加载失败，请重试'} />
+      {batch && result?.correct && !error && (
+        <StatusCorrection rows={batch} initial="" close={() => setBatch(undefined)} reload={load} />
       )}
+      {error && <Alert type="error" showIcon message={result ? '刷新失败，当前显示上次结果' : '加载失败，请重试'} />}
       <div className="ddl-counts">
         {[['', base.length] as const, ...counts].map(([state, n]) => (
           <Button
@@ -212,9 +222,14 @@ export default function DdlReleaseCheck() {
         columns={[
           {
             title: '上线状态',
-            width: 130,
+            width: 155,
             fixed: 'left',
-            render: (_, r) => <Tag color={tone(r.state)}>{r.state}</Tag>,
+            render: (_, r) => (
+              <Tag title={r.reasons?.join('；')} color={tone(r.state)}>
+                {r.state}
+                {r.override ? ' · 人工' : ''}
+              </Tag>
+            ),
           },
           ...(result?.audit ? [{ title: '租户', dataIndex: 'tenant', width: 130, ellipsis: true }] : []),
           ...(services
@@ -233,21 +248,40 @@ export default function DdlReleaseCheck() {
           { title: '变更摘要', dataIndex: 'summary', ellipsis: true, width: 220 },
           { title: '测试工单', width: 184, render: (_, r) => <Tickets items={r.test_tickets} /> },
           { title: '生产工单', width: 184, render: (_, r) => <Tickets items={r.prod_tickets} /> },
-          { title: '生产覆盖', width: 110, render: (_, r) => coverage(r) },
+          {
+            title: '当前生产覆盖',
+            width: 202,
+            render: (_, r) => (
+              <Button type="link" style={{ padding: 0 }} onClick={() => select(r.test_ticket_id)}>
+                {coverage(r)}
+                {r.new_targets?.length ? <Tag color="orange">新增 {r.new_targets.length}</Tag> : null}
+              </Button>
+            ),
+          },
           { title: '测试提交人', dataIndex: 'test_submitter', width: 120, ellipsis: true },
           { title: '测试提交时间', dataIndex: 'test_created_at', width: 190, ellipsis: true },
           {
             title: '操作',
-            width: 82,
+            width: canCorrect ? 152 : 82,
             fixed: 'right',
             render: (_, r) => (
-              <Button type="link" onClick={() => select(r.test_ticket_id)}>
-                详情
-              </Button>
+              <Space size={0}>
+                <Button size="small" type="link" onClick={() => select(r.test_ticket_id)}>
+                  详情
+                </Button>
+                {canCorrect && (
+                  <Button size="small" type="link" onClick={() => edit({ row: r, initial: '' })}>
+                    修正状态
+                  </Button>
+                )}
+              </Space>
             ),
           },
         ]}
       />
+      {editing && result?.correct && !error && (
+        <StatusCorrection rows={[editing.row]} initial={editing.initial} close={() => edit(undefined)} reload={load} />
+      )}
       <Drawer title="DDL 变更详情" width={760} open={!!detail} onClose={() => select('')}>
         {detail && (
           <div className="ddl-info">
@@ -262,16 +296,43 @@ export default function DdlReleaseCheck() {
               匹配方式　{detail.method} ·{' '}
               {detail.mapping?.length
                 ? '按已配置的生产库映射'
-                : detail.prod_tickets?.length
-                  ? '按同名库及生产工单目标估算'
-                  : '按同名库估算'}
+                : detail.prefix
+                  ? '分库前缀 ' + detail.prefix
+                  : detail.prod_tickets?.length
+                    ? '按同名库及生产工单目标估算'
+                    : '按同名库估算'}
             </div>
-            {detail.review && (
+            {detail.override && (
               <Alert
-                type="warning"
-                message="存在多条候选、SQL 差异或失效目标，请核对工单和映射后再判断上线情况。"
+                type="info"
+                message={'人工确认 · ' + detail.override + '（系统判定 ' + detail.auto_status + '）'}
+                description={detail.events
+                  ?.filter((e) => e.test_id === detail.test_ticket_id && e.kind === 'status_override')
+                  .slice(-1)
+                  .map((e) => [e.actor, e.at, e.reason].join(' · '))
+                  .join('')}
               />
             )}
+            {detail.reasons?.map((reason) => (
+              <Alert key={reason} type={detail.override ? 'info' : 'warning'} message={reason} />
+            ))}
+            <Space wrap>
+              <Button loading={busy} onClick={load}>
+                重新匹配
+              </Button>
+              {canCorrect && (
+                <>
+                  <Button onClick={() => edit({ row: detail, initial: '' })}>修正状态</Button>
+                  {detail.override ? (
+                    <Button onClick={() => edit({ row: detail, initial: '恢复自动判定' })}>恢复自动判定</Button>
+                  ) : (
+                    detail.state !== '已上线' && (
+                      <Button onClick={() => edit({ row: detail, initial: '已上线' })}>确认已上线</Button>
+                    )
+                  )}
+                </>
+              )}
+            </Space>
             <div>关联服务　{detail.service_names?.join('、') || '—'}</div>
             <div>
               测试工单　
@@ -290,51 +351,83 @@ export default function DdlReleaseCheck() {
                 reload={load}
               />
             )}
-            <strong>生产覆盖　{coverage(detail)}</strong>
-            {!detail.prod_scope && (
-              <Alert type="warning" message="尚未识别生产目标，请核对生产库映射、实例及元数据。" />
+            <strong>当前生产覆盖　{coverage(detail)}</strong>
+            {detail.snapshot && (
+              <div>
+                发布时覆盖　{detail.snapshot.done || 0}/{detail.snapshot.scope?.length} · {detail.snapshot.at}
+              </div>
+            )}
+            {!!detail.new_targets?.length && (
+              <Alert
+                type="warning"
+                message="发布后新增目标，请核实是否需要补充变更"
+                description={detail.new_targets.join('、')}
+              />
+            )}
+            {!!detail.other?.length && (
+              <details>
+                <summary>测试及其他非生产环境 · {detail.other.length} 个库（不计入生产覆盖）</summary>
+                {detail.other.map((t) => (
+                  <div key={t.id}>
+                    {t.env || '环境未配置'} / {t.name} / {t.db}
+                  </div>
+                ))}
+              </details>
             )}
             {detail.conclusion === '历史已执行' && <Alert message="历史工单已执行，缺少逐库记录。" />}
-            <Table
-              size="small"
-              rowKey={(r) => r.instance_id + '/' + r.db_name}
-              dataSource={detail.databases || []}
-              pagination={{ pageSize: 8 }}
-              columns={[
-                { title: '生产实例', dataIndex: 'instance_name' },
-                { title: '生产库', dataIndex: 'db_name' },
-                {
-                  title: '执行记录',
-                  render: (_, r) => (r.historical ? '历史记录' : r.landed ? '成功' : r.blocked || '未确认成功'),
-                },
-                {
-                  title: '操作',
-                  render: (_, db) =>
-                    ddlAllowed && !error && canPrepare(detail, db) ? (
-                      <Button
-                        type="link"
-                        onClick={() =>
-                          navigate(
-                            '/ops/ddl?' +
-                              new URLSearchParams({
-                                source: detail.test_ticket_id,
-                                instance: db.instance_id,
-                                db: db.db_name,
-                              }),
-                          )
-                        }
-                      >
-                        {detail.prod_tickets?.length ? '补充工单' : '创建生产工单'}
-                      </Button>
-                    ) : (
-                      '—'
-                    ),
-                },
-              ]}
-            />
-            <Typography.Text copyable={{ text: detail.logical_sha }}>
-              逻辑 SHA　{detail.logical_sha}
-            </Typography.Text>
+            {Array.from(new Set(detail.databases?.map((db) => db.env || '环境未配置'))).map((env) => {
+              const all = detail.databases!.filter((db) => (db.env || '环境未配置') === env)
+              return Array.from(new Set(all.map((db) => db.instance_id))).map((instance) => {
+                const targets = all.filter((db) => db.instance_id === instance)
+                return (
+                  <details open key={env + instance}>
+                    <summary>
+                      {env} / {targets[0].instance_name} · {targets.filter((db) => db.landed).length}/{targets.length}{' '}
+                      个库
+                    </summary>
+                    <Table
+                      size="small"
+                      rowKey={(r) => r.instance_id + '/' + r.db_name}
+                      dataSource={targets}
+                      pagination={{ pageSize: 8 }}
+                      columns={[
+                        { title: '生产实例', dataIndex: 'instance_name' },
+                        { title: '生产库', dataIndex: 'db_name' },
+                        { title: '生产工单', render: (_, db) => <Tickets full items={db.tickets} /> },
+                        {
+                          title: '执行记录',
+                          render: (_, r) => (r.historical ? '历史记录' : r.landed ? '成功' : r.blocked || '未确认成功'),
+                        },
+                        {
+                          title: '操作',
+                          render: (_, db) =>
+                            ddlAllowed && !error && canPrepare(detail, db) ? (
+                              <Button
+                                type="link"
+                                onClick={() =>
+                                  navigate(
+                                    '/ops/ddl?' +
+                                      new URLSearchParams({
+                                        source: detail.test_ticket_id,
+                                        instance: db.instance_id,
+                                        db: db.db_name,
+                                      }),
+                                  )
+                                }
+                              >
+                                {detail.prod_tickets?.length ? '补充工单' : '创建生产工单'}
+                              </Button>
+                            ) : (
+                              '—'
+                            ),
+                        },
+                      ]}
+                    />
+                  </details>
+                )
+              })
+            })}
+            <Typography.Text copyable={{ text: detail.logical_sha }}>逻辑 SHA　{detail.logical_sha}</Typography.Text>
             <strong>测试 SQL</strong>
             <pre>{detail.sql_snippet}</pre>
             <ReleaseVersions key={detail.test_ticket_id} row={detail} />

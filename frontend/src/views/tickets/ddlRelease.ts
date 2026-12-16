@@ -1,5 +1,7 @@
 export type TicketRef = { ticket_id: string; ticket_no: string; status?: string }
 export type Target = {
+  env?: string
+  tickets?: TicketRef[]
   blocked?: string
   instance_id: string
   instance_name: string
@@ -7,8 +9,11 @@ export type Target = {
   landed: boolean
   historical?: boolean
 }
-export type ProductionDB = { id: string; instance: string; name: string; db: string; engine: string }
+export type ProductionDB = { env?: string; id: string; instance: string; name: string; db: string; engine: string }
 export type ChangeEvent = {
+  previous?: string
+  tickets?: string[]
+  scope?: string[]
   services?: Record<string, string>
   kind: string
   at: string
@@ -19,6 +24,14 @@ export type ChangeEvent = {
   targets?: string[]
 }
 export type Release = {
+  snapshot?: ChangeEvent & { done?: number }
+  new_targets?: string[]
+  auto_status?: string
+  override?: string
+  reasons?: string[]
+  other?: ProductionDB[]
+  prefix?: string
+  basis?: string
   can_create?: boolean
   intent?: string
   release_version?: string
@@ -57,6 +70,7 @@ export const labels: Record<string, string> = {
 }
 
 export function statusOf(row: Release) {
+  if (row.override || row.auto_status) return row.override || row.auto_status!
   if (row.review) return '待核实'
   if (row.intent && !row.prod_tickets?.length) return row.intent
   if (row.conclusion === '历史已执行') return row.conclusion
@@ -67,12 +81,18 @@ export function statusOf(row: Release) {
   for (const key of ['running', 'pending', 'approved', 'rejected', 'stopped']) {
     if (statuses.has(key)) return labels[key]
   }
+  if (statuses.has('executed')) return '生产已执行'
   return row.prod_tickets?.length ? '待核实' : '未关联生产单'
 }
 
 export function coverage(row: Release) {
   if (row.conclusion === '历史已执行') return '历史记录'
-  return row.prod_scope ? row.prod_done + '/' + row.prod_scope : '范围未知'
+  const n = new Set(row.databases?.map((d) => d.env).filter(Boolean)).size
+  return row.prod_scope
+    ? row.prod_done + '/' + row.prod_scope + (n ? ' · ' + n + ' 个环境' : '')
+    : row.prod_tickets?.length
+      ? '范围待确认'
+      : '未匹配生产库'
 }
 
 // 仅概括首条语句，无法识别的方言保留原文；不用于判断 SQL 是否等价。
@@ -91,6 +111,7 @@ export function summarize(sql: string) {
 export function canPrepare(r: Release, db: Target) {
   return (
     !!r.can_create &&
+    !r.override &&
     r.test_tickets.length === 1 &&
     !r.review &&
     !r.intent &&

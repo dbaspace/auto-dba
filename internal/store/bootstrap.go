@@ -209,6 +209,9 @@ func (d *DB) seedFast() error {
 				return err
 			}
 			now := time.Now().UTC().Format(time.RFC3339)
+			if err := d.ensureReleaseCorrectionMenu(now); err != nil {
+				return err
+			}
 			if err := d.ensureAlertMenus(now); err != nil {
 				return err
 			}

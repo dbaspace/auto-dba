@@ -20,6 +20,12 @@ func (h *TicketHandler) EnvGroups(c *gin.Context) {
 }
 
 func (h *TicketHandler) knownTicketEnvCodes(c *gin.Context) []string {
+	if h == nil {
+		return nil
+	}
+	return h.tenantEnvCodes(effectiveListTenantID(h.Store, c))
+}
+func (h *TicketHandler) tenantEnvCodes(tid string) []string {
 	if h == nil || h.Store == nil {
 		return nil
 	}
@@ -29,7 +35,6 @@ func (h *TicketHandler) knownTicketEnvCodes(c *gin.Context) []string {
 			codes = append(codes, e.Code)
 		}
 	}
-	tid := effectiveListTenantID(h.Store, c)
 	if rows, err := h.Store.ListAccessDomainsInTenant(tid, "", "", ""); err == nil {
 		for _, r := range rows {
 			codes = append(codes, r.EnvCode)

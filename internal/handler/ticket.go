@@ -3133,6 +3133,11 @@ func (h *TicketHandler) persistExec(it *store.Issue, res *ticketexec.Result) err
 	}
 	if status == store.StatusExecuted && (it.IssueType == store.IssueTypeDDL || it.IssueType == store.IssueTypeDML) {
 		_ = h.Store.MarkVersionLand(it.ID, it.CurrentVersionNo)
+		if it.IssueType == store.IssueTypeDDL && it.TenantID != "" {
+			if err := h.snapshotRelease(it.TenantID, it.ID); err != nil {
+				log.Printf("DDL snapshot %s: %v", it.ID, err)
+			}
+		}
 	}
 	_ = h.Store.ClearIssueProgress(it.ID)
 	it.Status = status

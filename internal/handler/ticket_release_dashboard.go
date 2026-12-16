@@ -20,6 +20,7 @@ func sameDDLText(a, b string) bool {
 }
 
 type releaseTarget struct {
+	Env      string `json:"env"`
 	ID       string `json:"id"`
 	Instance string `json:"instance"`
 	Name     string `json:"name"`
@@ -71,19 +72,26 @@ func newBoardIndex(rows []releaseSide, targets []releaseTarget, events []store.D
 	return b
 }
 
-func targetMatches(t releaseTarget, s releaseSide) bool {
-	if t.Tenant != s.issue.TenantID || t.Engine != s.engine {
-		return false
-	}
+func boardPrefix(s releaseSide) (string, bool) {
 	var extra struct {
 		Shard  bool   `json:"shard_db"`
 		Prefix string `json:"shard_db_prefix"`
 	}
 	_ = json.Unmarshal([]byte(s.issue.NeedRollback), &extra)
-	if extra.Shard && extra.Prefix != "" {
-		return strings.HasPrefix(t.DB, extra.Prefix)
+	if !extra.Shard {
+		return "", false
 	}
-	return t.DB == s.issue.DBName
+	return strings.TrimSpace(extra.Prefix), true
+}
+func targetMatches(t releaseTarget, s releaseSide) bool {
+	if t.Tenant == "" || t.Tenant != s.issue.TenantID || t.Engine != s.engine {
+		return false
+	}
+	name := strings.TrimSpace(t.DB)
+	if prefix, shard := boardPrefix(s); shard {
+		return prefix != "" && strings.HasPrefix(strings.ToLower(name), strings.ToLower(prefix))
+	}
+	return name != "" && strings.EqualFold(name, strings.TrimSpace(s.issue.DBName))
 }
 func coversTarget(s releaseSide, t releaseTarget) bool {
 	if !targetMatches(t, s) {
@@ -96,32 +104,52 @@ func coversTarget(s releaseSide, t releaseTarget) bool {
 	}
 	return false
 }
-func (b *boardIndex) scope(t releaseSide, prods []releaseSide) ([]prodDB, bool) {
-	ids := b.mappings[mapKey(t)]
+func (b *boardIndex) scope(t releaseSide, prods []releaseSide) ([]prodDB, string) {
 	selected := map[string]bool{}
-	for _, id := range ids {
+	for _, id := range b.mappings[mapKey(t)] {
 		selected[id] = true
 	}
+	if prefix, shard := boardPrefix(t); len(selected) == 0 && shard && prefix == "" {
+		return nil, "分库规则不完整，请核对分库前缀"
+	}
 	var out []prodDB
+	seen := map[string]string{}
+	found := 0
 	for _, db := range b.targets {
-		if db.Tenant != t.issue.TenantID || db.Engine != t.engine {
+		if db.Tenant == "" || db.Tenant != t.issue.TenantID || db.Engine != t.engine {
 			continue
 		}
-		include := selected[db.ID]
-		if len(ids) == 0 {
-			include = targetMatches(db, t)
+		if len(selected) > 0 {
+			if !selected[db.ID] {
+				continue
+			}
+			found++
+		} else if !targetMatches(db, t) {
+			linked := false
 			for _, p := range prods {
 				if coversTarget(p, db) {
-					include = true
+					linked = true
 					break
 				}
 			}
+			if !linked {
+				continue
+			}
 		}
-		if include {
-			out = append(out, prodDB{InstanceID: db.Instance, InstName: db.Name, DBName: db.DB})
+		key := landKey(db.Instance, db.DB)
+		if old, ok := seen[key]; ok {
+			if old != db.DB {
+				return nil, "同一实例有多个大小写相近的库，请明确映射"
+			}
+			continue
 		}
+		seen[key] = db.DB
+		out = append(out, prodDB{InstanceID: db.Instance, InstName: db.Name, DBName: db.DB})
 	}
-	return out, len(ids) > 0 && len(out) != len(selected)
+	if found != len(selected) {
+		return out, "生产库映射已失效，请重新选择目标"
+	}
+	return out, ""
 }
 
 func (b *boardIndex) compatible(t, p releaseSide) bool {
@@ -130,7 +158,12 @@ func (b *boardIndex) compatible(t, p releaseSide) bool {
 	}
 	ids := b.mappings[mapKey(t)]
 	if len(ids) == 0 {
-		return t.issue.DBName != "" && t.issue.DBName == p.issue.DBName && releaseTargetKey(t.issue) == releaseTargetKey(p.issue)
+		tp, ts := boardPrefix(t)
+		pp, ps := boardPrefix(p)
+		if ts || ps {
+			return ts && ps && tp != "" && strings.EqualFold(tp, pp) && releaseTargetKey(t.issue) == releaseTargetKey(p.issue)
+		}
+		return t.issue.DBName != "" && strings.EqualFold(strings.TrimSpace(t.issue.DBName), strings.TrimSpace(p.issue.DBName)) && releaseTargetKey(t.issue) == releaseTargetKey(p.issue)
 	}
 	for _, db := range b.targets {
 		if !coversTarget(p, db) {
@@ -145,10 +178,19 @@ func (b *boardIndex) compatible(t, p releaseSide) bool {
 	return false
 }
 
+func boardJoinKey(s releaseSide) string {
+	name := strings.ToLower(strings.TrimSpace(s.issue.DBName))
+	if prefix, shard := boardPrefix(s); shard && prefix != "" {
+		name = ""
+	}
+	return s.issue.TenantID + "\x00" + name + "\x00" + releaseJoinKey(s)
+}
+
 type boardGroup struct {
 	releaseGroup
-	method string
-	review bool
+	method  string
+	review  bool
+	reasons []string
 }
 
 // 分租户、目标、服务集处理多单拼接。重复提交保留为独立记录，不按 SHA 吞掉。
@@ -170,7 +212,7 @@ func (b *boardIndex) groups(rows []releaseSide) []boardGroup {
 		manual := b.links[t.issue.ID]
 		for id, on := range manual {
 			if on && b.byID[id].group != ticketenv.CodeProd {
-				g.review = true
+				g.flag("已关联的生产单不在当前可核对范围")
 			}
 		}
 		for _, p := range prods {
@@ -182,7 +224,7 @@ func (b *boardIndex) groups(rows []releaseSide) []boardGroup {
 					g.method = "明确关联"
 					g.prods = append(g.prods, p)
 					if !sameDDLText(g.sql, p.issue.SQLContent) || t.sha != p.sha {
-						g.review = true
+						g.flag("测试与生产 SQL 或分库规则不一致，请对比工单")
 					}
 				}
 				continue
@@ -195,7 +237,7 @@ func (b *boardIndex) groups(rows []releaseSide) []boardGroup {
 				continue
 			}
 			if !sameDDLText(g.sql, p.issue.SQLContent) {
-				g.review = true
+				g.flag("测试与生产 SQL 或分库规则不一致，请对比工单")
 				continue
 			}
 			g.prods = append(g.prods, p)
@@ -209,12 +251,12 @@ func (b *boardIndex) groups(rows []releaseSide) []boardGroup {
 			}
 			out = append(out, g)
 		} else {
-			k := t.issue.TenantID + "\x00" + t.issue.DBName + "\x00" + releaseJoinKey(t)
+			k := boardJoinKey(t)
 			pools[k] = append(pools[k], t)
 		}
 	}
 	for _, p := range prods {
-		k := p.issue.TenantID + "\x00" + p.issue.DBName + "\x00" + releaseJoinKey(p)
+		k := boardJoinKey(p)
 		if !used[p.issue.ID] && len(pools[k]) > 0 {
 			pools[k] = append(pools[k], p)
 		}
@@ -236,7 +278,11 @@ func (b *boardIndex) groups(rows []releaseSide) []boardGroup {
 		if !canJoin || !hasProd {
 			for _, s := range pool {
 				if executedTest(s) {
-					out = append(out, boardGroup{releaseGroup{tests: []releaseSide{s}, sha: s.sha, sql: s.issue.SQLContent}, "未匹配", hasProd && !canJoin})
+					r := boardGroup{releaseGroup: releaseGroup{tests: []releaseSide{s}, sha: s.sha, sql: s.issue.SQLContent}, method: "未匹配"}
+					if hasProd && !canJoin {
+						r.flag("候选重复或超出合并上限，请明确关联")
+					}
+					out = append(out, r)
 				}
 			}
 			continue
@@ -247,7 +293,7 @@ func (b *boardIndex) groups(rows []releaseSide) []boardGroup {
 				r.method = "合并匹配"
 				for _, p := range g.prods {
 					if !sameDDLText(g.sql, p.issue.SQLContent) {
-						r.review = true
+						r.flag("合并测试 SQL 与生产 SQL 不一致")
 					}
 				}
 			}
@@ -264,12 +310,22 @@ func (b *boardIndex) groups(rows []releaseSide) []boardGroup {
 	for i, g := range out {
 		for _, p := range g.prods {
 			if counts[p.issue.ID] > 1 && !b.links[g.tests[0].issue.ID][p.issue.ID] {
-				out[i].review = true
+				out[i].flag("同一生产工单匹配多条测试变更，请明确关联")
 			}
 		}
 	}
 	sort.Slice(out, func(i, j int) bool { return earlierRelease(out[j].tests[0], out[i].tests[0]) })
 	return out
+}
+
+func (g *boardGroup) flag(reason string) {
+	g.review = true
+	for _, r := range g.reasons {
+		if r == reason {
+			return
+		}
+	}
+	g.reasons = append(g.reasons, reason)
 }
 
 func (h *TicketHandler) canManageRelease(c *gin.Context) bool {
@@ -283,8 +339,18 @@ func (h *TicketHandler) canManageRelease(c *gin.Context) bool {
 	return err == nil && ok
 }
 
+func (h *TicketHandler) canCorrectRelease(c *gin.Context) bool {
+	tid := middleware.TenantID(c)
+	if tid == "" || auditScope(h.Store, c) || middleware.UserID(c) == "" {
+		return false
+	}
+	ok, err := h.Store.UserHasURNInTenant(middleware.UserID(c), tid, store.URNReleaseCorrect)
+	return err == nil && ok
+}
+
 func (h *TicketHandler) EditDDLRelease(c *gin.Context) {
 	var req struct {
+		Basis   string   `json:"basis"`
 		Test    string   `json:"test"`
 		Kind    string   `json:"kind"`
 		Prod    string   `json:"prod"`
@@ -296,7 +362,7 @@ func (h *TicketHandler) EditDDLRelease(c *gin.Context) {
 		c.JSON(400, gin.H{"message": "请填写操作原因并检查目标数量"})
 		return
 	}
-	if !h.canManageRelease(c) {
+	if !h.canManageRelease(c) && !((req.Kind == "status_override" || req.Kind == "status_reset") && h.canCorrectRelease(c)) {
 		c.JSON(403, gin.H{"message": "需要当前租户管理权限"})
 		return
 	}
@@ -307,13 +373,52 @@ func (h *TicketHandler) EditDDLRelease(c *gin.Context) {
 		return
 	}
 	group := h.envGroupOf(c)
-	inst, err := h.Store.GetInstanceInTenant(t.InstanceID, tid)
+	inst, err := h.Store.GetInstance(t.InstanceID)
 	if err != nil || inst == nil || group(inst) != ticketenv.CodeTest || resourceTenantID(h.Store, t.InstanceID, t.DBName) != tid {
 		c.JSON(400, gin.H{"message": "测试目标归属不匹配"})
 		return
 	}
 	e := store.DDLEvent{TenantID: tid, TestID: t.ID, Kind: req.Kind, Actor: middleware.Username(c), Reason: strings.TrimSpace(req.Reason)}
 	switch req.Kind {
+	case "status_override", "status_reset":
+		board, err := h.buildReleaseBoard(c.Request.Context(), tid, "", t.ID)
+		if err != nil {
+			c.JSON(500, gin.H{"message": "重新读取变更失败"})
+			return
+		}
+		var row *releaseRow
+		for i := range board.Data {
+			if board.Data[i].TestTicketID == t.ID {
+				row = &board.Data[i]
+				break
+			}
+		}
+		if row == nil || row.Basis != req.Basis {
+			c.JSON(409, gin.H{"message": "变更依据已更新，请刷新后重新核实"})
+			return
+		}
+		row.annotateEvent(&e)
+		if req.Kind == "status_reset" {
+			e.Value = row.autoBeforeReview
+		} else {
+			switch req.Value {
+			case "已上线", "部分执行", "未上线", "待核实":
+				e.Value = req.Value
+			default:
+				c.JSON(400, gin.H{"message": "无效的上线状态"})
+				return
+			}
+		}
+		if err := h.Store.SaveReleaseCorrection(e, row.seq); err != nil {
+			if err == store.ErrReleaseChanged {
+				c.JSON(409, gin.H{"message": err.Error()})
+			} else {
+				c.JSON(500, gin.H{"message": "保存核实记录失败"})
+			}
+			return
+		}
+		c.JSON(200, gin.H{"ok": true})
+		return
 	case "version":
 		e.Value = strings.TrimSpace(req.Value)
 		if len(e.Value) > 120 {
@@ -330,12 +435,12 @@ func (h *TicketHandler) EditDDLRelease(c *gin.Context) {
 		}
 	case "map":
 		for _, id := range req.Targets {
-			db, err := h.Store.GetDatabaseInTenant(id, tid)
-			if err != nil || db == nil || db.TenantID != tid {
+			db, err := h.Store.GetDatabase(id)
+			if err != nil || db == nil || resourceTenantID(h.Store, db.InstanceID, db.DBName) != tid {
 				c.JSON(400, gin.H{"message": "生产库不可用"})
 				return
 			}
-			dst, err := h.Store.GetInstanceInTenant(db.InstanceID, tid)
+			dst, err := h.Store.GetInstance(db.InstanceID)
 			if err != nil || dst == nil || group(dst) != ticketenv.CodeProd || !strings.EqualFold(inst.DBType, dst.DBType) {
 				c.JSON(400, gin.H{"message": "请选择同类型生产库"})
 				return
@@ -349,7 +454,7 @@ func (h *TicketHandler) EditDDLRelease(c *gin.Context) {
 			c.JSON(400, gin.H{"message": "生产工单不可用"})
 			return
 		}
-		dst, err := h.Store.GetInstanceInTenant(p.InstanceID, tid)
+		dst, err := h.Store.GetInstance(p.InstanceID)
 		if err != nil || dst == nil || group(dst) != ticketenv.CodeProd || !strings.EqualFold(inst.DBType, dst.DBType) || resourceTenantID(h.Store, p.InstanceID, p.DBName) != tid {
 			c.JSON(400, gin.H{"message": "生产工单目标不匹配"})
 			return
@@ -394,7 +499,7 @@ func (h *TicketHandler) validateReleaseSource(c *gin.Context, it *store.Issue, s
 		if !board.Manage && r.TestSubmitter != middleware.Username(c) {
 			return reject("仅测试工单提交人或管理员可以关联创建")
 		}
-		if r.Intent != "" || r.Review || len(r.TestTickets) != 1 || r.Conclusion == ticketver.ConclusionHistoryDone {
+		if r.Override != "" || r.Intent != "" || r.Review || len(r.TestTickets) != 1 || r.Conclusion == ticketver.ConclusionHistoryDone {
 			return reject("请先核实变更状态")
 		}
 		if !confirmed && !sameDDLText(r.SQLSnippet, it.SQLContent) {

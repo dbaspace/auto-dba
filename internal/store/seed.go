@@ -318,6 +318,9 @@ func (d *DB) seedRBAC(now string) error {
 	if err := d.ensureExportWhitelistMenu(now); err != nil {
 		return err
 	}
+	if err := d.ensureReleaseCorrectionMenu(now); err != nil {
+		return err
+	}
 	if err := d.ensureClientAccessMenus(now); err != nil {
 		return err
 	}

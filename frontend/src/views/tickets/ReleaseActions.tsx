@@ -1,7 +1,7 @@
 import React, { useState } from 'react'
-import { Button, Input, Modal, Select, Space, message } from 'antd'
+import { Checkbox, Button, Input, Modal, Select, Space, message } from 'antd'
 import api from '../../api/request'
-import { ProductionDB, Release } from './ddlRelease'
+import { coverage, labels, ProductionDB, Release, statusOf } from './ddlRelease'
 
 const names = {
   intent: '设置发布意图',
@@ -41,11 +41,7 @@ export default function ReleaseActions({
   async function save() {
     setSaving(true)
     try {
-      await api.post(
-        '/tickets/ddl-release-events',
-        { kind, test, prod, targets: ids, reason, value },
-        { silent: true },
-      )
+      await api.post('/tickets/ddl-release-events', { kind, test, prod, targets: ids, reason, value }, { silent: true })
       choose(undefined)
       message.success('已保存，正在重新核对变更')
       await reload()
@@ -111,7 +107,7 @@ export default function ReleaseActions({
                   onChange={setIds}
                   options={targets
                     .filter((t) => t.engine === row.engine)
-                    .map((t) => ({ value: t.id, label: t.name + ' / ' + t.db }))}
+                    .map((t) => ({ value: t.id, label: [t.env, t.name, t.db].filter(Boolean).join(' / ') }))}
                 />
               </>
             ) : (
@@ -133,13 +129,183 @@ export default function ReleaseActions({
           {row.events.map((e, i) => (
             <p key={i}>
               {e.at} · {e.actor} ·{' '}
-              {names[e.kind] || { create: '创建生产工单', services: '提交时关联服务' }[e.kind] || e.kind}{' '}
+              {names[e.kind] ||
+                {
+                  status_override: '修正状态',
+                  status_reset: '恢复自动判定',
+                  scope_snapshot: '发布范围快照',
+                  create: '创建生产工单',
+                  services: '提交时关联服务',
+                }[e.kind] ||
+                e.kind}{' '}
               {Object.values(e.services || {}).join('、')}{' '}
-              {e.targets?.map((id) => targets.find((t) => t.id === id)?.db || id).join('、')} {e.value} {e.reason}
+              {e.targets?.map((id) => targets.find((t) => t.id === id)?.db || id).join('、')}{' '}
+              {e.previous && e.previous + ' → '}
+              {e.value} {e.reason}
+              {e.tickets?.length ? (
+                <span>
+                  {' '}
+                  · 工单 {e.tickets.join('、')} · 范围 {e.scope?.join('、') || '未识别'}
+                </span>
+              ) : null}
             </p>
           ))}
         </details>
       )}
     </>
+  )
+}
+
+export function StatusCorrection({
+  rows,
+  close,
+  reload,
+  initial,
+}: {
+  rows: Release[]
+  close: () => void
+  reload: () => Promise<void>
+  initial: string
+}) {
+  const batch = rows.length > 1
+  const [selected, setSelected] = useState<string[]>(batch ? [] : [rows[0].test_ticket_id])
+  const [page, setPage] = useState(0)
+  const [value, setValue] = useState(initial)
+  const [reason, setReason] = useState('')
+  const [note, setNote] = useState('')
+  const [saving, setSaving] = useState(false)
+  const reset = value === '恢复自动判定'
+  async function save() {
+    setSaving(true)
+    let saved = 0
+    try {
+      for (const row of rows) {
+        if (!selected.includes(row.test_ticket_id)) continue
+        await api.post(
+          '/tickets/ddl-release-events',
+          {
+            test: row.test_ticket_id,
+            kind: reset ? 'status_reset' : 'status_override',
+            basis: row.basis,
+            value,
+            reason: [reason, note.trim()].filter(Boolean).join(' · '),
+          },
+          { silent: true },
+        )
+        saved++
+      }
+      close()
+      message.success('已保存 ' + saved + ' 条状态修正记录')
+      await reload()
+    } catch (e: any) {
+      message.error('已保存 ' + saved + ' 条，剩余未处理。' + (e.response?.data?.message || '保存失败'))
+      if (saved || e.response?.status === 409) {
+        close()
+        await reload()
+      }
+    } finally {
+      setSaving(false)
+    }
+  }
+  return (
+    <Modal
+      open
+      title={batch ? '逐项核查并修正 · 已选 ' + selected.length + ' / ' + rows.length : '修正上线状态'}
+      width={batch ? 780 : 520}
+      onCancel={() => {
+        if (!saving) close()
+      }}
+      confirmLoading={saving}
+      onOk={save}
+      okText={reset ? value : '确认修正'}
+      okButtonProps={{ disabled: !selected.length || !value || (!reason && !note.trim()) }}
+    >
+      <Space direction="vertical" style={{ width: '100%' }}>
+        {rows.slice(page * 5, page * 5 + 5).map((row) => (
+          <div key={row.test_ticket_id} style={{ borderBottom: '1px solid #ddd', paddingBottom: 8 }}>
+            {batch && (
+              <Checkbox
+                disabled={saving}
+                checked={selected.includes(row.test_ticket_id)}
+                onChange={(e) =>
+                  setSelected((prev) =>
+                    e.target.checked ? [...prev, row.test_ticket_id] : prev.filter((id) => id !== row.test_ticket_id),
+                  )
+                }
+              >
+                已核对
+              </Checkbox>
+            )}
+            <strong>
+              {row.test_db} · 测试 {row.test_tickets.map((t) => t.ticket_no).join('、')}
+            </strong>
+            <div>
+              生产{' '}
+              {row.prod_tickets?.map((t) => t.ticket_no + ' ' + (labels[t.status || ''] || '')).join('、') || '未关联'}{' '}
+              · 覆盖 {coverage(row)}
+            </div>
+            <div>
+              当前{statusOf(row)} · 系统判定{row.auto_status} · {row.reasons?.join('；')}
+            </div>
+            <details>
+              <summary>核查 SQL 和目标库</summary>
+              <pre style={{ whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}>{row.sql_snippet}</pre>
+              {row.databases?.map((db) => (
+                <div key={db.instance_id + db.db_name}>
+                  {db.env} / {db.instance_name} / {db.db_name} · {db.landed ? '成功' : db.blocked || '未确认'}
+                </div>
+              ))}
+            </details>
+          </div>
+        ))}
+        {rows.length > 5 && (
+          <Space>
+            <Button disabled={page === 0} onClick={() => setPage(page - 1)}>
+              上一页
+            </Button>
+            {page + 1}/{Math.ceil(rows.length / 5)}
+            <Button disabled={(page + 1) * 5 >= rows.length} onClick={() => setPage(page + 1)}>
+              下一页
+            </Button>
+          </Space>
+        )}
+        <Select
+          aria-label="修正状态"
+          style={{ width: '100%' }}
+          placeholder="请选择修正状态"
+          options={['已上线', '部分执行', '未上线', '待核实', '恢复自动判定'].map((value) => ({ value }))}
+          value={value || undefined}
+          onChange={setValue}
+        />
+        <Select
+          aria-label="常用原因"
+          style={{ width: '100%' }}
+          allowClear
+          placeholder="选择常用原因或在下方填写"
+          options={[
+            '生产工单已成功执行',
+            '历史工单缺少执行明细',
+            '生产库未登记',
+            '数据库映射异常',
+            '分库匹配异常',
+            '生产工单关联错误',
+            '线下已完成变更',
+            '恢复系统判断',
+          ].map((value) => ({ value }))}
+          value={reason || undefined}
+          onChange={(v) => setReason(v || '')}
+        />
+        <Input.TextArea
+          maxLength={220}
+          placeholder="自定义原因或补充说明"
+          value={note}
+          onChange={(e) => setNote(e.target.value)}
+        />
+        <div>
+          请核对全部生产目标。修正仅影响版本看板，保留原始执行记录与覆盖统计，不执行
+          SQL。人工修正期间暂停从本条变更补单。
+        </div>
+      </Space>
+    </Modal>
   )
 }

@@ -10,8 +10,15 @@ import (
 
 // 追加写入，保留解除关联、重新映射和恢复前的完整审计记录。
 type DDLEvent struct {
-	Source   string            `json:"source,omitempty"`
-	Services map[string]string `json:"services,omitempty"`
+	Seq       int64             `json:"-"`
+	Done      int               `json:"done,omitempty"`
+	ScopeKeys []string          `json:"scope_keys,omitempty"`
+	Previous  string            `json:"previous,omitempty"`
+	Basis     string            `json:"basis,omitempty"`
+	Tickets   []string          `json:"tickets,omitempty"`
+	Scope     []string          `json:"scope,omitempty"`
+	Source    string            `json:"source,omitempty"`
+	Services  map[string]string `json:"services,omitempty"`
 
 	TenantID string   `json:"-"`
 	TestID   string   `json:"test_id"`
@@ -53,7 +60,7 @@ func (d *DB) addDDLEvent(tx *sql.Tx, e DDLEvent) error {
 }
 
 func (d *DB) DDLEvents(tenant string) ([]DDLEvent, error) {
-	q := `SELECT tenant_id,payload FROM tbl_ddl_release_events`
+	q := `SELECT seq,tenant_id,payload FROM tbl_ddl_release_events`
 	var args []any
 	if tenant != "" {
 		q += " WHERE tenant_id=?"
@@ -67,13 +74,15 @@ func (d *DB) DDLEvents(tenant string) ([]DDLEvent, error) {
 	var out []DDLEvent
 	for rows.Next() {
 		var tid, raw string
-		if err := rows.Scan(&tid, &raw); err != nil {
+		var seq int64
+		if err := rows.Scan(&seq, &tid, &raw); err != nil {
 			return nil, err
 		}
 		var e DDLEvent
 		if err := json.Unmarshal([]byte(raw), &e); err != nil {
 			return nil, err
 		}
+		e.Seq = seq
 		e.TenantID = tid
 		out = append(out, e)
 	}
@@ -130,3 +139,55 @@ func guardReleaseCreate(tx *sql.Tx, it *Issue) error {
 }
 
 var ErrDuplicateRelease = errors.New("该目标已有在途或已执行的生产工单，请刷新版本管理")
+
+// ReleaseDatabases uses the registered database owner even on shared instances.
+// Only unassigned databases inherit the instance tenant.
+func (d *DB) ReleaseDatabases(tenant string) ([]Database, error) {
+	q := `SELECT d.id,d.instance_id,d.db_name,COALESCE(NULLIF(TRIM(d.tenant_id),''),i.tenant_id,'')
+ FROM tbl_databases d JOIN tbl_instances i ON i.id=d.instance_id`
+	var args []any
+	if tenant != "" {
+		q += " WHERE COALESCE(NULLIF(TRIM(d.tenant_id),''),i.tenant_id,'')=?"
+		args = append(args, tenant)
+	}
+	rows, err := d.Query(q+" ORDER BY d.instance_id,d.db_name,d.id", args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Database
+	for rows.Next() {
+		var db Database
+		if err := rows.Scan(&db.ID, &db.InstanceID, &db.DBName, &db.TenantID); err != nil {
+			return nil, err
+		}
+		out = append(out, db)
+	}
+	return out, rows.Err()
+}
+
+const URNReleaseCorrect = "um.action.tickets.ddl-release-correct"
+
+func (d *DB) ensureReleaseCorrectionMenu(now string) error {
+	return d.EnsureMenu(&Menu{ID: "m-act-ddl-release-correct", ParentID: "m-tickets", Title: "修正 DDL 上线状态", URN: URNReleaseCorrect, PermissionDesc: "人工核实或恢复 DDL 版本看板状态", Icon: "edit", SortOrder: 91, Enabled: true, CreatedAt: now, UpdatedAt: now})
+}
+
+var ErrReleaseChanged = errors.New("核实记录已更新，请刷新后重试")
+
+// Serialize corrections with other corrections and creation from this test issue.
+func (d *DB) SaveReleaseCorrection(e DDLEvent, expected int64) error {
+	return d.withTx(func(tx *sql.Tx) error {
+		var id string
+		if err := tx.QueryRow(`SELECT id FROM tbl_issues WHERE tenant_id=$1 AND id=$2 AND issue_type=$3 AND status=$4 FOR UPDATE`, e.TenantID, e.TestID, IssueTypeDDL, StatusExecuted).Scan(&id); err != nil {
+			return err
+		}
+		var seq int64
+		if err := tx.QueryRow(`SELECT COALESCE(MAX(seq),0) FROM tbl_ddl_release_events WHERE tenant_id=$1 AND test_id=$2`, e.TenantID, e.TestID).Scan(&seq); err != nil {
+			return err
+		}
+		if seq != expected {
+			return ErrReleaseChanged
+		}
+		return d.addDDLEvent(tx, e)
+	})
+}
