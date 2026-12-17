@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { Button, Input, Progress, Select, Space, Table, Tag, Tooltip, message } from 'antd'
+import { Button, Input, Modal, Progress, Select, Space, Table, Tag, Tooltip, message } from 'antd'
 import type { ColumnsType } from 'antd/es/table'
 import type { EChartsCoreOption } from 'echarts'
 import { useNavigate } from 'react-router-dom'
@@ -68,6 +68,9 @@ type Row = {
 }
 
 type HostInfo = {
+  disk_source?: string
+  disk_match?: string
+  disk_attempt?: string
   disk_error?: string
   disk_stale?: boolean
   mounts?: { path: string; device: string; size: number; avail: number }[]
@@ -153,10 +156,13 @@ export function HostDiskCell({ h, system = false }: { h?: HostInfo; system?: boo
   const status = diskStatus(h)
   const known = system ? h?.sys_used_known : h?.data_used_known
   const previous = system ? h?.sys_used_rate : h?.data_used_rate
-  const empty = status || (system ? '缺少根分区指标' : '未发现独立数据盘')
+  const shortStatus = status === '仅发现其他监控，缺少主机指标' ? '缺少主机指标' : status
+  const empty = shortStatus || (system ? '缺少根分区指标' : '未发现独立数据盘')
   const detail = (
     <div>
       {status && <div>{status}</div>}
+      {h?.disk_source && <div>监控实例 {h.disk_source} · {h.disk_match}</div>}
+      {h?.disk_attempt && <div>最近尝试 {new Date(h.disk_attempt).toLocaleString()}</div>}
       {h?.collected_at && <div>采样时间 {new Date(h.collected_at).toLocaleString()}</div>}
       {mounts.map((m) => (
         <div key={m.device}>
@@ -484,9 +490,10 @@ export default function InstanceOverview() {
     setSampledAt(`${hh}:${mm}`)
   }, [collect.status])
 
-  const refresh = async () => {
+  const [diagnosing, setDiagnosing] = useState(false)
+  const refresh = async (failedOnly = false) => {
     try {
-      const { data } = await api.post('/instance-overview/collect', { db_type: dbType, env: env || '', q })
+      const { data } = await api.post('/instance-overview/collect', { db_type: dbType, env: env || '', q, failed_only: failedOnly })
       setCollect((data?.collect || {}) as CollectState)
       if (data?.collect?.message) message.info(data.collect.message)
       void load()
@@ -949,12 +956,33 @@ export default function InstanceOverview() {
   }
 
   const running = collect.status === 'running'
+  const issues = showHost && diagnosing ? rows.filter(row => diskStatus(row.host_info)) : []
   const sampleDone = collect.done || 0
   const sampleTotal = collect.total || 0
   const samplePercent = sampleTotal ? Math.round((sampleDone / sampleTotal) * 100) : 0
 
   return (
     <div className="ops-page instance-overview">
+      {showHost && <Modal title="主机磁盘采样诊断" open={diagnosing} width={1060} onCancel={() => setDiagnosing(false)}
+        footer={<Space>
+          <Button onClick={() => setDiagnosing(false)}>关闭</Button>
+          <Button type="primary" loading={running} disabled={!issues.some(row => row.host_info?.disk_attempt || row.host_info?.collected_at)}
+            onClick={() => void refresh(true)}>仅重试异常主机</Button>
+        </Space>}>
+        <p>仅显示当前筛选下的异常和未采集主机。首次采集请使用刷新。重试会跳过正常主机。</p>
+        {issues.some(row => /未发现监控实例|缺少主机指标|未采集磁盘指标/.test(diskStatus(row.host_info))) &&
+          <p>请确认监控数据源已接入主机的 node_exporter，并采集 node_filesystem_size_bytes 和 node_filesystem_avail_bytes。应用监控无法提供整机使用率。</p>}
+        <Table<Row> size="small" rowKey="id" dataSource={issues} pagination={{ pageSize: 8, showSizeChanger: false }}
+          scroll={{ x: 940 }} locale={{ emptyText: '当前没有采样异常' }} columns={[
+            { title: '主机', render: (_, r) => r.host },
+            { title: '环境', dataIndex: 'env_name' },
+            { title: '异常原因', width: 210, render: (_, r) => diskStatus(r.host_info) },
+            { title: '监控实例 / 匹配依据', render: (_, r) => r.host_info?.disk_source ?
+              <>{r.host_info.disk_stale && '历史 '}{r.host_info.disk_source}<br/>{r.host_info.disk_match}</> : '—' },
+            { title: '最近尝试', render: (_, r) => r.host_info?.disk_attempt ? new Date(r.host_info.disk_attempt).toLocaleString() : '—' },
+            { title: '最近采样', render: (_, r) => r.host_info?.collected_at ? new Date(r.host_info.collected_at).toLocaleString() : '—' },
+          ]}/>
+      </Modal>}
       <div className="ops-filters">
         <div className="filter-item">
           <span className="label">类型</span>
@@ -1022,10 +1050,10 @@ export default function InstanceOverview() {
               <div className="label">数据盘使用率 ≥80%</div>
               <div className="value">{summary.dataKnown ? summary.diskHigh : '—'}<span className="unit"> / {summary.dataKnown} 台有数据</span></div>
             </div>
-            <div className="ov-card">
-              <div className="label">磁盘异常或未采集</div>
-              <div className="value">{summary.missing}<span className="unit">台</span></div>
-            </div>
+            <button type="button" className="ov-card ov-card-action" onClick={() => setDiagnosing(true)}>
+              <span className="label">磁盘异常或未采集 · 查看详情</span>
+              <span className="value">{summary.missing}<span className="unit">台</span></span>
+            </button>
             <div className="ov-card">
               <div className="label">未关联云主机</div>
               <div className="value">{summary.unmatched}<span className="unit">台</span></div>

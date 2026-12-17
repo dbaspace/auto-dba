@@ -25,6 +25,15 @@ describe('主机磁盘采样', () => {
     expect(text).not.toContain('ov-metric-danger')
   })
 
+  it('仅有应用监控时不展示虚假的磁盘使用率', () => {
+    const h = { disk_error: '仅发现其他监控，缺少主机指标' }
+    for (const system of [true, false]) {
+      const html = renderToStaticMarkup(React.createElement(HostDiskCell, { h, system }))
+      expect(html).toContain('缺少主机指标')
+      expect(html).not.toContain('%')
+    }
+  })
+
   it.each([[0, 'ok'], [79, 'ok'], [80, 'warn'], [90, 'danger']] as const)('系统盘 %s%%', (pct, level) => {
     const html = renderToStaticMarkup(React.createElement(HostDiskCell, { system: true, h: { sys_used_known: true, sys_used_rate: pct } }))
     expect(html).toContain('ov-metric-' + level)

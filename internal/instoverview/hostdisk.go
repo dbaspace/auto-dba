@@ -11,6 +11,9 @@ import (
 
 // HostInfo 是主机行的云规格和磁盘。容量来自云清单，数据盘使用率来自 node_exporter。
 type HostInfo struct {
+	DiskSource    string               `json:"disk_source,omitempty"`
+	DiskMatch     string               `json:"disk_match,omitempty"`
+	DiskAttempt   string               `json:"disk_attempt,omitempty"`
 	DiskStale     bool                 `json:"disk_stale,omitempty"`
 	DiskError     string               `json:"disk_error,omitempty"`
 	Mounts        []HostMount          `json:"mounts,omitempty"`

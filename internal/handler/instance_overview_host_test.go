@@ -142,3 +142,78 @@ func TestOverviewEmptyGatewayResponse(t *testing.T) {
 		t.Fatal(reason, calls.Load())
 	}
 }
+
+func TestOverviewHostDiscoveryLabels(t *testing.T) {
+	list := []store.Instance{
+		{ID: "a", DBType: "host", Host: "10.0.0.1", IDC: "bj", DomainName: "shared"},
+		{ID: "b", DBType: "host", Host: "10.0.0.2", IDC: "bj", DomainName: "shared"},
+	}
+	ids := hostIDCMap(list, nil, []string{"bj-prod", "sg"})
+	row := overviewRow{ID: "a", Host: list[0].Host, Domain: "shared", IDC: "bj", owners: indexHostsWithIDCs(list, ids), monitorIDCs: ids["a"], hostLabel: "exporter_address"}
+	cases := []struct{ label, dc, metric, want string }{
+		{"host_ip", "bj-prod", "node_filesystem_size_bytes", ""},
+		{"exporter_address", "bj", "node_uname_info", ""},
+		{"node_ip", "bj", "node_cpu_seconds_total", ""},
+		{"instance", "bj", "up", "仅发现其他监控，缺少主机指标"},
+		{"instance", "sg", "node_uname_info", "IDC 不匹配"},
+		{"unknown", "bj", "node_uname_info", "未发现监控实例"},
+	}
+	for _, c := range cases {
+		m := map[string]string{"__name__": c.metric, "idc": c.dc, "instance": "agent:9100", c.label: row.Host}
+		src := sourceOf(m)
+		_, via, reason := matchDiskSource(row, map[exporter][]promclient.Sample{src: {{Metric: m}}})
+		if reason != c.want || reason == "" && !strings.Contains(via, c.label) {
+			t.Errorf("%+v: %s %s", c, via, reason)
+		}
+	}
+	q := diskQuery([]string{row.Host}, true, row.hostLabel)
+	for _, term := range []string{"exporter_address=~", "node_uname_info", "node_cpu_seconds_total", "up{", "host_ip=~", "fstype!~"} {
+		if !strings.Contains(q, term) {
+			t.Error(term)
+		}
+	}
+	if strings.Contains(diskQuery([]string{row.Host}, true, "z} or vector(1)"), "vector") {
+		t.Fatal("invalid label")
+	}
+}
+
+func TestOverviewHostRetryOnly(t *testing.T) {
+	now := time.Now()
+	rows := []overviewRow{{ID: "fresh"}, {ID: "failed"}, {ID: "expired"}, {ID: "new"}}
+	cache := map[string]hostSnapshot{
+		hostCacheKey(rows[0]): {at: now.Format(time.RFC3339)},
+		hostCacheKey(rows[1]): {err: "未发现监控实例"},
+		hostCacheKey(rows[2]): {at: now.Add(-6 * time.Minute).Format(time.RFC3339)},
+	}
+	got := retryDiskRows(rows, cache, now)
+	if len(got) != 2 || got[0].ID != "failed" || got[1].ID != "expired" {
+		t.Fatal(got)
+	}
+}
+
+func TestOverviewHostApplicationOnly(t *testing.T) {
+	samples := []promclient.Sample{
+		{Metric: map[string]string{"instance": "10.0.0.1:8040", "__name__": "up", "domain": "shared"}},
+		{Metric: map[string]string{"instance": "10.0.0.2:9100", "__name__": "node_uname_info", "domain": "shared"}},
+	}
+	samples = append(samples, testHostFS("10.0.0.3:9100", "", "/dev/sda1", "/", 100, 55)...)
+	samples = append(samples, testHostFS("10.0.0.3:9100", "", "tmpfs", "/tmp", 100, 1)...)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		json.NewEncoder(w).Encode(map[string]any{"status": "success", "data": map[string]any{"result": samples}})
+	}))
+	defer srv.Close()
+	var list []store.Instance
+	for i := 1; i <= 3; i++ {
+		host := fmt.Sprintf("10.0.0.%d", i)
+		list = append(list, store.Instance{ID: host, Host: host, DBType: "host", DomainName: "shared"})
+	}
+	owners := indexHosts(list)
+	var rows []overviewRow
+	for _, i := range list {
+		rows = append(rows, overviewRow{ID: i.ID, Host: i.Host, Domain: "shared", owners: owners})
+	}
+	got := collectDiskBatch(promclient.New(promclient.Config{BaseURL: srv.URL}), rows, time.Now())
+	if got[0].err != "仅发现其他监控，缺少主机指标" || got[1].err != "未采集磁盘指标" || got[2].err != "" || got[2].disk.System.Rate() != 45 || got[2].disk.Data.Size != 0 {
+		t.Fatal(got)
+	}
+}

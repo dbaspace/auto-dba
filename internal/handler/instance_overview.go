@@ -63,6 +63,8 @@ type overviewRow struct {
 	HostInfo        *instoverview.HostInfo `json:"host_info,omitempty"`
 
 	cachedExporter string
+	monitorIDCs    []string
+	hostLabel      string
 	owners         hostOwners
 }
 
@@ -78,9 +80,10 @@ func (h *OverviewHandler) List(c *gin.Context) {
 
 func (h *OverviewHandler) Collect(c *gin.Context) {
 	var req struct {
-		DBType string `json:"db_type"`
-		Env    string `json:"env"`
-		Q      string `json:"q"`
+		FailedOnly bool   `json:"failed_only"`
+		DBType     string `json:"db_type"`
+		Env        string `json:"env"`
+		Q          string `json:"q"`
 	}
 	_ = c.ShouldBindJSON(&req)
 	tid := effectiveListTenantID(h.Store, c)
@@ -88,6 +91,15 @@ func (h *OverviewHandler) Collect(c *gin.Context) {
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"message": err.Error()})
 		return
+	}
+	if req.FailedOnly {
+		if !store.IsHostInstanceType(req.DBType) {
+			c.JSON(http.StatusBadRequest, gin.H{"message": "仅支持重试主机磁盘采样"})
+			return
+		}
+		h.mu.Lock()
+		rows = retryDiskRows(rows, h.hostDisk[tid], time.Now())
+		h.mu.Unlock()
 	}
 	var targets, hosts []overviewRow
 	for _, row := range rows {
@@ -217,12 +229,14 @@ func (h *OverviewHandler) listRows(tid, userID, dbType, env, q string) ([]overvi
 		return nil, err
 	}
 	envName := map[string]string{}
+	envCodes := map[string]string{}
 	for _, e := range envs {
 		name := strings.TrimSpace(e.Name)
 		if name == "" {
 			name = e.Code
 		}
 		envName[e.ID] = name
+		envCodes[e.ID] = e.Code
 	}
 	wantType := strings.ToLower(strings.TrimSpace(dbType))
 	wantEnv := strings.TrimSpace(env)
@@ -236,8 +250,11 @@ func (h *OverviewHandler) listRows(tid, userID, dbType, env, q string) ([]overvi
 	}
 	h.mu.Unlock()
 	var owners hostOwners
+	var monitorIDCs map[string][]string
 	if matchOverviewType(wantType, "host") {
-		owners = indexHosts(list)
+		defined, _ := starRocksLabelAliases(h.Store)
+		monitorIDCs = hostIDCMap(list, envCodes, defined)
+		owners = indexHostsWithIDCs(list, monitorIDCs)
 	}
 	out := make([]overviewRow, 0, len(list))
 	for _, inst := range list {
@@ -267,6 +284,7 @@ func (h *OverviewHandler) listRows(tid, userID, dbType, env, q string) ([]overvi
 			CloudInstanceID: strings.TrimSpace(inst.CloudInstanceID),
 			IDC:             strings.TrimSpace(inst.IDC),
 			owners:          owners,
+			monitorIDCs:     monitorIDCs[inst.ID],
 		}
 		if envID == "" {
 			row.EnvName = "未设置环境"
@@ -318,6 +336,9 @@ func (h *OverviewHandler) attachHostInfo(tid string, rows []overviewRow) {
 		}
 		if snap, ok := usage[hostCacheKey(rows[i])]; ok {
 			info.DiskError = snap.err
+			info.DiskSource = snap.instance
+			info.DiskMatch = snap.match
+			info.DiskAttempt = snap.attempt
 			info.DiskStale = snap.stale
 			info.CollectedAt = snap.at
 			info.Mounts = snap.mounts
