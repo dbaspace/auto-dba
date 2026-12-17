@@ -31,10 +31,17 @@ type AlterRLPlan struct {
 	SourceDB  string   `json:"source_db"`
 	SourceDBs []string `json:"source_dbs,omitempty"`
 	Topics    []string `json:"topics,omitempty"`
-	Found     bool     `json:"found"`
-	PauseSQL  string   `json:"pause_sql"`
-	StopSQL   string   `json:"stop_sql"`
-	CreateSQL string   `json:"create_sql"`
+	Found     bool              `json:"found"`
+	PauseSQL  string            `json:"pause_sql"`
+	StopSQL   string            `json:"stop_sql"`
+	CreateSQL string            `json:"create_sql"`
+	AlterSQL  string            `json:"alter_sql,omitempty"`
+	ResumeSQL string            `json:"resume_sql,omitempty"`
+	Problem   string            `json:"problem,omitempty"`
+	job       TargetRoutineLoad `json:"-"`
+	before    string
+	after     string
+	brokers   string
 }
 
 func (in AlterRLInput) topic() string {
@@ -121,6 +128,7 @@ func PlanAlterRoutineLoads(ctx context.Context, db *sql.DB, targetDB, table stri
 		p := AlterRLPlan{
 			Name: name, ParentID: in.ParentID, ParentIDs: []string{in.ParentID},
 			SourceDB: in.SourceDB, SourceDBs: []string{in.SourceDB}, Found: found,
+			brokers: in.Brokers,
 		}
 		if topic != "" {
 			p.Topics = []string{topic}
@@ -130,11 +138,15 @@ func PlanAlterRoutineLoads(ctx context.Context, db *sql.DB, targetDB, table stri
 	for i := range plans {
 		p := &plans[i]
 		in := firstIn[strings.ToLower(p.Name)]
-		p.PauseSQL = fmt.Sprintf("PAUSE ROUTINE LOAD FOR `%s`.`%s`;", targetDB, p.Name)
-		p.StopSQL = fmt.Sprintf("STOP ROUTINE LOAD FOR `%s`.`%s`;", targetDB, p.Name)
-		p.CreateSQL = alterRLCreateSQL(targetDB, table, p.Name, in.Brokers, p.Topics, in.Mode, existingCols, addCols, in.Conc, offset, in.SchemaMode)
 		if len(p.ParentIDs) > 1 {
-			warns = append(warns, fmt.Sprintf("%s 被 %d 个分库共用，重建时合并消费 %d 个 topic", p.Name, len(p.ParentIDs), len(p.Topics)))
+			warns = append(warns, fmt.Sprintf("%s 被 %d 个分库共用，原地更新时合并消费 %d 个 topic", p.Name, len(p.ParentIDs), len(p.Topics)))
+		}
+		if db == nil || listErr != nil {
+			p.Problem = "未核实目标端作业"
+			continue
+		}
+		if err := p.prepare(ctx, db, targetDB, table, jobs, in, addCols); err != nil {
+			p.Problem = err.Error()
 		}
 	}
 	for _, c := range selectedAlterColumns(addCols) {
