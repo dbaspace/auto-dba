@@ -11,7 +11,18 @@ import (
 	"auto-dba/internal/store"
 )
 
+type feStage int
+
+const (
+	feStandard feStage = iota
+	feSubmit
+	feApproved
+	feVerifyRemoval
+)
+
 type FECheck struct {
+	Warnings []string      `json:"warnings,omitempty"`
+	Journal  string        `json:"journal,omitempty"`
 	TwoVoter *TwoVoterPlan `json:"two_voter,omitempty"`
 	Role     string        `json:"role"`
 	Voters   int           `json:"voters"`
@@ -80,10 +91,11 @@ func feTarget(rows []procVersionRow, n *store.SrNode) (*procVersionRow, error) {
 }
 
 func evaluateFE(rows []procVersionRow, n *store.SrNode, action string) (p FECheck, err error) {
-	return evaluateFEPolicy(rows, n, action, false)
+	return evaluateFEPolicy(rows, n, action, feStandard)
 }
 
-func evaluateFEPolicy(rows []procVersionRow, n *store.SrNode, action string, special bool) (p FECheck, err error) {
+func evaluateFEPolicy(rows []procVersionRow, n *store.SrNode, action string, stage feStage) (p FECheck, err error) {
+	candidate := (stage == feSubmit || stage == feApproved) && action == "remove_node" && feHealth(rows).Voters == 3
 	t, err := feTarget(rows, n)
 	if err != nil {
 		return p, err
@@ -107,9 +119,12 @@ func evaluateFEPolicy(rows []procVersionRow, n *store.SrNode, action string, spe
 			return p, fmt.Errorf("目标 FE 未在线，无法进入维护")
 		}
 	}
+	removal := candidate && p.Role == "FOLLOWER"
+	journalOptional := removal || stage == feVerifyRemoval
 	seen := map[string]bool{}
 	leaders := 0
 	var journal int64
+	var journalErr error
 	for i := range rows {
 		r := &rows[i]
 		host := strings.ToLower(strings.TrimSpace(r.Host))
@@ -122,9 +137,12 @@ func evaluateFEPolicy(rows []procVersionRow, n *store.SrNode, action string, spe
 			continue
 		case "LEADER":
 			leaders++
-			journal, err = strconv.ParseInt(r.ReplayedJournalID, 10, 64)
-			if err != nil || journal < 0 || !procTruthy(r.Alive) {
-				return p, fmt.Errorf("Leader 不可用或日志位置未知")
+			if !procTruthy(r.Alive) {
+				return p, fmt.Errorf("Leader %s 不在线", r.Host)
+			}
+			journal, journalErr = strconv.ParseInt(r.ReplayedJournalID, 10, 64)
+			if !journalOptional && (journalErr != nil || journal < 0) {
+				return p, fmt.Errorf("Leader 日志位置未知")
 			}
 		case "FOLLOWER":
 		default:
@@ -149,18 +167,32 @@ func evaluateFEPolicy(rows []procVersionRow, n *store.SrNode, action string, spe
 		}
 	}
 	p.Quorum = p.After/2 + 1
+	if removal {
+		p.TwoVoter, p.Warnings = twoVoterPlan(rows, n)
+		for _, r := range rows {
+			if r.Role != "FOLLOWER" || strings.EqualFold(r.Host, n.Host) {
+				continue
+			}
+			id, x := strconv.ParseInt(r.ReplayedJournalID, 10, 64)
+			p.Journal = "日志位置未知，无法计算差值"
+			if journalErr == nil && journal >= 0 && x == nil && id >= 0 {
+				p.Journal = fmt.Sprintf("Leader %d，保留 Follower %s 为 %d，差值 %d", journal, r.Host, id, journal-id)
+			}
+		}
+		if stage == feSubmit {
+			return p, nil
+		}
+		if len(p.Warnings) > 0 {
+			return p, fmt.Errorf("执行复检失败，%s", strings.Join(p.Warnings, "，"))
+		}
+	}
 	if action == "remove_node" && p.Role != "OBSERVER" && p.Online < p.Voters/2+1 {
 		return p, fmt.Errorf("剩余成员无法维持变更前的多数派")
 	}
 	if action == "remove_node" && p.Role == "FOLLOWER" && p.Voters == 2 {
 		return p, fmt.Errorf("禁止将两个投票 FE 继续缩减至一个")
 	}
-	if special && action == "remove_node" && p.Role == "FOLLOWER" && p.Voters == 3 && p.After == 2 {
-		p.TwoVoter, err = twoVoterPlan(rows, n)
-		if err != nil {
-			return p, err
-		}
-	} else if action == "remove_node" || action == "add_node" {
+	if !removal && (action == "remove_node" || action == "add_node") {
 		if p.Role != "OBSERVER" && (p.After < 1 || p.After%2 == 0) {
 			return p, fmt.Errorf("投票 FE 将由 %d 变为 %d，须保持奇数。临时停机请使用「临时维护」", p.Voters, p.After)
 		}
@@ -174,7 +206,7 @@ func evaluateFEPolicy(rows []procVersionRow, n *store.SrNode, action string, spe
 			continue
 		}
 		id, x := strconv.ParseInt(r.ReplayedJournalID, 10, 64)
-		if !procTruthy(r.Alive) || x != nil || id < journal {
+		if !procTruthy(r.Alive) || (!journalOptional && (x != nil || id < journal)) {
 			return p, fmt.Errorf("投票 FE %s 离线或日志未追平，请稍后重试", r.Host)
 		}
 	}
@@ -193,18 +225,24 @@ func (e *Engine) checkMaintenanceAgent(n *store.SrNode) error {
 }
 
 func (e *Engine) CheckFE(ctx context.Context, cl *store.SrCluster, n *store.SrNode, action string) (FECheck, error) {
-	return e.checkFE(ctx, cl, n, action, false)
+	return e.checkFE(ctx, cl, n, action, feStandard)
 }
 
-func (e *Engine) checkFE(ctx context.Context, cl *store.SrCluster, n *store.SrNode, action string, special bool) (FECheck, error) {
+func (e *Engine) checkFE(ctx context.Context, cl *store.SrCluster, n *store.SrNode, action string, stage feStage) (FECheck, error) {
 	var p FECheck
 	if n.Component != "fe" || n.ClusterID != cl.ID {
 		return p, fmt.Errorf("目标不是该集群的 FE")
 	}
-	if m, err := e.Store.ActiveSrMaintenance(cl.ID); err != nil {
+	var conflict error
+	if stage == feSubmit {
+		conflict = e.rejectIfActiveFEChange(cl.ID)
+	} else if m, err := e.Store.ActiveSrMaintenance(cl.ID); err != nil {
 		return p, err
 	} else if m != nil {
 		return p, fmt.Errorf("%s 正在维护，请先结束维护", m.Host)
+	}
+	if conflict != nil && action != "remove_node" {
+		return p, conflict
 	}
 	rows, err := e.feRows(ctx, cl)
 	if err != nil {
@@ -214,30 +252,51 @@ func (e *Engine) checkFE(ctx context.Context, cl *store.SrCluster, n *store.SrNo
 	if copyNode.EditPort == 0 {
 		copyNode.EditPort = cl.FeEditPort
 	}
-	p, err = evaluateFEPolicy(rows, &copyNode, action, special)
+	p, err = evaluateFEPolicy(rows, &copyNode, action, stage)
 	if err != nil {
 		return p, err
 	}
+	preview := stage == feSubmit && p.TwoVoter != nil
+	check := func(x error) error {
+		if preview && x != nil {
+			p.Warnings = append(p.Warnings, x.Error())
+			return nil
+		}
+		return x
+	}
+	if err = check(conflict); err != nil {
+		return p, err
+	}
 	if p.TwoVoter != nil {
-		if err = e.validateTwoVoterVersion(ctx, cl, p.TwoVoter); err != nil {
+		if err = check(e.validateTwoVoterVersion(ctx, cl, p.TwoVoter)); err != nil {
 			return p, err
 		}
 	} else if action == "remove_node" && p.Role != "OBSERVER" && p.After < 3 && e.ProductionFE(cl) {
 		return p, fmt.Errorf("生产集群至少保留 3 个投票 FE")
 	}
 	if action == "remove_node" && (n.IsPrimaryFE || strings.EqualFold(n.Host, cl.FeHost)) {
-		return p, fmt.Errorf("请先迁移首 FE 或平台连接入口")
+		if err = check(fmt.Errorf("请先迁移首 FE 或平台连接入口")); err != nil {
+			return p, err
+		}
 	}
 	if action == store.SrMaintenanceEnter || action == "remove_node" {
 		if n.SystemdUnit == "" {
-			return p, fmt.Errorf("FE 未配置 systemd_unit")
-		}
-		if action == store.SrMaintenanceEnter || p.TwoVoter != nil {
-			if err = e.checkMaintenanceAgent(n); err != nil {
+			if err = check(fmt.Errorf("FE 未配置 systemd_unit")); err != nil {
 				return p, err
 			}
 		}
-		if err = e.stepAgentsHealth(ctx, []store.SrNode{*n}, &store.SrChangeStep{}); err != nil {
+		if action == store.SrMaintenanceEnter || p.TwoVoter != nil {
+			err = e.checkMaintenanceAgent(n)
+		}
+		if err == nil {
+			if preview {
+				var cancel context.CancelFunc
+				ctx, cancel = context.WithTimeout(ctx, 2*time.Second)
+				defer cancel()
+			}
+			err = e.stepAgentsHealth(ctx, []store.SrNode{*n}, &store.SrChangeStep{})
+		}
+		if err = check(err); err != nil {
 			return p, err
 		}
 		p.Entry = strings.EqualFold(n.Host, cl.FeHost)
@@ -255,8 +314,5 @@ func (e *Engine) checkFE(ctx context.Context, cl *store.SrCluster, n *store.SrNo
 }
 
 func (e *Engine) PrecheckFE(ctx context.Context, cl *store.SrCluster, n *store.SrNode, action string) (FECheck, error) {
-	if err := e.rejectIfActiveChange(cl.ID); err != nil {
-		return FECheck{}, err
-	}
-	return e.checkFE(ctx, cl, n, action, true)
+	return e.checkFE(ctx, cl, n, action, feSubmit)
 }

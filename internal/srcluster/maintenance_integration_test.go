@@ -87,6 +87,9 @@ func TestSrMaintenanceRoundTrip(t *testing.T) {
 			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 				t.Error(err)
 			}
+			if req.Unit != "fe-test" {
+				t.Errorf("unexpected service %q", req.Unit)
+			}
 			switch req.Action {
 			case "stop":
 				if failStop.Load() {
@@ -128,7 +131,8 @@ func TestSrMaintenanceRoundTrip(t *testing.T) {
 	if _, err = engine.StartNodeStop(cl.ID, n.ID, "test"); err == nil {
 		t.Fatal("direct stop allowed")
 	}
-	if _, err = engine.PrecheckFE(context.Background(), cl, n, "remove_node"); err == nil || !strings.Contains(err.Error(), "奇数") {
+	preview, err := engine.PrecheckFE(context.Background(), cl, n, "remove_node")
+	if err != nil || preview.TwoVoter == nil || preview.TwoVoter.Evidence != "" || len(preview.Warnings) == 0 {
 		t.Fatalf("remove precheck: %v", err)
 	}
 	wait := func(id string) string {
@@ -196,6 +200,21 @@ func TestSrMaintenanceRoundTrip(t *testing.T) {
 
 	t.Run("approved removal", func(t *testing.T) {
 		ctx := context.Background()
+		otherAgent := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			t.Errorf("unexpected request to retained FE agent %s", r.URL.Path)
+			http.Error(w, "unexpected", 500)
+		}))
+		defer otherAgent.Close()
+		other := &store.SrAgent{HostInstID: uuid.NewString(), Name: uuid.NewString(), BaseURL: otherAgent.URL}
+		if err := db.CreateSrAgent(other); err != nil {
+			t.Fatal(err)
+		}
+		defer db.DeleteSrAgent(other.ID)
+		retained := &store.SrNode{ClusterID: cl.ID, Host: "127.0.0.2", Component: "fe", AgentID: other.ID, HostInstanceID: other.HostInstID, Status: store.SrNodeReady, EditPort: 9010, SystemdUnit: "fe-retained"}
+		if err := db.CreateSrNode(retained); err != nil {
+			t.Fatal(err)
+		}
+		defer db.DeleteSrNode(retained.ID)
 		const key = "sr_two_voter_validations"
 		raw := fmt.Sprintf(`{"%s":{"version":"test-build","evidence":"mock-only"}}`, cl.ID)
 		if err := db.CreateGlobalArg(key, raw, "isolated test"); err != nil {
@@ -209,7 +228,7 @@ func TestSrMaintenanceRoundTrip(t *testing.T) {
 		if _, err = engine.StartRemoveNode(cl.ID, n.ID, "test", true); err == nil {
 			t.Fatal("direct API bypass")
 		}
-		approval := TwoVoterApproval{Plan: *p.TwoVoter, ClusterName: cl.Name, TrafficConfirmed: true, RiskConfirmed: true}
+		approval := TwoVoterApproval{Plan: *preview.TwoVoter, ClusterName: cl.Name, TrafficConfirmed: true, RiskConfirmed: true}
 		content, _ := json.Marshal(map[string]any{"action": "remove_node", "node_id": n.ID, "host": n.Host, "cluster_id": cl.ID, "role": "FOLLOWER", "two_voter_approval": approval})
 		issue := &store.Issue{IssueType: store.IssueTypeSrCluster, DBName: cl.ID, TenantID: cl.TenantID, Submitter: "test", AssignedTo: "approver", Description: "retire node", SQLContent: string(content)}
 		if err = db.CreateIssue(issue); err != nil {
@@ -249,6 +268,9 @@ func TestSrMaintenanceRoundTrip(t *testing.T) {
 		}
 		if node, err := db.GetSrNode(n.ID); node != nil || err != nil {
 			t.Fatalf("target still registered %v", err)
+		}
+		if node, x := db.GetSrNode(retained.ID); x != nil || node == nil || node.Status != store.SrNodeReady || node.AgentID != other.ID {
+			t.Fatalf("retained FE changed %+v %v", node, x)
 		}
 		for _, key := range []string{"restart_node_a", "rollback_node_a"} {
 			voter := &store.SrNode{Host: "127.0.0.2", Component: "fe"}

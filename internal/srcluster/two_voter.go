@@ -32,23 +32,25 @@ type TwoVoterApproval struct {
 
 func voterAddress(r procVersionRow) string { return strings.ToLower(r.Host) + ":" + r.EditPort }
 
-func twoVoterPlan(rows []procVersionRow, n *store.SrNode) (*TwoVoterPlan, error) {
+func twoVoterPlan(rows []procVersionRow, n *store.SrNode) (*TwoVoterPlan, []string) {
+	var warnings []string
+	versions := map[string]bool{}
 	plan := &TwoVoterPlan{AgentID: n.AgentID, Unit: n.SystemdUnit}
 	var keep []string
 	for _, r := range rows {
 		if r.Role == "OBSERVER" {
 			continue
 		}
-		if !procTruthy(r.Alive) || r.EditPort == "" {
-			return nil, fmt.Errorf("3 → 2 要求三个投票 FE 均在线且 EditLogPort 明确")
+		if !procTruthy(r.Alive) {
+			warnings = append(warnings, "投票 FE "+r.Host+" 未在线")
 		}
-		if r.Version == "" || r.Version == "-" || plan.Version != "" && plan.Version != r.Version {
-			return nil, fmt.Errorf("三个投票 FE 的实际 Version 必须明确且完全一致")
+		if r.EditPort == "" {
+			warnings = append(warnings, "投票 FE "+r.Host+" 缺少 EditLogPort")
 		}
-		plan.Version = r.Version
+		versions[r.Version] = true
 		if strings.EqualFold(r.Host, n.Host) {
 			if r.Role != "FOLLOWER" || r.EditPort != fmt.Sprint(n.EditPort) {
-				return nil, fmt.Errorf("目标角色或日志端口不匹配")
+				warnings = append(warnings, "目标角色或日志端口不匹配")
 			}
 			plan.Target = voterAddress(r)
 		} else {
@@ -56,11 +58,18 @@ func twoVoterPlan(rows []procVersionRow, n *store.SrNode) (*TwoVoterPlan, error)
 		}
 	}
 	if plan.Target == "" || len(keep) != 2 {
-		return nil, fmt.Errorf("仅支持三个投票 FE 下线一个 Follower")
+		warnings = append(warnings, "仅支持三个投票 FE 下线一个 Follower")
 	}
 	sort.Strings(keep)
 	copy(plan.Remaining[:], keep)
-	return plan, nil
+	if len(versions) != 1 || versions[""] || versions["-"] {
+		warnings = append(warnings, "三个投票 FE 的实际 Version 须明确且一致")
+	} else {
+		for version := range versions {
+			plan.Version = version
+		}
+	}
+	return plan, warnings
 }
 
 // Read without the global-argument cache so revocations apply at the DROP step.
@@ -78,8 +87,8 @@ func (e *Engine) validateTwoVoterVersion(ctx context.Context, cl *store.SrCluste
 		return fmt.Errorf("sr_two_voter_validations 配置格式错误")
 	}
 	record := records[cl.ID]
-	if record.Version != plan.Version || strings.TrimSpace(record.Evidence) == "" {
-		return fmt.Errorf("投票 FE 须保持奇数。集群 %s 的实际版本 %s 尚无 3 → 2 → 3 验证记录，禁止永久缩容。临时停机请使用「临时维护」", cl.Name, plan.Version)
+	if plan.Version == "" || record.Version != plan.Version || strings.TrimSpace(record.Evidence) == "" {
+		return fmt.Errorf("集群 %s 尚无匹配版本 %q 的 3 → 2 → 3 验证记录，执行前须补齐", cl.Name, plan.Version)
 	}
 	plan.Evidence = record.Evidence
 	return nil
@@ -115,9 +124,19 @@ func (e *Engine) approvedTwoVoter(ctx context.Context, cl *store.SrCluster, n *s
 	if busy {
 		return nil, fmt.Errorf("集群有其他进行中的变更，禁止专项缩容")
 	}
-	p, err := e.checkFE(ctx, cl, n, "remove_node", true)
+	p, err := e.checkFE(ctx, cl, n, "remove_node", feApproved)
 	if err != nil {
 		return nil, err
+	}
+	// A missing record can be supplied before execution. Never ignore a
+	// change to an existing approval binding or skip live validation.
+	if p.TwoVoter != nil {
+		if a.Plan.Version == "" {
+			a.Plan.Version = p.TwoVoter.Version
+		}
+		if a.Plan.Evidence == "" {
+			a.Plan.Evidence = p.TwoVoter.Evidence
+		}
 	}
 	if p.TwoVoter == nil || *p.TwoVoter != a.Plan {
 		return nil, fmt.Errorf("审批后成员、版本、Agent 或验证记录已变化，请重新申请")
@@ -126,7 +145,7 @@ func (e *Engine) approvedTwoVoter(ctx context.Context, cl *store.SrCluster, n *s
 }
 
 func verifyTwoVoters(rows []procVersionRow, n *store.SrNode, plan TwoVoterPlan) error {
-	if _, err := evaluateFE(rows, n, "recovered"); err != nil {
+	if _, err := evaluateFEPolicy(rows, n, "recovered", feVerifyRemoval); err != nil {
 		return err
 	}
 	var keep []string
@@ -185,6 +204,20 @@ func (e *Engine) checkUpgradeVoters(ctx context.Context, cl *store.SrCluster) er
 
 func isTwoVoterChange(ch *store.SrChange) bool {
 	return ch.Type == store.SrChangeRemoveFE && ch.PayloadJSON != ""
+}
+
+// Validate the full sequence before DROP, including on retries.
+func validTwoVoterSteps(steps []store.SrChangeStep) bool {
+	if len(steps) != 4 || steps[0].NodeID == "" {
+		return false
+	}
+	id := steps[0].NodeID
+	for i, key := range []string{"drop_follower_" + id, "stop_node_" + id, "verify_frontends", "finalize"} {
+		if steps[i].NodeID != id || steps[i].StepKey != key {
+			return false
+		}
+	}
+	return true
 }
 
 // Run under the cluster advisory lock. A resumed stop must never act on a
