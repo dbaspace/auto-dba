@@ -123,7 +123,14 @@ func (h *TicketHandler) visibleReleaseBoard(c *gin.Context, tid string) *release
 		}
 		return slices.ContainsFunc(g.tests, matches) || slices.ContainsFunc(g.prods, matches)
 	}
-	board, err := h.queryReleaseBoard(c.Request.Context(), scope, "", source, c.Query("text"), keep)
+	var board *releaseBoard
+	var err error
+	if source != "" {
+		board, err = h.queryReleaseBoard(c.Request.Context(), scope, "", source, c.Query("text"), keep)
+	} else {
+		key := boardAudience{Tenant: tid, Scope: scope, UserID: uid, Username: user, View: view, Text: c.Query("text"), All: all}
+		board, err = h.listReleaseGroups(c.Request.Context(), key, c.Query("refresh") == "1", keep)
+	}
 	if err != nil {
 		c.JSON(500, gin.H{"message": "读取 DDL 版本对照失败"})
 		return nil
@@ -133,7 +140,7 @@ func (h *TicketHandler) visibleReleaseBoard(c *gin.Context, tid string) *release
 	board.Manage = localAdmin
 	board.Correct = localAdmin || h.canCorrectRelease(c)
 	board.Audit = audit
-	filtered := make([]releaseRow, 0)
+
 	// A whitelist grants the overview, not cross-tenant SQL access.
 	crossDetail := audit || middleware.IsAdminRole(middleware.Role(c)) || h.userInDBATenant(uid)
 	if global && !crossDetail {
@@ -201,9 +208,8 @@ func (h *TicketHandler) visibleReleaseBoard(c *gin.Context, tid string) *release
 				}
 			}
 		}
-		filtered = append(filtered, *r)
 	}
-	board.Data = filtered
+
 	h.fillReleaseServiceNames(board.Data)
 	targets := board.Targets
 	board.Targets = nil

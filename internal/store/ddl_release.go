@@ -229,3 +229,22 @@ func (d *DB) BoardExecution(ctx context.Context, ids []string, visit func(tenant
 func (d *DB) BoardRevisions(ctx context.Context, ids []string, visit func(tenant, id, instance, db, sha string)) error {
 	return d.visitReleaseDetails(ctx, ids, `SELECT tenant_id,issue_id,instance_id,db_name,logical_sha FROM tbl_db_revisions WHERE issue_id`, visit)
 }
+
+// BoardRevision checks the visible PostgreSQL row versions in one statement.
+// Unlike max(updated_at), this detects deletes, same-second edits and commits
+// by other processes. Avoid reading SQL and execution payloads on cache hits.
+func (d *DB) BoardRevision(ctx context.Context, tenant string) (string, error) {
+	const stamp = "COALESCE(md5(string_agg(ctid::text || ':' || xmin::text, ',' ORDER BY ctid)), '-')"
+	const query = "SELECT concat_ws('/'," +
+		"(SELECT " + stamp + " FROM tbl_issues WHERE issue_type='ddl' AND status NOT IN ('deleted','superseded') AND (?='' OR tenant_id=?))," +
+		"(SELECT " + stamp + " FROM tbl_ddl_release_events WHERE (?='' OR tenant_id=?))," +
+		"(SELECT " + stamp + " FROM tbl_db_revisions WHERE (?='' OR tenant_id=?))," +
+		"(SELECT " + stamp + " FROM tbl_instances)," +
+		"(SELECT " + stamp + " FROM tbl_databases)," +
+		"(SELECT " + stamp + " FROM tbl_environments)," +
+		"(SELECT " + stamp + " FROM tbl_access_domains WHERE COALESCE(tenant_id,'')=?)," +
+		"(SELECT " + stamp + " FROM tbl_tenants))"
+	var revision string
+	err := d.QueryRowContext(ctx, query, tenant, tenant, tenant, tenant, tenant, tenant, tenant).Scan(&revision)
+	return revision, err
+}

@@ -136,7 +136,7 @@ type releaseBoard struct {
 
 func (h *TicketHandler) DDLReleaseCheck(c *gin.Context) {
 	if result := h.loadReleaseBoard(c); result != nil {
-		c.JSON(http.StatusOK, result)
+		sendReleasePage(c, result)
 	}
 }
 func (h *TicketHandler) loadReleaseBoard(c *gin.Context) *releaseBoard {

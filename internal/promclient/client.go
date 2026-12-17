@@ -169,14 +169,15 @@ func (c *Client) do(ctx context.Context, path string, q url.Values, timeout time
 	if err != nil {
 		return nil, err
 	}
-	if len(raw) == 0 {
-		return nil, fmt.Errorf("prometheus empty response")
-	}
+
 	if len(raw) >= maxBodyBytes {
 		return nil, fmt.Errorf("prometheus 响应过大（>%dMB），请缩小时间范围或增大 step", maxBodyBytes>>20)
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, promStatusError(resp.StatusCode, raw)
+		return nil, &HTTPError{StatusCode: resp.StatusCode, cause: promStatusError(resp.StatusCode, raw)}
+	}
+	if len(raw) == 0 {
+		return nil, fmt.Errorf("prometheus empty response")
 	}
 	var out apiResponse
 	if err := json.Unmarshal(raw, &out); err != nil {
@@ -198,6 +199,14 @@ func (c *Client) do(ctx context.Context, path string, q url.Values, timeout time
 	}
 	return samples, nil
 }
+
+// HTTPError retains the status even when a gateway returns no response body.
+type HTTPError struct {
+	StatusCode int
+	cause      error
+}
+
+func (e *HTTPError) Error() string { return e.cause.Error() }
 
 func promStatusError(status int, raw []byte) error {
 	msg := strings.TrimSpace(string(raw))

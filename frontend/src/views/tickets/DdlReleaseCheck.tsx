@@ -3,7 +3,8 @@ import type { TableProps } from 'antd'
 import React, { useMemo, useState } from 'react'
 import { useLocation, useNavigate } from 'react-router-dom'
 import { Alert, Button, Drawer, Input, Modal, Popover, Select, Space, Table, Tag, Typography } from 'antd'
-import api from '../../api/request'
+import { DdlPageCache } from './ddlPageCache'
+import api, { getAuthEpoch } from '../../api/request'
 
 import ReleaseVersions from './ReleaseVersions'
 import { useAppSelector } from '../../store'
@@ -23,61 +24,6 @@ import {
   TicketRef,
 } from './ddlRelease'
 import './DdlReleaseCheck.css'
-
-function ScrollableList({ children }: React.PropsWithChildren) {
-  const host = React.useRef<HTMLDivElement>(null)
-  const [scroll, setScroll] = useState({ left: 0, max: 0 })
-  const viewport = () => host.current?.querySelector<HTMLElement>('.ant-table-content')
-  React.useLayoutEffect(() => {
-    const el = viewport()
-    if (!el) return
-    const sync = () => {
-      const left = Math.round(el.scrollLeft)
-      const max = Math.max(0, el.scrollWidth - el.clientWidth)
-      setScroll((prev) => (prev.left === left && prev.max === max ? prev : { left, max }))
-    }
-    const observer = new ResizeObserver(sync)
-    observer.observe(el)
-    const table = el.querySelector('table')
-    if (table) observer.observe(table)
-    el.addEventListener('scroll', sync)
-    sync()
-    return () => {
-      observer.disconnect()
-      el.removeEventListener('scroll', sync)
-    }
-  }, [])
-  const move = (direction: number) => {
-    const el = viewport()
-    if (el) el.scrollLeft += direction * Math.round(el.clientWidth * 0.65)
-  }
-  return (
-    <div className="ddl-grid" ref={host}>
-      {scroll.max > 0 && (
-        <div className="ddl-scroll">
-          <Button size="small" aria-label="向左滚动" disabled={scroll.left <= 0} onClick={() => move(-1)}>
-            ←
-          </Button>
-          <input
-            type="range"
-            aria-label="左右滚动变更列表"
-            min={0}
-            max={scroll.max}
-            value={scroll.left}
-            onChange={(e) => {
-              const el = viewport()
-              if (el) el.scrollLeft = e.currentTarget.valueAsNumber
-            }}
-          />
-          <Button size="small" aria-label="向右滚动" disabled={scroll.left >= scroll.max} onClick={() => move(1)}>
-            →
-          </Button>
-        </div>
-      )}
-      {children}
-    </div>
-  )
-}
 
 const tone = (s: string) =>
   ({
@@ -155,9 +101,17 @@ const blank = {
 
 export default function DdlReleaseCheck() {
   const location = useLocation()
+  const user = useAppSelector((s) => s.auth.user)
+  const identity = [getAuthEpoch(), user.id, user.username, user.role, user.tenant_id, user.current_tenant]
+  return <ReleaseBoard key={JSON.stringify([...identity, location.search])} />
+}
+
+function ReleaseBoard() {
+  const location = useLocation()
   const navigate = useNavigate()
   const ddlAllowed = pathAllowed('/ops/ddl', collectPaths(useAppSelector((s) => s.auth.menus)))
-  const [query, set] = useState({ ...blank, ticket: new URLSearchParams(location.search).get('ticket') || '' })
+  const ticket = new URLSearchParams(location.search).get('ticket') || ''
+  const [query, set] = useState({ ...blank, ticket, view: ticket ? 'all' : '' })
   const [result, setResult] = useState<Response>()
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState(false)
@@ -166,24 +120,45 @@ export default function DdlReleaseCheck() {
   const [selected, select] = useState('')
   const [page, setPage] = useState(1)
   const request = React.useRef(0)
-  async function load() {
+  const controller = React.useRef<AbortController>()
+  const cache = React.useRef(new DdlPageCache<Response>())
+  const typing = React.useRef(false)
+  const timer = React.useRef<number>()
+  const load = () => {
+    window.clearTimeout(timer.current)
+    return fetchPage(true)
+  }
+  async function fetchPage(force = false) {
+    controller.current?.abort()
+    controller.current = new AbortController()
+    const { signal } = controller.current
+    if (force) cache.current.clear()
+    const epoch = getAuthEpoch()
+    const key = JSON.stringify([epoch, query, page])
+    const prior = cache.current.get(key)
     const id = ++request.current
     setBusy(true)
     try {
       const res = await api.get('/tickets/ddl-release-check', {
         silent: true,
-        params: { ...query, page },
+        signal,
+        params: { ...query, page, refresh: force ? 1 : undefined },
+        headers: prior ? { 'If-None-Match': prior.etag } : {},
+        validateStatus: (status) => status === 200 || (status === 304 && !!prior),
       })
-      if (id !== request.current) return
-      setResult(res.data)
+      if (id !== request.current || epoch !== getAuthEpoch()) return
+      const data: Response = res.status === 304 ? prior!.data : res.data
+      if (res.status === 200) cache.current.put(key, res.headers.etag, data)
+      setResult(data)
       const deepLink = new URLSearchParams(location.search).get('ticket')
-      if (deepLink && query.ticket === deepLink && openTicket.current === deepLink && res.data.data?.length === 1) {
-        select(res.data.data[0].test_ticket_id)
+      if (deepLink && query.ticket === deepLink && openTicket.current === deepLink && data.data?.length === 1) {
+        select(data.data[0].test_ticket_id)
         openTicket.current = ''
       }
       setError(false)
     } catch {
       if (id === request.current) {
+        cache.current.clear()
         setResult(undefined)
         setError(true)
         select('')
@@ -195,20 +170,16 @@ export default function DdlReleaseCheck() {
     }
   }
   const active = useAppSelector((s) => s.tabs.activeKey)
-  const openTicket = React.useRef('')
-  React.useEffect(() => {
-    const ticket = new URLSearchParams(location.search).get('ticket') || ''
-    openTicket.current = ticket
-    set({ ...blank, ticket, view: ticket ? 'all' : '' })
-    setPage(1)
-    select('')
-  }, [location.search])
+  const openTicket = React.useRef(ticket)
   React.useEffect(() => {
     if (active.split('?')[0] !== '/ops/ddl-release') return
     setBusy(true)
-    const timer = window.setTimeout(() => void load(), 220)
+    const delay = typing.current ? 220 : 0
+    typing.current = false
+    timer.current = window.setTimeout(() => void fetchPage(), delay)
     return () => {
-      window.clearTimeout(timer)
+      window.clearTimeout(timer.current)
+      controller.current?.abort()
       request.current++
     }
   }, [active, query, page])
@@ -226,7 +197,10 @@ export default function DdlReleaseCheck() {
   const hint =
     detail && result && !error && detail.state === '待核实' ? correctionHint(detail, result.correct, result.audit) : ''
   const services = result?.global || !!result?.services?.length || !!query.service
-  const change = (key: keyof typeof blank, value?: string) => {
+  const change = (key: keyof typeof blank, value?: string, debounce = false) => {
+    if (key === 'status' && query.status === (value || '')) return
+    typing.current = debounce
+    select('')
     set((prev) => ({ ...prev, [key]: value || '' }))
     setPage(1)
   }
@@ -234,7 +208,7 @@ export default function DdlReleaseCheck() {
   React.useEffect(() => setField(undefined), [result, active])
   const textColumn = (title: string, getValue: (row: (typeof rows)[number]) => string | undefined) => ({
     title,
-    width: 156,
+    width: 150,
     render: (_: unknown, row: (typeof rows)[number]) => {
       const value = getValue(row)
       if (!value) return '—'
@@ -258,33 +232,21 @@ export default function DdlReleaseCheck() {
   const shown = rows
   const columns: NonNullable<TableProps<(typeof rows)[number]>['columns']> = [
     {
-      title: '上线状态 / 操作',
-      width: 155,
+      title: '状态',
+      width: 130,
       fixed: 'left',
       render: (_, r) => (
-        <div className="ddl-state">
-          <Tag title={r.reasons?.join('；')} color={tone(r.state)}>
-            {r.state}
-            {r.override ? ' · 人工' : ''}
-          </Tag>
-          <Space size={0}>
-            <Button size="small" type="link" onClick={() => select(r.test_ticket_id)}>
-              详情
-            </Button>
-            {canCorrect && r.writable && (r.kind !== 'prod' || r.prod_tickets?.[0]?.status === 'executed') && (
-              <Button size="small" type="link" onClick={() => edit({ row: r, initial: '' })}>
-                修正状态
-              </Button>
-            )}
-          </Space>
-        </div>
+        <Tag title={r.reasons?.join('；')} color={tone(r.state)}>
+          {r.state}
+          {r.override ? ' · 人工' : ''}
+        </Tag>
       ),
     },
-    { title: '测试 / 来源工单', width: 184, render: (_, r) => <Tickets items={r.test_tickets} /> },
-    { title: '生产工单', width: 184, render: (_, r) => <Tickets items={r.prod_tickets} /> },
+    { title: '测试工单', width: 165, render: (_, r) => <Tickets items={r.test_tickets} /> },
+    { title: '生产工单', width: 180, render: (_, r) => <Tickets items={r.prod_tickets} /> },
     {
-      title: '当前生产覆盖',
-      width: 202,
+      title: '生产覆盖',
+      width: 175,
       render: (_, r) => (
         <Button type="link" style={{ padding: 0 }} onClick={() => select(r.test_ticket_id)}>
           {coverage(r)}
@@ -293,7 +255,7 @@ export default function DdlReleaseCheck() {
       ),
     },
     textColumn('数据库', (r) => r.test_db),
-    textColumn('首条变更对象', (r) => r.object),
+    textColumn('变更对象', (r) => r.object),
     textColumn('变更摘要', (r) => (r.restricted ? '仅摘要' : r.summary)),
     ...(result?.global ? [textColumn('租户', (r) => r.tenant)] : []),
     ...(services ? [textColumn('关联服务', (r) => r.service_names?.join('、'))] : []),
@@ -308,6 +270,23 @@ export default function DdlReleaseCheck() {
         .sort()
         .at(-1),
     ),
+    {
+      title: '操作',
+      width: 150,
+      fixed: 'right',
+      render: (_, r) => (
+        <Space className="ddl-actions" size={10}>
+          <Button size="small" type="link" onClick={() => select(r.test_ticket_id)}>
+            详情
+          </Button>
+          {canCorrect && r.writable && (r.kind !== 'prod' || r.prod_tickets?.[0]?.status === 'executed') && (
+            <Button size="small" type="link" onClick={() => edit({ row: r, initial: '' })}>
+              修正状态
+            </Button>
+          )}
+        </Space>
+      ),
+    },
   ]
   const pending = shown.filter(
     (r) =>
@@ -332,7 +311,7 @@ export default function DdlReleaseCheck() {
       aria-label={label}
       placeholder={label}
       value={query[key]}
-      onChange={(e) => change(key, e.target.value)}
+      onChange={(e) => change(key, e.target.value, true)}
     />
   )
   return (
@@ -470,11 +449,11 @@ export default function DdlReleaseCheck() {
           </Typography.Paragraph>
         </Modal>
       )}
-      <ScrollableList>
+      <div className="ddl-grid" aria-busy={busy} {...(busy ? { inert: '' } : {})}>
         <Table
           size="middle"
           rowKey="test_ticket_id"
-          loading={busy}
+          loading={busy && !result}
           dataSource={shown}
           scroll={{ x: columns.reduce((sum, column) => sum + Number(column.width), 0) }}
           tableLayout="fixed"
@@ -489,7 +468,7 @@ export default function DdlReleaseCheck() {
           }}
           columns={columns}
         />
-      </ScrollableList>{' '}
+      </div>
       {editing && result?.correct && !error && (
         <StatusCorrection rows={[editing.row]} initial={editing.initial} close={() => edit(undefined)} reload={load} />
       )}
