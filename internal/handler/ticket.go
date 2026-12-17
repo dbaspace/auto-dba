@@ -37,8 +37,9 @@ import (
 )
 
 type TicketHandler struct {
-	Store     *store.DB
-	Secret    string
+	Store        *store.DB
+	releaseCache boardCache
+	Secret       string
 	Flashback *flashback.FlashbackImpl
 	Migration *dbmig.Engine
 	Archive   *archive.Engine
