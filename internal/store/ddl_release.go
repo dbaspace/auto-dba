@@ -239,6 +239,8 @@ func (d *DB) BoardRevision(ctx context.Context, tenant string) (string, error) {
 		"(SELECT " + stamp + " FROM tbl_issues WHERE issue_type='ddl' AND status NOT IN ('deleted','superseded') AND (?='' OR tenant_id=?))," +
 		"(SELECT " + stamp + " FROM tbl_ddl_release_events WHERE (?='' OR tenant_id=?))," +
 		"(SELECT " + stamp + " FROM tbl_db_revisions WHERE (?='' OR tenant_id=?))," +
+		"(SELECT " + stamp + " FROM tbl_ddl_change_groups)," +
+		"(SELECT " + stamp + " FROM tbl_logical_databases)," +
 		"(SELECT " + stamp + " FROM tbl_instances)," +
 		"(SELECT " + stamp + " FROM tbl_databases)," +
 		"(SELECT " + stamp + " FROM tbl_environments)," +

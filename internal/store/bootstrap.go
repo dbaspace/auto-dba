@@ -85,6 +85,9 @@ func (d *DB) migrateFast() error {
 			if err := d.ensureIssueVersionSchema(); err != nil {
 				return err
 			}
+			if err := d.ensureSrMaintenance(); err != nil {
+				return err
+			}
 			if err := d.ensureGateAuditSchema(); err != nil {
 				return err
 			}

@@ -89,7 +89,7 @@ func (e *Engine) PrecheckUpgrade(ctx context.Context, clusterID, targetReleaseID
 		res.add("cluster_status", true, cl.Status)
 	}
 
-	if err := e.rejectIfActiveChange(clusterID); err != nil {
+	if err := e.rejectIfActiveFEChange(clusterID); err != nil {
 		res.add("active_change", false, err.Error())
 	} else {
 		res.add("active_change", true, "无进行中的变更单")

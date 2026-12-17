@@ -1,3 +1,4 @@
+import LogicalDatabases from './LogicalDatabases'
 import React, { useEffect, useState } from 'react'
 import { Button, Drawer, Form, Input, Modal, Select, Space, Tag, Upload, message } from 'antd'
 import type { ColumnsType } from 'antd/es/table'
@@ -271,6 +272,7 @@ export default function BizServices() {
   return (
     <div>
       <Space style={{ marginBottom: 12 }} wrap>
+        <LogicalDatabases service/>
         <Select
           allowClear
           placeholder="状态"

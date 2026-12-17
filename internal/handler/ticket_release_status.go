@@ -27,10 +27,27 @@ func (r releaseRow) automaticStatus() string {
 		if r.Intent != "" {
 			return r.Intent
 		}
+		if r.Change != nil {
+			if r.ReadyToPublish && r.Change.Ready {
+				return "待发布"
+			}
+			return "测试中"
+		}
 		return "未关联生产单"
 	}
 	if r.Conclusion == ticketver.ConclusionHistoryDone {
 		return "历史已执行"
+	}
+	if r.Change != nil && len(r.Change.Targets) > 0 {
+		if r.PlannedDone == len(r.Change.Targets) {
+			if r.Change.Remaining != "" {
+				return "部分发布"
+			}
+			return "已上线"
+		}
+		if r.PlannedDone > 0 {
+			return "部分执行"
+		}
 	}
 	if r.ProdScope > 0 && r.ProdDone == r.ProdScope {
 		return "已上线"
@@ -40,6 +57,9 @@ func (r releaseRow) automaticStatus() string {
 		states[p.Status] = true
 	}
 	// A failed attempt does not cancel another successful production ticket.
+	if r.Change != nil && (states[store.StatusRunning] || states[store.StatusApproved] || states[store.StatusScheduled]) {
+		return "发布中"
+	}
 	if states[store.StatusFailed] && states[store.StatusExecuted] {
 		return "生产已执行"
 	}
@@ -75,6 +95,9 @@ func (r *releaseRow) resolveStatus(g boardGroup) {
 	var evidence []string
 	for _, side := range append(append([]releaseSide{}, g.tests...), g.prods...) {
 		evidence = append(evidence, side.evidenceHash())
+	}
+	if r.Change != nil {
+		evidence = append(evidence, releaseHash(r.Change))
 	}
 	sort.Strings(evidence)
 	r.snapshotKey = releaseHash([]any{evidence, r.Mapping})

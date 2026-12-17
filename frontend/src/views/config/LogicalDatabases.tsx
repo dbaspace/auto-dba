@@ -1,0 +1,195 @@
+import React, { useState } from 'react'
+import { Alert, Button, Drawer, Input, Modal, Popconfirm, Select, Space, Switch, Table, message } from 'antd'
+import api from '../../api/request'
+
+type Logical = {
+  id?: string
+  name: string
+  engine: string
+  members: string[]
+  services: string[]
+  revision?: number
+}
+type Target = { id: string; engine: string; db: string; env: string; name: string }
+type Catalog = { data: Logical[]; targets: Target[]; services: { id: string; name: string }[]; strict: boolean }
+const path = '/tickets/logical-databases'
+export default function LogicalDatabases({ service = false }: { service?: boolean }) {
+  const [catalog, setCatalog] = useState<Catalog>()
+  const [draft, edit] = useState<Logical>()
+  const [busy, setBusy] = useState(false)
+  const [prefix, setPrefix] = useState('')
+  const [filter, setFilter] = useState<string>()
+  async function load() {
+    const { data } = await api.get(path)
+    setCatalog(data)
+  }
+  async function save(action: string, row?: Logical, strict?: boolean) {
+    setBusy(true)
+    try {
+      await api.post(path, { ...row, action, strict })
+      edit(undefined)
+      message.success('已保存')
+      await load()
+    } finally {
+      setBusy(false)
+    }
+  }
+  const targets = catalog?.targets || []
+  const rows = catalog?.data || []
+  const services = (catalog?.services || []).map((s) => ({ label: s.name, value: s.id }))
+  const label = (t: Target) => [t.env, t.name, t.db].filter(Boolean).join(' / ')
+  const available = targets.filter(
+    (t) => t.engine === draft?.engine && !rows.some((l) => l.id !== draft?.id && l.members.includes(t.id)),
+  )
+  const matches = available.filter(
+    (t) => prefix && t.db.startsWith(prefix) && /^\d+$/.test(t.db.slice(prefix.length)),
+  )
+  return (
+    <>
+      <Button onClick={load}>{service ? '关联数据库' : '逻辑库管理'}</Button>
+      <Drawer
+        open={!!catalog}
+        onClose={() => {
+          setCatalog(undefined)
+          setFilter(undefined)
+        }}
+        title="当前租户 · 逻辑库与服务"
+        width={860}
+      >
+        <Space direction="vertical" style={{ width: '100%' }} size="middle">
+          <Alert message="仅维护当前租户已登记库和已授权服务的对应关系，不授予数据库权限。一个登记库只能属于一个逻辑库。" />
+          <Space wrap>
+            <Button
+              type="primary"
+              onClick={() => {
+                setPrefix('')
+                edit({ name: '', engine: '', members: [], services: [] })
+              }}
+            >
+              新建逻辑库
+            </Button>
+            <Select
+              showSearch
+              allowClear
+              style={{ width: 210 }}
+              value={filter}
+              options={services}
+              optionFilterProp="label"
+              onChange={setFilter}
+              placeholder="按服务筛选"
+            />
+            <Popconfirm
+              title="修改当前租户的服务匹配策略？"
+              description="仅对要求选择服务的租户生效。严格模式下，未绑定的库将无法提交 DDL。"
+              onConfirm={() => save('policy', undefined, !catalog?.strict)}
+            >
+              <Switch checked={catalog?.strict} loading={busy} />
+            </Popconfirm>
+            严格匹配服务
+          </Space>
+          <Table<Logical>
+            size="small"
+            rowKey="id"
+            dataSource={rows.filter((l) => !filter || l.services.includes(filter))}
+            expandable={{
+              expandedRowRender: (l) => (
+                <>
+                  {l.members.map((id) => (
+                    <div key={id}>
+                      {targets.find((t) => t.id === id)
+                        ? label(targets.find((t) => t.id === id)!)
+                        : '已失效的登记库'}
+                    </div>
+                  ))}
+                </>
+              ),
+            }}
+            columns={[
+              { title: '逻辑库', dataIndex: 'name' },
+              { title: '类型', dataIndex: 'engine' },
+              { title: '登记库', render: (_, l) => l.members.length },
+              {
+                title: '关联服务',
+                render: (_, l) =>
+                  l.services.map((id) => services.find((s) => s.value === id)?.label || '已失效').join('、') ||
+                  '未配置',
+              },
+              {
+                title: '操作',
+                render: (_, l) => (
+                  <Space>
+                    <Button
+                      type="link"
+                      onClick={() => {
+                        setPrefix('')
+                        edit(l)
+                      }}
+                    >
+                      编辑
+                    </Button>
+                    <Popconfirm title="解除全部关联并删除逻辑库？" onConfirm={() => save('delete', l)}>
+                      <Button type="link" danger>
+                        删除
+                      </Button>
+                    </Popconfirm>
+                  </Space>
+                ),
+              },
+            ]}
+          />
+        </Space>
+      </Drawer>
+      {draft && (
+        <Modal
+          title="维护逻辑库"
+          open
+          width={680}
+          onCancel={() => edit(undefined)}
+          confirmLoading={busy}
+          okButtonProps={{ disabled: !draft.name.trim() || !draft.members.length }}
+          onOk={() => save('save', draft)}
+        >
+          <Space direction="vertical" style={{ width: '100%' }}>
+            逻辑库名称
+            <Input value={draft.name} onChange={(e) => edit({ ...draft, name: e.target.value })} />
+            数据库类型
+            <Select
+              style={{ width: '100%' }}
+              disabled={!!draft.id}
+              value={draft.engine || undefined}
+              options={[...new Set(targets.map((t) => t.engine))].map((value) => ({ value }))}
+              onChange={(engine) => edit({ ...draft, engine, members: [] })}
+            />
+            已登记库（可勾选多个环境）
+            <Input.Search
+              placeholder="输入分库前缀，例如 db_member_，匹配数字后缀"
+              value={prefix}
+              onChange={(e) => setPrefix(e.target.value)}
+              enterButton={'选中 ' + matches.length + ' 个分库'}
+              onSearch={() =>
+                edit({ ...draft, members: [...new Set([...draft.members, ...matches.map((t) => t.id)])] })
+              }
+            />
+            <Select
+              style={{ width: '100%' }}
+              mode="multiple"
+              optionFilterProp="label"
+              value={draft.members}
+              options={available.map((t) => ({ label: label(t), value: t.id }))}
+              onChange={(members) => edit({ ...draft, members })}
+            />
+            已授权的在用服务
+            <Select
+              style={{ width: '100%' }}
+              mode="multiple"
+              value={draft.services}
+              options={services}
+              optionFilterProp="label"
+              onChange={(services) => edit({ ...draft, services })}
+            />
+          </Space>
+        </Modal>
+      )}
+    </>
+  )
+}

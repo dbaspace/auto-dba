@@ -15,6 +15,7 @@ import (
 	"auto-dba/internal/dbmig"
 	"auto-dba/internal/handler"
 	"auto-dba/internal/jobreg"
+	"auto-dba/internal/notify"
 	"auto-dba/internal/pgdiag"
 	"auto-dba/internal/pgspace"
 	"auto-dba/internal/sessionstore"
@@ -180,6 +181,37 @@ func RegisterPlatformJobs(r *jobreg.Registry, d Deps) {
 			return nil
 		}
 		return handler.RunIssueAutoCancelOnce(ctx, d.Ticket)
+	})
+
+	r.Register(jobreg.JobDesc{
+		Key: "sr.maintenance_notice", Name: "FE 维护到期提醒", Group: "ticket", Description: "提前 15 分钟提醒，超时每 30 分钟提醒，不自动启动",
+		ScheduleKind: jobreg.ScheduleInterval, DefaultSpec: "1m", Mutable: true, Triggerable: true, Pauseable: true, RiskLevel: jobreg.RiskLow, MisfirePolicy: jobreg.MisfireSkip,
+	}, func(ctx context.Context) error {
+		if d.Ticket == nil {
+			return nil
+		}
+		now := time.Now().Unix()
+		due, err := d.DB.DueSrMaintenances(now)
+		if err != nil {
+			return err
+		}
+		for _, m := range due {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			ok, err := d.DB.ClaimSrNotice(m, now)
+			if err != nil {
+				return err
+			}
+			if ok {
+				event := "维护即将到期"
+				if now >= m.ExpectedEndAt {
+					event = "维护已超时"
+				}
+				notify.SrMaintenance(d.DB, d.Ticket.Secret, m, event)
+			}
+		}
+		return nil
 	})
 
 	r.Register(jobreg.JobDesc{

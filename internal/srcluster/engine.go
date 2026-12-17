@@ -79,7 +79,7 @@ func (e *Engine) StartClusterInit(clusterID, operator string) (string, error) {
 	if cl.Status == store.SrClusterReady {
 		return "", fmt.Errorf("集群已就绪，请使用「重新初始化」（会先停服务并备份软件包与数据目录）")
 	}
-	if err := e.rejectIfActiveChange(clusterID); err != nil {
+	if err := e.rejectIfActiveFEChange(clusterID); err != nil {
 		return "", err
 	}
 	nodes, primary, err := e.validateInitTopology(clusterID)
@@ -138,7 +138,7 @@ func (e *Engine) MarkClusterReady(ctx context.Context, clusterID, operator strin
 	if err := canMarkClusterReady(cl.Status, len(nodes)); err != nil {
 		return err
 	}
-	if err := e.rejectIfActiveChange(clusterID); err != nil {
+	if err := e.rejectIfActiveFEChange(clusterID); err != nil {
 		return err
 	}
 	if !force {
@@ -184,7 +184,7 @@ func (e *Engine) StartClusterReinit(clusterID, operator string) (string, error) 
 	if err != nil || cl == nil {
 		return "", fmt.Errorf("集群不存在")
 	}
-	if err := e.rejectIfActiveChange(clusterID); err != nil {
+	if err := e.rejectIfActiveFEChange(clusterID); err != nil {
 		return "", err
 	}
 	// 上次 init/reinit 被取消后可能仍卡在 initializing；无活跃变更时允许重开
@@ -234,6 +234,14 @@ func (e *Engine) StartClusterReinit(clusterID, operator string) (string, error) 
 	return ch.ID, nil
 }
 
+func (e *Engine) rejectIfActiveFEChange(clusterID string) error {
+	if m, err := e.Store.ActiveSrMaintenance(clusterID); err != nil {
+		return err
+	} else if m != nil {
+		return fmt.Errorf("%s 正在维护，请先结束维护", m.Host)
+	}
+	return e.rejectIfActiveChange(clusterID)
+}
 func (e *Engine) rejectIfActiveChange(clusterID string) error {
 	list, err := e.Store.ListSrChanges(clusterID, 20)
 	if err != nil {
@@ -260,7 +268,9 @@ func (e *Engine) validateInitTopology(clusterID string) ([]store.SrNode, *store.
 	for i := range nodes {
 		n := &nodes[i]
 		if n.Component == "fe" {
-			feCount++
+			if feRole(n) != "OBSERVER" {
+				feCount++
+			}
 			if n.IsPrimaryFE {
 				primary = n
 			}
@@ -390,7 +400,7 @@ func buildInitSteps(nodes []store.SrNode, primary *store.SrNode) []store.SrChang
 		if n.Component != "fe" || n.ID == primary.ID {
 			continue
 		}
-		add("add_follower_"+n.ID, "ADD FOLLOWER "+n.Host, n.ID)
+		add("add_follower_"+n.ID, "ADD "+feRole(&n)+" "+n.Host, n.ID)
 		add("start_follower_"+n.ID, "从 FE --helper 启动", n.ID)
 	}
 	add("verify_frontends", "SHOW PROC '/frontends'", "")
@@ -542,18 +552,33 @@ func (e *Engine) runChange(changeID string) {
 		_ = e.Store.UpdateSrChangeStatus(changeID, store.SrChangeFailed, "集群不存在")
 		return
 	}
-	if err := e.ensureClusterRelease(cl); err != nil {
+	nodes, err := e.Store.ListSrNodes(ch.ClusterID)
+	fail := func(err error) {
 		_ = e.Store.UpdateSrChangeStatus(changeID, store.SrChangeFailed, err.Error())
-		if changeUpdatesClusterLifecycle(ch.Type) {
-			cl.Status = store.SrClusterFailed
-			_ = e.Store.UpdateSrCluster(cl)
-		}
+		e.markClusterFailedIfInitChange(changeID)
+	}
+	if err != nil {
+		fail(err)
 		return
 	}
-	nodes, _ := e.Store.ListSrNodes(ch.ClusterID)
 	nodeByID := map[string]*store.SrNode{}
 	for i := range nodes {
 		nodeByID[nodes[i].ID] = &nodes[i]
+	}
+	unlock, err := e.guardFE(ctx, ch, nodeByID)
+	if err != nil {
+		fail(err)
+		return
+	}
+	defer unlock()
+	if !maintenanceType(ch.Type) {
+		if err = e.ensureClusterRelease(cl); err != nil {
+			fail(err)
+			return
+		}
+	} else if len(ch.Steps) != 1 {
+		fail(fmt.Errorf("维护步骤缺失"))
+		return
 	}
 	if ch.Type == store.SrChangeUpgrade || ch.Type == store.SrChangeUpgradeRollback {
 		nodes = activeNodes(nodes)
@@ -574,7 +599,7 @@ func (e *Engine) runChange(changeID string) {
 		step.StartedAt = time.Now().Format(time.RFC3339)
 		_ = e.Store.UpdateSrChangeStep(&step)
 
-		err := e.execStep(ctx, cl, nodeByID, nodes, &step)
+		err := e.runCheckedStep(ctx, ch, cl, nodeByID, nodes, &step)
 		if err != nil {
 			step.Status = store.SrStepFailed
 			step.LogText = appendStepLine(step.LogText, time.Now(), "失败: "+err.Error())
@@ -604,6 +629,17 @@ func (e *Engine) runChange(changeID string) {
 	}
 	if extra := e.syncRegistryAfterChange(ch, cl); extra != "" {
 		msg += "；" + extra
+	}
+	if ch.Type == store.SrChangeRemoveFE && !e.Cfg.DryRun && len(ch.Steps) == 4 {
+		for _, st := range ch.Steps {
+			if strings.HasPrefix(st.StepKey, "drop_follower_") {
+				if err := e.Store.DeleteSrNode(st.NodeID); err != nil {
+					fail(err)
+					return
+				}
+				break
+			}
+		}
 	}
 	_ = e.Store.UpdateSrChangeStatus(changeID, store.SrChangeSuccess, msg)
 }
@@ -1046,7 +1082,7 @@ func (e *Engine) stepAddFollower(ctx context.Context, cl *store.SrCluster, n *st
 	if edit <= 0 {
 		edit = cl.FeEditPort
 	}
-	q := fmt.Sprintf(`ALTER SYSTEM ADD FOLLOWER "%s:%d"`, n.Host, edit)
+	q := fmt.Sprintf(`ALTER SYSTEM ADD %s "%s:%d"`, feRole(n), n.Host, edit)
 	if e.Cfg.DryRun {
 		step.LogText = "dry-run: " + q
 		return nil

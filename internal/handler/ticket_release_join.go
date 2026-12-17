@@ -13,10 +13,11 @@ import (
 
 // releaseGroup 是版本页的一行。tests 按创建时间从早到晚。单张对上时只有一张测试单。
 type releaseGroup struct {
-	tests []releaseSide
-	prods []releaseSide
-	sha   string
-	sql   string
+	explicit, confirmed bool
+	tests               []releaseSide
+	prods               []releaseSide
+	sha                 string
+	sql                 string
 }
 
 func (g releaseGroup) prodPtrs() []*releaseSide {

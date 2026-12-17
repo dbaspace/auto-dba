@@ -20,19 +20,24 @@ import (
 
 // SrClusterTicketPayload 存于 Issue.SQLContent。
 type SrClusterTicketPayload struct {
-	ClusterID    string        `json:"cluster_id"`
-	ClusterName  string        `json:"cluster_name"`
-	Action       string        `json:"action"`
-	NodeID       string        `json:"node_id,omitempty"`
-	ForceDrop    bool          `json:"force_drop,omitempty"`
-	ReleaseID    string        `json:"release_id,omitempty"`
-	Node         *store.SrNode `json:"node,omitempty"`
-	SoftwareBase string        `json:"software_base,omitempty"`
+	Host         string             `json:"host,omitempty"`
+	Environment  string             `json:"environment,omitempty"`
+	Role         string             `json:"role,omitempty"`
+	Minutes      int                `json:"minutes,omitempty"`
+	Check        *srcluster.FECheck `json:"fe_check,omitempty"`
+	ClusterID    string             `json:"cluster_id"`
+	ClusterName  string             `json:"cluster_name"`
+	Action       string             `json:"action"`
+	NodeID       string             `json:"node_id,omitempty"`
+	ForceDrop    bool               `json:"force_drop,omitempty"`
+	ReleaseID    string             `json:"release_id,omitempty"`
+	Node         *store.SrNode      `json:"node,omitempty"`
+	SoftwareBase string             `json:"software_base,omitempty"`
 }
 
 func validSrClusterTicketAction(a string) bool {
 	switch strings.ToLower(strings.TrimSpace(a)) {
-	case "add_node", "cluster_reinit", "upgrade", "remove_node", "restore_node":
+	case "add_node", "cluster_reinit", "upgrade", "remove_node", "restore_node", store.SrMaintenanceEnter:
 		return true
 	default:
 		return false
@@ -47,6 +52,8 @@ func srClusterActionLabel(a string) string {
 		return "重新初始化"
 	case "upgrade":
 		return "升级"
+	case store.SrMaintenanceEnter:
+		return "FE 临时维护"
 	case "remove_node":
 		return "下线节点"
 	case "restore_node":
@@ -90,6 +97,7 @@ func (h *SrClusterHandler) CreateTicket(c *gin.Context) {
 	tp := SrClusterTicketPayload{
 		ClusterID:   cl.ID,
 		ClusterName: cl.Name,
+		Environment: cl.Environment,
 		Action:      action,
 	}
 
@@ -102,6 +110,12 @@ func (h *SrClusterHandler) CreateTicket(c *gin.Context) {
 			if err != nil || n == nil || n.ClusterID != cl.ID {
 				c.JSON(http.StatusBadRequest, gin.H{"message": "节点不存在或不属于该集群"})
 				return
+			}
+			if n.Component == "fe" {
+				if _, x := h.eng().PrecheckFE(c.Request.Context(), cl, n, action); x != nil {
+					c.JSON(400, gin.H{"message": x.Error()})
+					return
+				}
 			}
 			tp.NodeID = nodeID
 		} else {
@@ -120,6 +134,12 @@ func (h *SrClusterHandler) CreateTicket(c *gin.Context) {
 			if bad := chk.Failed(blocking...); bad != nil {
 				c.JSON(http.StatusBadRequest, gin.H{"message": bad.Message, "data": chk})
 				return
+			}
+			if n.Component == "fe" {
+				if _, x := h.eng().PrecheckFE(c.Request.Context(), cl, n, action); x != nil {
+					c.JSON(400, gin.H{"message": x.Error()})
+					return
+				}
 			}
 			tp.Node = n
 			tp.SoftwareBase = softBase
@@ -179,7 +199,7 @@ func (h *SrClusterHandler) CreateTicket(c *gin.Context) {
 		NotifyIssueCreatedAsync(h.Store, h.Secret, issue)
 		c.JSON(http.StatusOK, gin.H{"data": gin.H{"issue": issue, "precheck": pre}})
 		return
-	case "remove_node":
+	case "remove_node", store.SrMaintenanceEnter:
 		nodeID, _ := body["node_id"].(string)
 		nodeID = strings.TrimSpace(nodeID)
 		if nodeID == "" {
@@ -190,6 +210,27 @@ func (h *SrClusterHandler) CreateTicket(c *gin.Context) {
 		if err != nil || n == nil || n.ClusterID != cl.ID {
 			c.JSON(http.StatusBadRequest, gin.H{"message": "节点不存在或不属于该集群"})
 			return
+		}
+		if action == store.SrMaintenanceEnter {
+			if n.Component != "fe" {
+				c.JSON(400, gin.H{"message": "仅支持 FE 临时维护"})
+				return
+			}
+			tp.Minutes, err = maintenanceInput(body, req.Description)
+			if err != nil {
+				c.JSON(400, gin.H{"message": err.Error()})
+				return
+			}
+		}
+		tp.Host = n.Host
+		if n.Component == "fe" {
+			p, x := h.eng().PrecheckFE(c.Request.Context(), cl, n, action)
+			if x != nil {
+				c.JSON(400, gin.H{"message": x.Error(), "data": p})
+				return
+			}
+			tp.Role = p.Role
+			tp.Check = &p
 		}
 		tp.NodeID = nodeID
 		if v, ok := body["force_drop"].(bool); ok {
@@ -396,13 +437,20 @@ func (h *SrClusterHandler) ExecuteSrClusterTicket(ctx context.Context, it *store
 			return res, nil
 		}
 		changeID, err = eng.StartUpgrade(tp.ClusterID, tp.ReleaseID, who)
+	case store.SrMaintenanceEnter:
+		n, x := h.Store.GetSrNode(tp.NodeID)
+		if x != nil || n == nil || n.ClusterID != tp.ClusterID {
+			err = fmt.Errorf("维护目标不存在")
+			break
+		}
+		changeID, err = eng.StartMaintenance(n, who, srcluster.MaintenanceRequest{IssueID: it.ID, Reason: it.Description, Host: tp.Host, Role: tp.Role, Minutes: tp.Minutes})
 	case "remove_node":
 		if strings.TrimSpace(tp.NodeID) == "" {
 			res.Success = false
 			res.Message = "缺少 node_id"
 			return res, nil
 		}
-		changeID, err = eng.StartRemoveNode(tp.ClusterID, tp.NodeID, who, tp.ForceDrop)
+		changeID, err = eng.StartApprovedRemoval(tp.ClusterID, tp.NodeID, who, tp.ForceDrop, tp.Host, tp.Role)
 	case "restore_node":
 		if strings.TrimSpace(tp.NodeID) == "" {
 			res.Success = false

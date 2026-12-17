@@ -14,9 +14,10 @@
 | 重新初始化 | `cluster_reinit` |
 | 升级 | `upgrade`（建单前须 precheck 通过） |
 | 下线节点 | `remove_node` |
+| FE 临时维护 | `maintenance_enter`，审批后停机，保留成员 |
 | 恢复节点（撤销 BE 在线缩容） | `restore_node`（建单时校验该 BE 仍处于下线状态，见 §9.2） |
 
-启停 / 重启 / 配置下发仍可直连变更 API。审批人：`assigned_to` 或全局 `sync_default_approver`，并受 `issue_global_approver_whitelist` 约束；两者都为空时建单返回 400「请选择审批人」。
+生产 FE 停机须走临时维护审批。其他启停、重启及配置下发沿用变更 API，生产 FE 重启前检查多数派。审批人：`assigned_to` 或全局 `sync_default_approver`，并受 `issue_global_approver_whitelist` 约束；两者都为空时建单返回 400「请选择审批人」。
 
 页面审批人为必选下拉，默认选第一个：下线 / 加入节点按该节点所在主机加载；重新初始化 / 升级按集群全部节点所在主机的审批人合集加载。节点主机解析顺序：节点 `host_instance_id` → 节点 Agent 的 `host_instance_id` → 按地址匹配主机实例。
 
@@ -91,8 +92,8 @@ flowchart LR
 | 能力 | 说明 |
 |------|------|
 | 集群部署 | 选环境与版本 → 角色与节点 → **预检** → 装机/盘初始化 → conf/unit 下发 → systemctl → SQL 登记 → **SHOW PROC 核验** |
-| 新增节点 | 按 FE/BE 分支；FE 须保持**奇数**节点 |
-| 删除节点 | FE：`DROP FOLLOWER`；BE：默认 `DECOMMISSION`，危险备选 `DROP BACKEND` |
+| 新增节点 | 按 FE/BE 分支；投票 FE 须保持**奇数** |
+| 删除节点 | FE 按实时角色执行 `DROP FOLLOWER` 或 `DROP OBSERVER`；BE：默认 `DECOMMISSION`，危险备选 `DROP BACKEND` |
 | 节点重启 | `systemctl restart fe-{port}` / `be-{port}` |
 | 集群升级 | 只换软件版本；**禁止变更数据目录** |
 | 配置管理 | 集群配置统一管理、统一下发（`config_apply`） |
@@ -309,7 +310,7 @@ agents_health
 | 固定 | `verify_backends` | SHOW PROC '/backends' | 控制面→FE | 全行 Alive |
 | 固定 | `finalize` | 标记集群就绪 | 控制面 | 步骤日志；`runChange` 成功后集群 → `ready` |
 
-前置校验（`StartClusterInit`，拼步骤前失败则不开单）：每节点已绑 `agent_id`；FE 奇数；唯一 `is_primary_fe`；环境允许所选 `release_id`。
+前置校验（`StartClusterInit`，拼步骤前失败则不开单）：每节点已绑 `agent_id`；投票 FE 奇数；唯一 `is_primary_fe`；环境允许所选 `release_id`。
 
 长任务 Agent 回 `job_id`，控制面轮询 `/v1/sr/jobs/:id`；短任务同步 HTTP。初始化「完成」以变更单 **success** 且 FE/BE `SHOW PROC` 核验通过为准；init/reinit 任一步失败 → 变更单 `failed`，集群 `failed`（UI 显示「初始化失败」），可 `RetryChange`。
 
@@ -493,7 +494,7 @@ WantedBy=multi-user.target
 | 端口 **9030**（或配置的 http_port） | 未被占用；亦为 mysql 登录端口 |
 | Java | 存在 java；升级时按 `SrRelease` 的 JDK 范围校验并可自动安装（见 [11.1](#111-jdk-检查与自动安装)） |
 | 基础目录 | `{software_base}/fe` 不存在则提示创建；已存在则提示状态 |
-| **FE 奇数** | 变更后 FE 总数必须为 1/3/5…；**偶数检查不通过** |
+| **FE 奇数** | 变更后投票 FE 数必须为 1/3/5…；**偶数检查不通过** |
 
 ### 7.2 BE 预检
 
@@ -571,7 +572,15 @@ flowchart TB
 ALTER SYSTEM DROP FOLLOWER "host:9010";
 ```
 
-随后 `systemctl stop` 并清理。删后剩余 FE 数仍须为奇数。
+上例适用于 Follower。Observer 使用 `DROP OBSERVER`，加入时使用 `ADD OBSERVER`，不计入投票数。永久下线先确认目标已离开成员列表，再停服务、复核并同步平台登记。生产投票成员从 3 变为 2 会在建单前阻断。首 FE、当前 Leader 和平台连接入口须先转移。
+
+### 8.3 FE 临时维护
+
+1. 在节点列表选择「临时维护」，检查目标、实时角色、日志和多数派。3 个投票成员维护 1 个时，剩余 2 个必须同时在线。当前 Leader 不能直接维护。
+2. 人工摘除业务流量或确认无需摘除，填写原因和预计时长（1 至 1440 分钟），确认风险后提交。平台不修改外部负载均衡。
+3. 审批通过后，执行器取得集群锁，重新检查现场，登记维护记录，通过 Agent 停止目标服务并验证离线及剩余投票成员。全程保留成员和元数据。维护期间阻断冲突的 FE 操作，允许启动其他异常 FE 恢复多数派。
+4. 在「结束维护」中确认启动，无需二次审批。平台检查原成员仍在，启动后等待在线和日志追平。验证失败时保留维护记录，核对现场后可再次结束维护。成功后人工确认恢复流量。
+5. 预计到期前 15 分钟和到期时提醒，超时每 30 分钟提醒，页面可延期一小时。依赖系统任务 `sr.maintenance_notice` 和工单通知渠道，不自动启动。仅对维护中已停止的目标匹配同租户、集群任务名、FE 指标地址、`app=fe-StarRocks` 的简单 `up == 0` 告警静默，其他告警继续生效。
 
 ---
 
@@ -907,7 +916,7 @@ update-alternatives --set javac /home/jdk-21.0.4/bin/javac
 | 禁止无角色 | 每个节点必须 `component=fe\|be` |
 | FE 奇数 | 1/3/5… |
 | 唯一首 FE | bootstrap，`start_fe.sh` **不带** `--helper` |
-| 其余 FE | `fe_role=follower\|observer`，**不可**指定 leader；初始化走 `ADD FOLLOWER` + `--helper` |
+| 其余 FE | `fe_role=follower\|observer`，**不可**指定 leader；按角色执行 `ADD FOLLOWER` 或 `ADD OBSERVER` + `--helper` |
 | BE | 无子角色；初始化含 `disk/init` → 装到 `software_base/be` → `ADD BACKEND` |
 | Agent | 每节点必绑健康 Node Agent |
 

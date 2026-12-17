@@ -1,3 +1,4 @@
+import LogicalDatabases from './LogicalDatabases'
 import React, { useEffect, useMemo, useRef, useState } from 'react'
 import { Alert, Button, Checkbox, Dropdown, Input, InputNumber, Modal, Pagination, Popover, Radio, Select, Space, Tabs, Tag, message } from 'antd'
 import { SettingOutlined } from '@ant-design/icons'
@@ -1292,6 +1293,7 @@ export default function Databases() {
   return (
     <div className="ops-page">
       <div className="ops-filters db-filters">
+        {canEdit && <LogicalDatabases/>}
         <div className="filter-item filter-item-fixed">
           <span className="label">环境：</span>
           <Select

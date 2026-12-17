@@ -5,9 +5,11 @@ import (
 	"crypto/sha256"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 
 	"auto-dba/internal/store"
+ "auto-dba/internal/ticketver"
 )
 
 func boardTextKey(sql string) string {
@@ -84,6 +86,15 @@ func (h *TicketHandler) hydrateBoard(ctx context.Context, rows []releaseRow) err
 		if r.Restricted || r.SQLSnippet != "" {
 			continue
 		}
+		if r.Change != nil {
+			for _, m := range r.members {
+				if slices.Contains(r.Change.Tests, m.ID) && r.Change.Dispositions[m.ID] == "" {
+					ids = append(ids, m.ID)
+					index[m.ID] = releaseSide{issue: m, textKey: r.textKeys[m.ID]}
+				}
+			}
+			continue
+		}
 		ids = append(ids, r.TestTicketID)
 		index[r.TestTicketID] = releaseSide{issue: store.ReleaseDDL{TenantID: r.TenantID}, textKey: r.sqlKey}
 	}
@@ -93,6 +104,23 @@ func (h *TicketHandler) hydrateBoard(ctx context.Context, rows []releaseRow) err
 	}
 	for i := range rows {
 		if !rows[i].Restricted && rows[i].SQLSnippet == "" {
+			if ch := rows[i].Change; ch != nil {
+				var parts []string
+				for _, id := range ch.Tests {
+					if ch.Dispositions[id] == "" {
+						part := strings.TrimSpace(scripts[id])
+						if len(parts) > 0 && !strings.HasSuffix(parts[len(parts)-1], ";") {
+							parts[len(parts)-1] += "\n;"
+						}
+						parts = append(parts, part)
+					}
+				}
+				rows[i].SQLSnippet = strings.Join(parts, "\n")
+				if len(rows[i].members) > 0 {
+					rows[i].LogicalSHA = ticketver.LogicalSHA(store.IssueTypeDDL, rows[i].SQLSnippet, rows[i].members[0].NeedRollback)
+				}
+				continue
+			}
 			rows[i].SQLSnippet = strings.TrimSpace(scripts[rows[i].TestTicketID])
 		}
 	}

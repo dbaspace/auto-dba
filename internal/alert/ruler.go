@@ -99,6 +99,10 @@ func (r *Ruler) RunOnce(ctx context.Context) {
 		silences = nil
 	}
 
+	maintained, err := maintenanceEndpoints(ctx, r.Store)
+	if err != nil {
+		log.Printf("alert-ruler: FE maintenance lookup: %v", err)
+	}
 	sem := make(chan struct{}, promEvalConcurrency)
 	var wg sync.WaitGroup
 	results := make([]ruleEvalResult, len(rules))
@@ -196,7 +200,11 @@ func (r *Ruler) RunOnce(ctx context.Context) {
 				labels = registeredLabels(labels, inst)
 			}
 			seen[fp] = true
-			if err := r.upsertFiring(rule, labels, fp, ser.Value, sev, thr, forDur, now, silences); err != nil {
+			effective := silences
+			if muteMaintainedFE(maintained, rule, labels) {
+				effective = append(effective, store.AlertSilence{Matchers: "app=" + labels["app"]})
+			}
+			if err := r.upsertFiring(rule, labels, fp, ser.Value, sev, thr, forDur, now, effective); err != nil {
 				log.Printf("alert-ruler: upsert %s: %v", fp, err)
 			}
 		}

@@ -7,7 +7,7 @@ export type ChangeCategory = { key: ChangeCategoryKey; label: string; types: str
 /** StarRocks 集群变更分类；配置下发归扩缩容。 */
 export const SR_CHANGE_CATEGORIES: ChangeCategory[] = [
   { key: 'init', label: '初始化日志', types: ['cluster_init', 'cluster_reinit'] },
-  { key: 'run', label: '运行日志', types: ['start_node', 'stop_node', 'restart_node'] },
+  { key: 'run', label: '运行日志', types: ['start_node', 'stop_node', 'restart_node', 'maintenance_enter', 'maintenance_end'] },
   { key: 'upgrade', label: '升级日志', types: ['upgrade', 'upgrade_rollback'] },
   { key: 'scale', label: '扩缩容日志', types: ['add_fe', 'add_be', 'remove_fe', 'remove_be', 'decommission_be', 'recommission_be', 'config_apply', 'config_rollback'] },
 ]

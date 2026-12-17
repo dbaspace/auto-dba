@@ -3,6 +3,8 @@ import { useLocation, useNavigate, useParams } from 'react-router-dom'
 import { Alert, Avatar, Button, Checkbox, Descriptions, Input, Modal, Progress, Select, Spin, Tag, message } from 'antd'
 import ResponsiveTable from '../../components/ResponsiveTable'
 import api from '../../api/request'
+import { collectPaths, pathAllowed } from '../../constants/routes'
+import type { Release } from './ddlRelease'
 import { useAppDispatch, useAppSelector } from '../../store'
 import { closeTab, openTab, tabKey } from '../../store/tabsSlice'
 import CollapsibleSqlBlock from '../../components/CollapsibleSqlBlock'
@@ -459,6 +461,23 @@ export default function TicketDetail() {
   }
 
   const [item, setItem] = useState<any>(null)
+  const [findingGroup, findGroup] = useState(false)
+  async function continueChange() {
+    findGroup(true)
+    try {
+      const { data } = await api.get('/tickets/ddl-release-check', { params: { ticket: item.ticket_no, view: 'all' } })
+      const group = (data.data || []).find((r: Release) =>
+        r.can_create && r.change && r.test_tickets.some(t => t.ticket_id === item.id),
+      )
+      if (!group) {
+        message.info('当前工单没有可继续的测试变更组，请在关联版本中核对。')
+        return
+      }
+      navigate('/ops/ddl?continue=' + encodeURIComponent(group.test_ticket_id))
+    } finally {
+      findGroup(false)
+    }
+  }
   const [cdcBrief, setCdcBrief] = useState<{ mode: string; result: string } | null>(null)
   const [notifyAudits, setNotifyAudits] = useState<any[] | null>(null)
   const [canApproveFlag, setCanApproveFlag] = useState(false)
@@ -668,7 +687,16 @@ export default function TicketDetail() {
       fields.push({ key: 'exec', label: '执行结果', kind: 'pre', value: cloudExecResult(it) })
       return fields
     }
-    if (!isResourceApply) {
+    let sr: any
+    if (it.issue_type === 'sr_cluster') {
+      try { sr = JSON.parse(it.sql_content || '{}') } catch { /* 兼容历史工单 */ }
+    }
+    if (sr?.cluster_id) {
+      fields.push(
+        { key: 'db_type', label: '数据库类型', kind: 'type-tag', value: 'StarRocks' },
+        { key: 'db', label: '集群', kind: 'db-tag', value: [sr.environment, sr.cluster_name || sr.cluster_id].filter(Boolean).join(' / ') },
+      )
+    } else if (!isResourceApply) {
       const ddlExtra = it.issue_type === 'ddl' ? parseDDLApplyExtra(it.need_rollback) : null
       const multiSources = !!(ddlExtra && ddlExtra.sources.length >= 2)
       fields.push(
@@ -768,6 +796,13 @@ export default function TicketDetail() {
     if (it.sql_content && !isResourceApply) {
       const clusterOp =
         it.issue_type === 'sr_cluster' || it.issue_type === 'db_deploy' || it.issue_type === 'ha'
+      const check = sr?.fe_check
+      const summary = sr?.action === 'maintenance_enter' || sr?.action === 'remove_node' && sr?.host ? [
+        sr.action === 'maintenance_enter' ? `临时维护 ${sr.minutes} 分钟，保留成员，人工恢复` : (sr.force_drop ? '强制下线' : '下线节点'),
+        sr.host, sr.role,
+        check && `投票成员 ${check.voters} → ${check.after}，操作后在线 ${check.online_after}，多数派要求 ${check.quorum}`,
+        check && check.online_after === check.quorum && '无法再容忍投票 FE 故障',
+      ].filter(Boolean).join(' · ') : ''
       fields.push({
         key: 'sql',
         label:
@@ -776,8 +811,8 @@ export default function TicketDetail() {
             : it.issue_type === 'kafka'
               ? 'Kafka 操作'
               : '执行SQL',
-        kind: 'sql',
-        value: it.sql_content,
+        kind: summary ? 'pre' : 'sql',
+        value: summary || it.sql_content,
       })
       fields.push({
         key: 'schedule',
@@ -1751,6 +1786,9 @@ export default function TicketDetail() {
         <button type="button" className="back-link" onClick={backToTicketList}>
           ← 返回工单列表
         </button>
+        {item?.issue_type === 'ddl' && item.status === 'executed' && pathAllowed('/ops/ddl', collectPaths(menus)) && (
+          <Button type="link" loading={findingGroup} onClick={continueChange}>继续测试变更</Button>
+        )}
         {item?.issue_type === 'ddl' && (
           <Button type="link" onClick={() => navigate('/ops/ddl-release?ticket=' + encodeURIComponent(item.ticket_no))}>查看关联版本</Button>
         )}
@@ -2262,7 +2300,7 @@ export default function TicketDetail() {
           </aside>
 
           <section className="review-main">
-            {notifySummary ? (
+            {notifySummary && (item?.issue_type !== 'sr_cluster' || item.status === 'pending') ? (
               <Alert type={notifySummary.type} showIcon style={{ marginBottom: 12 }} message={notifySummary.text} />
             ) : null}
             <div className="sec-title">申请信息</div>

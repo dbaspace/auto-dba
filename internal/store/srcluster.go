@@ -206,6 +206,9 @@ type SrChangeStep struct {
 }
 
 func (d *DB) ensureSrClusterTables() error {
+	if err := d.ensureSrMaintenance(); err != nil {
+		return err
+	}
 	stmts := []string{
 		`CREATE TABLE IF NOT EXISTS tbl_sr_agents (
 			id TEXT PRIMARY KEY,

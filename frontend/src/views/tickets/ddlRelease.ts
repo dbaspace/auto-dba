@@ -10,6 +10,7 @@ export type TicketRef = {
   status?: string
 }
 export type Target = {
+  registered_id?: string
   env?: string
   tickets?: TicketRef[]
   blocked?: string
@@ -34,6 +35,11 @@ export type ChangeEvent = {
   targets?: string[]
 }
 export type Release = {
+  change?: {remaining?:string;id:string; name:string; revision:number; previous?:string; targets?:string[]; prods?:string[]; dispositions?:Record<string,string>}
+  change_instance?:string
+  change_services?:string
+  ready_to_publish?:boolean
+  planned_done?:number
   kind?: string
   link_state?: string
   tenant_id?: string
@@ -154,7 +160,7 @@ export function canPrepare(r: Release, db: Target) {
     !!r.can_create &&
     (!r.kind || r.kind === 'test') &&
     !r.override &&
-    r.test_tickets.length === 1 &&
+    (r.change ? r.ready_to_publish && (!r.change.targets?.length || r.change.targets.includes(db.registered_id||'')) : r.test_tickets.length === 1) &&
     !r.review &&
     !r.intent &&
     r.conclusion !== '历史已执行' &&

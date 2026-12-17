@@ -48,7 +48,7 @@ func (h *SrClusterHandler) Meta(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{"data": gin.H{
 		"change_types": []string{
 			store.SrChangeClusterInit, store.SrChangeClusterReinit, store.SrChangeAddFE, store.SrChangeAddBE,
-			store.SrChangeRestart, store.SrChangeStartNode, store.SrChangeStopNode,
+			store.SrChangeRestart, store.SrChangeStartNode, store.SrChangeStopNode, store.SrMaintenanceEnter, store.SrMaintenanceEnd,
 			store.SrChangeRemoveFE, store.SrChangeRemoveBE,
 			store.SrChangeDecommissionBE, store.SrChangeUpgrade, store.SrChangeConfigApply, store.SrChangeConfigRollback,
 		},
@@ -385,11 +385,18 @@ func (h *SrClusterHandler) GetCluster(c *gin.Context) {
 	h.enrichSrClusterTenants([]store.SrCluster{*cl})
 	nodes, _ := h.Store.ListSrNodes(cl.ID)
 	eng := h.eng()
+	maintenance, err := h.Store.ActiveSrMaintenance(cl.ID)
+	if err != nil {
+		c.JSON(500, gin.H{"message": "无法读取维护状态"})
+		return
+	}
 	c.JSON(http.StatusOK, gin.H{"data": gin.H{
-		"cluster":     cl,
-		"nodes":       nodes,
-		"instance":    eng.LinkedInstance(cl, nodes),
-		"monitor_job": eng.ClusterMonitor(cl, nodes),
+		"cluster":       cl,
+		"maintenance":   maintenance,
+		"production_fe": eng.ProductionFE(cl),
+		"nodes":         nodes,
+		"instance":      eng.LinkedInstance(cl, nodes),
+		"monitor_job":   eng.ClusterMonitor(cl, nodes),
 	}})
 }
 
@@ -605,7 +612,9 @@ func (h *SrClusterHandler) CreateCluster(c *gin.Context) {
 			return
 		}
 		if n.Component == "fe" {
-			feCount++
+			if n.IsPrimaryFE || !strings.EqualFold(strings.TrimSpace(n.FeRole), "observer") {
+				feCount++
+			}
 			// 不可指定部署为 leader；观测角色仅 follower/observer
 			role := strings.ToLower(strings.TrimSpace(n.FeRole))
 			if role == "leader" {
@@ -848,6 +857,10 @@ func (h *SrClusterHandler) DeleteCluster(c *gin.Context) {
 		c.JSON(http.StatusNotFound, gin.H{"message": "集群不存在"})
 		return
 	}
+	if m, x := h.Store.ActiveSrMaintenance(c.Param("id")); x != nil || m != nil {
+		c.JSON(409, gin.H{"message": "请先结束 FE 维护"})
+		return
+	}
 	// 仅删平台登记（集群/节点/变更/配置）；不停 FE/BE、不删 Node Agent、不删资源配置实例
 	if err := h.Store.DeleteSrCluster(exist.ID); err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"message": err.Error()})
@@ -953,6 +966,10 @@ func (h *SrClusterHandler) CreateNode(c *gin.Context) {
 func (h *SrClusterHandler) DeleteNode(c *gin.Context) {
 	if n, err := h.Store.GetSrNode(c.Param("nodeId")); err != nil || n == nil || n.ClusterID != c.Param("id") {
 		c.JSON(http.StatusNotFound, gin.H{"message": "节点不存在"})
+		return
+	}
+	if m, x := h.Store.ActiveSrMaintenance(c.Param("id")); x != nil || m != nil && m.NodeID == c.Param("nodeId") {
+		c.JSON(409, gin.H{"message": "请先结束 FE 维护"})
 		return
 	}
 	if err := h.Store.DeleteSrNode(c.Param("nodeId")); err != nil {

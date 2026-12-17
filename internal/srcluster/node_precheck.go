@@ -61,6 +61,13 @@ func (e *Engine) PrecheckAddNode(ctx context.Context, clusterID string, in AddNo
 	evalAddNode(res, f, in)
 
 	if !in.SkipAgentCalls {
+		if in.Node.Component == "fe" && f.Cluster != nil && f.Cluster.Status == store.SrClusterReady {
+			if p, err := e.CheckFE(ctx, f.Cluster, in.Node, "add_node"); err != nil {
+				res.Set("fe_count", false, err.Error())
+			} else {
+				res.Set("fe_count", true, fmt.Sprintf("实时投票成员 %d → %d，新增 %s", p.Voters, p.After, p.Role))
+			}
+		}
 		e.addNodeAgentChecks(ctx, res, f, in.Node)
 	}
 	return res.Finish()
@@ -112,7 +119,9 @@ func evalAddNode(res *nodecheck.Result, f addNodeFacts, in AddNodeCheckInput) {
 	hasPrimary := false
 	for _, x := range f.Nodes {
 		if x.Component == "fe" {
-			feCount++
+			if feRole(&x) != "OBSERVER" {
+				feCount++
+			}
 			if x.IsPrimaryFE {
 				hasPrimary = true
 			}
@@ -135,8 +144,8 @@ func evalAddNode(res *nodecheck.Result, f addNodeFacts, in AddNodeCheckInput) {
 			res.Add("role_rule", false, "集群已有首 FE，不能再勾选「首 FE」")
 		default:
 			res.Add("role_rule", true, fmt.Sprintf("FE 子角色 %s", n.FeRole))
-			if after := feCount + 1; after%2 == 0 {
-				res.Warn("fe_count", fmt.Sprintf("扩容后 FE 共 %d 个（偶数），扩容编排要求 FE 总数为奇数，需再添加一个 FE", after))
+			if after := feCount + 1; after%2 == 0 && feRole(n) != "OBSERVER" {
+				res.Warn("fe_count", fmt.Sprintf("登记投票 FE 预计 %d 个（偶数），以实时拓扑预检为准", after))
 			}
 		}
 	} else {

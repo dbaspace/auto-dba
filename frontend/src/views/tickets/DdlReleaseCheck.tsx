@@ -9,6 +9,7 @@ import api, { getAuthEpoch } from '../../api/request'
 import ReleaseVersions from './ReleaseVersions'
 import { useAppSelector } from '../../store'
 import { collectPaths, pathAllowed } from '../../constants/routes'
+import ChangeActions from './ChangeActions'
 import ReleaseActions, { StatusCorrection } from './ReleaseActions'
 import {
   canPrepare,
@@ -242,14 +243,15 @@ function ReleaseBoard() {
         </Tag>
       ),
     },
+    { title:'变更组', width:175, render:(_,r)=>r.change ? <Button type="link" size="small" onClick={()=>select(r.test_ticket_id)}>{r.change.id}</Button> : '—' },
     { title: '测试工单', width: 165, render: (_, r) => <Tickets items={r.test_tickets} /> },
     { title: '生产工单', width: 180, render: (_, r) => <Tickets items={r.prod_tickets} /> },
     {
       title: '生产覆盖',
-      width: 175,
+      width: 225,
       render: (_, r) => (
         <Button type="link" style={{ padding: 0 }} onClick={() => select(r.test_ticket_id)}>
-          {coverage(r)}
+          {r.change?.targets?.length ? '本次 '+r.planned_done+'/'+r.change.targets.length+' · ' : ''}{coverage(r)}
           {r.new_targets?.length ? <Tag color="orange">新增 {r.new_targets.length}</Tag> : null}
         </Button>
       ),
@@ -334,7 +336,7 @@ function ReleaseBoard() {
             </Button>
           ))}
         </Space>
-        {searchInput('ticket', '测试 / 生产工单号')}
+        {searchInput('ticket', '工单号 / 变更组')}
         {searchInput('db', '数据库')}
         {searchInput('text', '表名 / SQL')}
         <Popover
@@ -487,7 +489,7 @@ function ReleaseBoard() {
               匹配方式　{detail.method} ·{' '}
               {detail.mapping?.length
                 ? '按已配置的生产库映射'
-                : detail.prefix
+                : detail.method?.includes('逻辑库映射') ? '按逻辑库已绑定的生产库统计' : detail.prefix
                   ? '分库前缀 ' + detail.prefix
                   : detail.prod_tickets?.length
                     ? '按同名库及生产工单目标估算'
@@ -534,6 +536,15 @@ function ReleaseBoard() {
                   </>
                 )}
             </Space>
+            {detail.change && <div>
+              <strong>{detail.change.id} · {detail.change.name}</strong>
+              {detail.change.remaining && <Alert type="warning" message={"剩余待发布　"+detail.change.remaining}/>}
+              {detail.change.previous && <div>上一批次　{detail.change.previous}</div>}
+              {!!detail.change.targets?.length && <div>本次发布覆盖　{detail.planned_done}/{detail.change.targets.length}</div>}
+              {detail.test_tickets.map(t=><div key={t.ticket_id}>{t.ticket_no} · {detail.change?.dispositions?.[t.ticket_id] || '纳入发布'}</div>)}
+              {ddlAllowed && detail.can_create && <Button onClick={()=>navigate('/ops/ddl?continue='+detail.test_ticket_id)}>继续变更</Button>}
+            </div>}
+            {(result?.manage || detail.change && detail.can_create) && detail.writable && detail.kind==='test' && <ChangeActions admin={!!result?.manage} key={detail.test_ticket_id+String(detail.change?.revision)} row={detail} reload={load}/>}
             <div>关联服务　{detail.service_names?.join('、') || '—'}</div>
             <div>
               {detail.kind === 'other' ? '来源工单' : '测试工单'}　

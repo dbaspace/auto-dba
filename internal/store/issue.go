@@ -77,6 +77,11 @@ func (d *DB) CreateIssue(it *Issue) error {
 		if err := d.snapshotDDLService(tx, it); err != nil {
 			return err
 		}
+		if it.ChangeEdit != nil {
+			if err := d.writeChange(tx, *it.ChangeEdit, it); err != nil {
+				return err
+			}
+		}
 		return d.insertInitialSQLVersionTx(tx, it)
 	})
 }

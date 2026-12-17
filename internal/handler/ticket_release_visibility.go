@@ -197,6 +197,9 @@ func (h *TicketHandler) visibleReleaseBoard(c *gin.Context, tid string) *release
 			r.CanCreate = false
 			r.Writable = false
 			r.Reasons = append(r.Reasons, "当前仅可查看摘要，请核对工单权限及库授权")
+			r.Change = nil
+			r.ChangeServices = ""
+			r.ChangeInstance = ""
 			r.SQLSnippet = ""
 			r.LogicalSHA = ""
 			r.Events = nil
@@ -221,6 +224,20 @@ func (h *TicketHandler) visibleReleaseBoard(c *gin.Context, tid string) *release
 		}
 	}
 	if source == "" {
+		if mode := c.Query("candidate"); mode != "" {
+			instance, name := c.Query("instance"), c.Query("db")
+			board.Data = slices.DeleteFunc(board.Data, func(r releaseRow) bool {
+				if !r.CanCreate || r.Change == nil || r.Intent != "" || r.Review {
+					return true
+				}
+				if mode == "test" {
+					return r.ChangeInstance != instance || r.TestDB != name || len(r.ProdTickets) > 0
+				}
+				return !r.ReadyToPublish || !slices.ContainsFunc(r.Databases, func(db releaseDB) bool {
+					return db.InstanceID == instance && db.DBName == name && !db.Landed && db.Blocked == "" && (len(r.Change.Targets) == 0 || slices.Contains(r.Change.Targets, db.RegisteredID))
+				})
+			})
+		}
 		board.paginate(c)
 		if global && scope != "" {
 			tenants, err := h.Store.ListTenants()
@@ -262,6 +279,9 @@ func (b *releaseBoard) paginate(c *gin.Context) {
 	for _, r := range b.Data {
 		b.Tenants[r.TenantID] = r.Tenant
 		matchTicket, matchDB, matchPerson := ticket == "", containsBoard(r.TestDB, q.Get("db")), false
+		if r.Change != nil && !exact {
+			matchTicket = matchTicket || containsBoard(r.Change.ID, ticket) || containsBoard(r.Change.Name, ticket)
+		}
 		for _, refs := range [][]prodTicket{r.TestTickets, r.ProdTickets} {
 			for _, t := range refs {
 				if t.Env != "" {

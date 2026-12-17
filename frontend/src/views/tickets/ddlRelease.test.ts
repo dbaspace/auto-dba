@@ -88,3 +88,16 @@ it('独立生产单及未完成测试单无法创建生产补单', () => {
     expect(statusOf(row)).toBe('定时执行')
   }
 })
+
+describe('变更组生产目标', () => {
+  it('多次测试合并后只能向冻结范围内尚未执行的库提交', () => {
+    const row = { kind: 'test', can_create: true, ready_to_publish: true,
+      change: { id: 'g', targets: ['a'] }, test_tickets: [{}, {}] } as Release
+    const db = { registered_id: 'a', landed: false } as Target
+    expect(canPrepare(row, db)).toBe(true)
+    expect(canPrepare(row, {...db, registered_id:'b'})).toBe(false)
+    expect(canPrepare({...row, ready_to_publish:false}, db)).toBe(false)
+    expect(canPrepare({...row, review:true}, db)).toBe(false)
+    expect(canPrepare({...row, change:undefined}, db)).toBe(false)
+  })
+})

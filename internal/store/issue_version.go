@@ -29,6 +29,9 @@ func IssueHasSQLVersion(issueType string) bool {
 }
 
 func (d *DB) ensureIssueVersionSchema() error {
+	if err := d.ensureDDLChanges(); err != nil {
+		return err
+	}
 	if err := d.ensureDDLReleaseEvents(); err != nil {
 		return err
 	}

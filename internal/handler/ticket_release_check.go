@@ -16,6 +16,7 @@ import (
 )
 
 type releaseSide struct {
+	fingerprint       string
 	textKey, evidence string
 	textMatch         bool
 	issue             store.ReleaseDDL
@@ -31,14 +32,20 @@ type prodDB struct {
 }
 
 type releaseRow struct {
-	textMatch  bool
-	sqlKey     string
-	TenantID   string `json:"tenant_id"`
-	Kind       string `json:"kind"`
-	LinkState  string `json:"link_state"`
-	Writable   bool   `json:"writable"`
-	Restricted bool   `json:"restricted,omitempty"`
-	members    []store.ReleaseDDL
+	Change                 *store.DDLChange `json:"change,omitempty"`
+	ChangeInstance         string           `json:"change_instance,omitempty"`
+	ChangeServices         string           `json:"change_services,omitempty"`
+	ReadyToPublish         bool             `json:"ready_to_publish,omitempty"`
+	PlannedDone            int              `json:"planned_done"`
+	fingerprints, textKeys map[string]string
+	textMatch              bool
+	sqlKey                 string
+	TenantID               string `json:"tenant_id"`
+	Kind                   string `json:"kind"`
+	LinkState              string `json:"link_state"`
+	Writable               bool   `json:"writable"`
+	Restricted             bool   `json:"restricted,omitempty"`
+	members                []store.ReleaseDDL
 
 	seq              int64
 	evidenceKey      string
@@ -176,6 +183,7 @@ func (h *TicketHandler) queryReleaseBoard(ctx context.Context, tid, prodID, test
 			missing = append(missing, it.InstanceID)
 		}
 		side := releaseSide{issue: it, group: groupOf(&meta), sha: ticketver.LogicalSHA(store.IssueTypeDDL, it.SQLContent, it.NeedRollback)}
+		side.fingerprint = changeKey(side)
 		side.textKey = boardTextKey(it.SQLContent)
 		side.textMatch = text != "" && containsBoard(it.SQLContent, text)
 		side.evidence = side.evidenceHash()
@@ -274,9 +282,25 @@ func (h *TicketHandler) queryReleaseBoard(ctx context.Context, tid, prodID, test
 		return buckets
 	}
 	board.targetBuckets = indexTargets(targets)
+	logical, err := h.Store.LogicalDatabases(tid)
+	if err != nil {
+		return nil, err
+	}
+	if len(logical) > 0 {
+		board.applyLogical(rows, logical, other)
+	}
 	nonProd := indexTargets(other)
 	board.fetchSQL = func(ids []string) (map[string]string, error) { return h.releaseScripts(ctx, board.byID, ids) }
-	groups := board.allGroups(rows)
+	changes, err := h.Store.DDLChanges(tid)
+	if err != nil {
+		return nil, err
+	}
+	explicit, remaining := board.explicitGroups(rows, changes)
+	groups := board.allGroups(remaining)
+	groups = append(groups, explicit...)
+	if len(explicit) > 0 {
+		sort.SliceStable(groups, func(i, j int) bool { return earlierRelease(latestChange(groups[j]), latestChange(groups[i])) })
+	}
 	if board.err != nil {
 		return nil, board.err
 	}
@@ -303,6 +327,9 @@ func (h *TicketHandler) queryReleaseBoard(ctx context.Context, tid, prodID, test
 		item := evidence.releaseRowFromGroup(g.releaseGroup, scope)
 		item.sqlKey = g.tests[0].textKey
 		item.Method = g.method
+		if _, ok := board.logical[mapKey(g.tests[0])]; ok {
+			item.Method += " · 逻辑库映射"
+		}
 		item.TenantID = test.TenantID
 		item.Kind = "test"
 		item.LinkState = "未关联生产"
@@ -325,6 +352,14 @@ func (h *TicketHandler) queryReleaseBoard(ctx context.Context, tid, prodID, test
 			}
 		}
 		refs := map[string]prodTicket{}
+		if g.change != nil {
+			item.fingerprints = map[string]string{}
+			item.textKeys = map[string]string{}
+			for _, m := range members {
+				item.fingerprints[m.issue.ID] = m.fingerprint
+				item.textKeys[m.issue.ID] = m.textKey
+			}
+		}
 		for _, m := range members {
 			t := m.issue
 			item.textMatch = item.textMatch || m.textMatch
@@ -411,6 +446,7 @@ func (h *TicketHandler) queryReleaseBoard(ctx context.Context, tid, prodID, test
 				}
 			}
 		}
+		item.setChange(g)
 		item.resolveStatus(g)
 		out = append(out, item)
 	}
@@ -431,13 +467,13 @@ func (e *boardEvidence) releaseRowFromGroup(g releaseGroup, scope []prodDB) rele
 
 	var matched []*releaseSide
 	for _, p := range prods {
-		if p.sha == g.sha && groupMatchesSQL(g, *p) {
+		if g.confirmed || !g.explicit && p.sha == g.sha && groupMatchesSQL(g, *p) {
 			matched = append(matched, p)
 		}
 	}
 	counted := landScope(scope, func(instanceID, dbName string) bool {
 		for _, p := range matched {
-			if e.revisions[[4]string{p.issue.ID, instanceID, dbName, g.sha}] {
+			if e.revisions[[4]string{p.issue.ID, instanceID, dbName, p.sha}] {
 				return true
 			}
 		}

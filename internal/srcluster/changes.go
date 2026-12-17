@@ -271,9 +271,10 @@ func (e *Engine) StartAddNode(clusterID, nodeID, operator string) (string, error
 	if n.Component == "be" {
 		typ = store.SrChangeAddBE
 	} else {
-		cnt, _ := e.Store.CountSrFENodes(clusterID)
-		if err := store.ValidateOddFE(cnt); err != nil {
-			return "", err
+		if !e.Cfg.DryRun {
+			if _, err = e.CheckFE(context.Background(), cl, n, "add_node"); err != nil {
+				return "", err
+			}
 		}
 	}
 	ch := &store.SrChange{ClusterID: clusterID, Type: typ, Status: store.SrChangePending, CreatedBy: operator}
@@ -288,7 +289,7 @@ func (e *Engine) StartAddNode(clusterID, nodeID, operator string) (string, error
 	add("agents_health", "探活 Agent")
 	add("precheck_all", "预检")
 	if n.Component == "fe" {
-		add("add_follower_"+n.ID, "ADD FOLLOWER")
+		add("add_follower_"+n.ID, "ADD "+feRole(n))
 		add("start_follower_"+n.ID, "--helper 启动")
 		add("verify_frontends", "SHOW PROC frontends")
 	} else {
@@ -365,6 +366,20 @@ func (e *Engine) startNodePower(clusterID, nodeID, operator, action string) (str
 	if strings.TrimSpace(n.SystemdUnit) == "" {
 		return "", fmt.Errorf("节点未配置 systemd_unit")
 	}
+	if n.Component == "fe" {
+		cl, x := e.Store.GetSrCluster(clusterID)
+		if x != nil || cl == nil {
+			return "", fmt.Errorf("集群不存在")
+		}
+		if action == "stop" && e.ProductionFE(cl) {
+			return "", fmt.Errorf("生产 FE 停机请提交临时维护工单")
+		}
+		if m, x := e.Store.ActiveSrMaintenance(clusterID); x != nil {
+			return "", x
+		} else if m != nil && (m.NodeID == n.ID || action == "stop") {
+			return "", fmt.Errorf("请使用结束维护恢复 FE")
+		}
+	}
 	typ := store.SrChangeStartNode
 	title := "启动 " + n.Host
 	stepKey := "start_node_" + n.ID
@@ -383,8 +398,12 @@ func (e *Engine) startNodePower(clusterID, nodeID, operator, action string) (str
 	return ch.ID, nil
 }
 
-// StartRemoveNode FE DROP FOLLOWER 或 BE DECOMMISSION（默认）/ DROP。
+// StartRemoveNode FE 按实时角色移除，BE DECOMMISSION（默认）/ DROP。
 func (e *Engine) StartRemoveNode(clusterID, nodeID, operator string, forceDropBE bool) (string, error) {
+	return e.StartApprovedRemoval(clusterID, nodeID, operator, forceDropBE, "", "")
+}
+
+func (e *Engine) StartApprovedRemoval(clusterID, nodeID, operator string, forceDropBE bool, host, role string) (string, error) {
 	cl, err := e.Store.GetSrCluster(clusterID)
 	if err != nil || cl == nil {
 		return "", fmt.Errorf("集群不存在")
@@ -392,6 +411,9 @@ func (e *Engine) StartRemoveNode(clusterID, nodeID, operator string, forceDropBE
 	n, err := e.Store.GetSrNode(nodeID)
 	if err != nil || n == nil || n.ClusterID != clusterID {
 		return "", fmt.Errorf("节点不存在")
+	}
+	if host != "" && n.Host != host {
+		return "", fmt.Errorf("下线目标已变化，请重新申请")
 	}
 	typ := store.SrChangeRemoveFE
 	if n.Component == "be" {
@@ -404,12 +426,15 @@ func (e *Engine) StartRemoveNode(clusterID, nodeID, operator string, forceDropBE
 			typ = store.SrChangeDecommissionBE
 		}
 	} else {
-		cnt, _ := e.Store.CountSrFENodes(clusterID)
-		if err := store.ValidateOddFE(cnt - 1); err != nil {
-			return "", fmt.Errorf("删除后 FE 数不合法: %w", err)
-		}
-		if n.IsPrimaryFE {
-			return "", fmt.Errorf("不可直接删除首 FE，请先切换")
+		if !e.Cfg.DryRun {
+			p, x := e.CheckFE(context.Background(), cl, n, "remove_node")
+			if x != nil {
+				return "", x
+			}
+			if role != "" && p.Role != role {
+				return "", fmt.Errorf("目标 FE 角色已变化，请重新申请")
+			}
+			n.FeRole = p.Role
 		}
 	}
 	ch := &store.SrChange{ClusterID: clusterID, Type: typ, Status: store.SrChangePending, CreatedBy: operator}
@@ -417,12 +442,16 @@ func (e *Engine) StartRemoveNode(clusterID, nodeID, operator string, forceDropBE
 		return "", err
 	}
 	seq := 0
+	var stepErr error
 	add := func(key, title string) {
+		if stepErr != nil {
+			return
+		}
 		seq++
-		_ = e.Store.CreateSrChangeStep(&store.SrChangeStep{ChangeID: ch.ID, Seq: seq, StepKey: key, Title: title, NodeID: nodeID})
+		stepErr = e.Store.CreateSrChangeStep(&store.SrChangeStep{ChangeID: ch.ID, Seq: seq, StepKey: key, Title: title, NodeID: nodeID})
 	}
 	if n.Component == "fe" {
-		add("drop_follower_"+n.ID, "DROP FOLLOWER")
+		add("drop_follower_"+n.ID, "DROP "+feRole(n))
 		add("stop_node_"+n.ID, "停止 FE")
 		add("verify_frontends", "SHOW PROC frontends")
 	} else {
@@ -431,6 +460,10 @@ func (e *Engine) StartRemoveNode(clusterID, nodeID, operator string, forceDropBE
 		}
 	}
 	add("finalize", "完成")
+	if stepErr != nil {
+		_ = e.Store.UpdateSrChangeStatus(ch.ID, store.SrChangeFailed, stepErr.Error())
+		return "", stepErr
+	}
 	go e.runChange(ch.ID)
 	return ch.ID, nil
 }
@@ -774,7 +807,7 @@ func (e *Engine) stepDropFollower(ctx context.Context, cl *store.SrCluster, n *s
 	if edit <= 0 {
 		edit = cl.FeEditPort
 	}
-	q := fmt.Sprintf(`ALTER SYSTEM DROP FOLLOWER "%s:%d"`, n.Host, edit)
+	q := fmt.Sprintf(`ALTER SYSTEM DROP %s "%s:%d"`, feRole(n), n.Host, edit)
 	if e.Cfg.DryRun {
 		step.LogText = "dry-run: " + q
 		return nil

@@ -40,13 +40,13 @@ type TicketHandler struct {
 	Store        *store.DB
 	releaseCache boardCache
 	Secret       string
-	Flashback *flashback.FlashbackImpl
-	Migration *dbmig.Engine
-	Archive   *archive.Engine
-	CDC       *cdc.Orchestrator
-	Backup    *backup.Engine
-	Cloud     *cloudsvc.Service
-	DNS       *DNSHandler
+	Flashback    *flashback.FlashbackImpl
+	Migration    *dbmig.Engine
+	Archive      *archive.Engine
+	CDC          *cdc.Orchestrator
+	Backup       *backup.Engine
+	Cloud        *cloudsvc.Service
+	DNS          *DNSHandler
 }
 
 type ticketCheckReq struct {
@@ -64,6 +64,12 @@ type ticketCheckReq struct {
 }
 
 type ticketSubmitReq struct {
+	ChangeID          string            `json:"change_id"`
+	ChangeRevision    int               `json:"change_revision"`
+	ChangeName        string            `json:"change_name"`
+	ChangeReason      string            `json:"change_reason"`
+	ChangeRemaining   string            `json:"change_remaining"`
+	ChangeTargets     []string          `json:"change_targets"`
 	ReleaseSource     string            `json:"release_source"`
 	ReleaseChanged    bool              `json:"release_changed"`
 	InstanceID        string            `json:"instance_id"`
@@ -413,6 +419,12 @@ func (h *TicketHandler) ListInstanceDatabases(c *gin.Context) {
 	}
 	if list == nil {
 		list = []store.Database{}
+	}
+	if c.Query("ddl_services") == "1" {
+		if links, err := h.visibleDDLBindings(viewerTid, list); err == nil {
+			c.JSON(200, gin.H{"data": list, "bindings": links})
+			return
+		}
 	}
 	c.JSON(http.StatusOK, gin.H{"data": list})
 }
@@ -1123,12 +1135,20 @@ func (h *TicketHandler) Submit(c *gin.Context) {
 		issue.VersionTargetSnap = ticketver.CanonicalTarget(issue.InstanceID, issue.Domain, issue.DatabaseID, issue.DBName, issue.NeedRollback)
 	}
 	if req.ReleaseSource != "" {
-		if !h.validateReleaseSource(c, issue, req.ReleaseSource, req.ReleaseChanged) {
+		if !h.validateReleaseSource(c, issue, req.ReleaseSource, req.ReleaseChanged, req.ChangeID) {
 			return
 		}
 		issue.ReleaseSource = req.ReleaseSource
 	}
+	if err := h.prepareChange(c, issue, req); err != nil {
+		c.JSON(400, gin.H{"message": err.Error()})
+		return
+	}
 	if err := h.Store.CreateIssue(issue); err != nil {
+		if errors.Is(err, store.ErrChangeConflict) {
+			c.JSON(409, gin.H{"message": err.Error()})
+			return
+		}
 		if errors.Is(err, store.ErrDuplicateRelease) {
 			c.JSON(http.StatusConflict, gin.H{"message": err.Error()})
 			return

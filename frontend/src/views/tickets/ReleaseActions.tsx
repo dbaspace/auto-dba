@@ -64,6 +64,7 @@ export default function ReleaseActions({
               </Button>
             ))}
           {(Object.keys(names) as Kind[])
+            .filter(k=>!row.change || !['link','unlink','reverse_link'].includes(k))
             .filter((k) => (row.kind === 'prod' ? k === 'reverse_link' : k !== 'reverse_link'))
             .map((k) => (
               <Button key={k} onClick={() => open(k)}>

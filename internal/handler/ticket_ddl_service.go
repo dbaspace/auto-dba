@@ -2,6 +2,7 @@ package handler
 
 import (
 	"net/http"
+	"slices"
 	"strings"
 
 	"github.com/gin-gonic/gin"
@@ -17,6 +18,7 @@ type ddlServiceOption struct {
 }
 
 type ddlServiceView struct {
+	Suggested       []string           `json:"suggested,omitempty"`
 	Required        bool               `json:"required"`
 	Split           bool               `json:"split"`
 	Locked          bool               `json:"locked"`
@@ -99,9 +101,28 @@ func (h *TicketHandler) previewDDLService(req ticketSubmitReq, submitting bool) 
 	if err != nil {
 		return view, "", err
 	}
+	bindings, strict, err := h.ddlBindings(owner, req)
+	if err != nil {
+		return view, "", err
+	}
 	for _, it := range options {
+		if slices.Contains(bindings, it.ID) {
+			view.Suggested = append(view.Suggested, it.ID)
+		} else if strict {
+			continue
+		}
 		view.Services = append(view.Services, ddlServiceOption{ID: it.ID, Name: it.Name})
 	}
+	slices.SortStableFunc(view.Services, func(a, b ddlServiceOption) int {
+		x, y := slices.Contains(bindings, a.ID), slices.Contains(bindings, b.ID)
+		if x == y {
+			return 0
+		}
+		if x {
+			return -1
+		}
+		return 1
+	})
 	var anchors []string
 	if strings.TrimSpace(req.SQLContent) != "" {
 		anchors, err = h.ddlServiceAnchors(owner, req)
@@ -125,6 +146,13 @@ func (h *TicketHandler) previewDDLService(req ticketSubmitReq, submitting bool) 
 		})
 	}
 	msg := ddlServiceMessage(out, len(view.Services) == 0)
+	if strict && (len(view.Suggested) == 0 || out.SaveID != "" && !boundServices(out.SaveID, view.Suggested)) {
+		view.Message = "当前租户要求服务与所选库匹配，请维护逻辑库及服务关联"
+		if submitting {
+			return view, "", errString(view.Message)
+		}
+		return view, "", nil
+	}
 	if submitting {
 		if msg != "" {
 			return view, "", errString(msg)
@@ -239,6 +267,13 @@ func (h *TicketHandler) alignRevisedDDLService(it *store.Issue, body ticketSubmi
 		k := h.knownDDLService(requiring[0], id)
 		return k.Found && k.Active && k.Granted
 	})
+	bindings, strict, err := h.ddlBindings(requiring[0], body)
+	if err != nil {
+		return err
+	}
+	if strict && !boundServices(it.BizServiceID, bindings) {
+		return errString("修订工单的服务与逻辑库绑定不一致")
+	}
 	return nil
 }
 

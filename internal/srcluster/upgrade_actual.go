@@ -12,10 +12,11 @@ import (
 
 // procVersionRow SHOW PROC '/frontends' 或 '/backends' 中一行的主机、版本、角色（仅 FE）与存活状态。
 type procVersionRow struct {
-	Host    string
-	Version string
-	Role    string
-	Alive   string
+	EditPort string
+	Host     string
+	Version  string
+	Role     string
+	Alive    string
 	// HTTPPort BE 的 HttpPort（探测 /varz）；FE 也可能有，缺省 0
 	HTTPPort int
 	// 以下 FE 为 StartTime，BE 为 LastStartTime；LastHeartbeat 两边都有
@@ -151,10 +152,15 @@ func queryProcRowsDB(ctx context.Context, db *sql.DB, path string, requireVersio
 		if s := cell(httpPortIdx); s != "" {
 			fmt.Sscanf(s, "%d", &httpPort)
 		}
+		role := strings.ToUpper(cell(roleIdx))
+		if path == "/frontends" && procTruthy(cell(col("ismaster"))) {
+			role = "LEADER"
+		}
 		out = append(out, procVersionRow{
+			EditPort: cell(col("editlogport")),
 			Host:     host,
 			Version:  cell(verIdx),
-			Role:     strings.ToUpper(cell(roleIdx)),
+			Role:     role,
 			Alive:    strings.ToLower(cell(aliveIdx)),
 			HTTPPort: httpPort,
 

@@ -1,0 +1,184 @@
+package srcluster
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"auto-dba/internal/store"
+	"github.com/go-mysql-org/go-mysql/mysql"
+	"github.com/go-mysql-org/go-mysql/server"
+	"github.com/google/uuid"
+)
+
+type mockMaintenanceFE struct {
+	server.EmptyHandler
+	stopped   atomic.Bool
+	mutations atomic.Int32
+}
+
+func (f *mockMaintenanceFE) HandleQuery(q string) (*mysql.Result, error) {
+	if !strings.HasPrefix(q, "SHOW PROC '/frontends'") {
+		f.mutations.Add(1)
+		return nil, fmt.Errorf("unexpected SQL %s", q)
+	}
+	rs, err := mysql.BuildSimpleResultset([]string{"IP", "Role", "Alive", "ReplayedJournalId", "EditLogPort", "IsMaster"}, [][]interface{}{
+		{"127.0.0.1", "FOLLOWER", "true", "101", "9010", "true"},
+		{"127.0.0.2", "FOLLOWER", "true", "101", "9010", "false"},
+		{"127.0.0.3", "FOLLOWER", fmt.Sprint(!f.stopped.Load()), "101", "9010", "false"},
+	}, false)
+	return &mysql.Result{Resultset: rs}, err
+}
+
+// Explicitly opt in with a disposable local PostgreSQL database, never app config.
+func TestSrMaintenanceRoundTrip(t *testing.T) {
+	dsn := os.Getenv("AUTO_DBA_SR_TEST_DSN")
+	if dsn == "" {
+		t.Skip("requires isolated AUTO_DBA_SR_TEST_DSN")
+	}
+	db, err := store.Open("postgres", dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	fe := &mockMaintenanceFE{}
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	go func() {
+		for {
+			c, x := ln.Accept()
+			if x != nil {
+				return
+			}
+			go func() {
+				defer c.Close()
+				conn, x := server.NewConn(c, "root", "", fe)
+				if x == nil {
+					for conn.HandleCommand() == nil {
+					}
+				}
+			}()
+		}
+	}()
+	var stops atomic.Int32
+	var failStart atomic.Bool
+	agent := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/sr/systemd/ctrl" {
+			var req SystemdCtrlReq
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				t.Error(err)
+			}
+			switch req.Action {
+			case "stop":
+				fe.stopped.Store(true)
+				stops.Add(1)
+			case "start":
+				if failStart.Load() {
+					http.Error(w, "test start failure", 500)
+					return
+				}
+				fe.stopped.Store(false)
+			case "reset-failed", "status":
+			default:
+				t.Errorf("unexpected action %s", req.Action)
+			}
+		}
+		fmt.Fprint(w, `{"ok":true,"message":"Active: active"}`)
+	}))
+	defer agent.Close()
+	a := &store.SrAgent{HostInstID: uuid.NewString(), Name: uuid.NewString(), BaseURL: agent.URL}
+	if err = db.CreateSrAgent(a); err != nil {
+		t.Fatal(err)
+	}
+	defer db.DeleteSrAgent(a.ID)
+	cl := &store.SrCluster{TenantID: store.DefaultTenantID, Name: uuid.NewString(), FeHost: "127.0.0.1", Environment: "prod", FeQueryPort: ln.Addr().(*net.TCPAddr).Port, Status: store.SrClusterReady}
+	if err = db.CreateSrCluster(cl); err != nil {
+		t.Fatal(err)
+	}
+	defer db.DeleteSrCluster(cl.ID)
+	defer db.Exec("DELETE FROM tbl_sr_node_maintenances WHERE cluster_id=?", cl.ID)
+	n := &store.SrNode{ClusterID: cl.ID, Host: "127.0.0.3", Component: "fe", AgentID: a.ID, HostInstanceID: a.HostInstID, Status: store.SrNodeReady, EditPort: 9010, SystemdUnit: "fe-test"}
+	if err = db.CreateSrNode(n); err != nil {
+		t.Fatal(err)
+	}
+	engine := New(db, "", Config{})
+	if _, err = engine.StartNodeStop(cl.ID, n.ID, "test"); err == nil {
+		t.Fatal("direct stop allowed")
+	}
+	if _, err = engine.PrecheckFE(context.Background(), cl, n, "remove_node"); err == nil || !strings.Contains(err.Error(), "奇数") {
+		t.Fatalf("remove precheck: %v", err)
+	}
+	wait := func(id string) string {
+		t.Helper()
+		for i := 0; i < 200; i++ {
+			ch, x := db.GetSrChange(id)
+			if x != nil {
+				t.Fatal(x)
+			}
+			if ch.Status == store.SrChangeFailed || ch.Status == store.SrChangeSuccess {
+				t.Log(ch.LogText)
+				return ch.Status
+			}
+			time.Sleep(50 * time.Millisecond)
+		}
+		t.Fatal("change timeout")
+		return ""
+	}
+	enter := func() string {
+		id, x := engine.StartMaintenance(n, "test", MaintenanceRequest{IssueID: uuid.NewString(), Host: n.Host, Role: "FOLLOWER", Minutes: 60, Reason: "test"})
+		if x != nil {
+			t.Fatal(x)
+		}
+		return id
+	}
+	first, second := enter(), enter()
+	if wait(first) == wait(second) || stops.Load() != 1 {
+		t.Fatal("expected exactly one successful maintenance")
+	}
+	m, err := db.ActiveSrMaintenance(cl.ID)
+	if err != nil || m == nil || m.Status != "active" {
+		t.Fatalf("maintenance %+v %v", m, err)
+	}
+	if err = db.ExtendSrMaintenance(m.ID, "test", 60); err != nil {
+		t.Fatal(err)
+	}
+	m, err = db.ActiveSrMaintenance(cl.ID)
+	if err != nil || m.ExpectedEndAt-m.StartedAt != 7200 {
+		t.Fatalf("extension %+v %v", m, err)
+	}
+	for i := 0; i < 2; i++ {
+		claimed, x := db.ClaimSrNotice(*m, m.ExpectedEndAt-100)
+		if x != nil || claimed != (i == 0) {
+			t.Fatalf("notice %v %v", claimed, x)
+		}
+	}
+	failStart.Store(true)
+	failed, x := engine.StartMaintenance(n, "operator", MaintenanceRequest{ID: m.ID, Host: n.Host})
+	if x != nil || wait(failed) != store.SrChangeFailed {
+		t.Fatalf("expected failed start %v", x)
+	}
+	m, err = db.ActiveSrMaintenance(cl.ID)
+	if err != nil || m == nil || m.Status != "recovery_failed" || m.Error == "" {
+		t.Fatalf("lost recovery failure: %+v %v", m, err)
+	}
+	failStart.Store(false)
+	// A new engine must be able to recover using only persisted state.
+	id, err := New(db, "", Config{}).StartMaintenance(n, "operator", MaintenanceRequest{ID: m.ID, Host: n.Host})
+	if err != nil || wait(id) != store.SrChangeSuccess {
+		t.Fatalf("end failed %v", err)
+	}
+	if m, err = db.ActiveSrMaintenance(cl.ID); err != nil || m != nil || fe.stopped.Load() || fe.mutations.Load() != 0 {
+		t.Fatalf("end %+v %v", m, err)
+	}
+}

@@ -2,6 +2,7 @@ package handler
 
 import (
 	"encoding/json"
+	"slices"
 	"sort"
 	"strings"
 
@@ -29,6 +30,7 @@ type releaseTarget struct {
 	Tenant   string `json:"-"`
 }
 type boardIndex struct {
+	logical       map[string][]string
 	targetBuckets map[[2]string][]releaseTarget
 
 	fetchSQL func([]string) (map[string]string, error)
@@ -116,7 +118,14 @@ func (b *boardIndex) targetsFor(s releaseSide) []releaseTarget {
 }
 func (b *boardIndex) scope(t releaseSide, prods []releaseSide) ([]prodDB, string) {
 	selected := map[string]bool{}
-	for _, id := range b.mappings[mapKey(t)] {
+	mapping := b.mappings[mapKey(t)]
+	if ids, ok := b.logical[mapKey(t)]; ok && len(mapping) == 0 {
+		if len(ids) == 0 {
+			return nil, "逻辑库尚未绑定生产库"
+		}
+		mapping = ids
+	}
+	for _, id := range mapping {
 		selected[id] = true
 	}
 	if prefix, shard := boardPrefix(t); len(selected) == 0 && shard && prefix == "" {
@@ -167,6 +176,12 @@ func (b *boardIndex) compatible(t, p releaseSide) bool {
 		return false
 	}
 	ids := b.mappings[mapKey(t)]
+	if logical, ok := b.logical[mapKey(t)]; ok && len(ids) == 0 {
+		if len(logical) == 0 {
+			return false
+		}
+		ids = logical
+	}
 	if len(ids) == 0 {
 		tp, ts := boardPrefix(t)
 		pp, ps := boardPrefix(p)
@@ -197,6 +212,7 @@ func boardJoinKey(s releaseSide) string {
 }
 
 type boardGroup struct {
+	change *store.DDLChange
 	releaseGroup
 	method    string
 	ambiguous []string
@@ -263,7 +279,8 @@ func (b *boardIndex) groups(rows []releaseSide) []boardGroup {
 				g.method = "自动匹配"
 			}
 		}
-		if len(g.prods) > 0 || len(manual) > 0 || len(b.mappings[mapKey(t)]) > 0 || g.review {
+		_, logical := b.logical[mapKey(t)]
+		if logical || len(g.prods) > 0 || len(manual) > 0 || len(b.mappings[mapKey(t)]) > 0 || g.review {
 			for _, p := range g.prods {
 				used[p.issue.ID] = true
 			}
@@ -492,10 +509,27 @@ func (h *TicketHandler) EditDDLRelease(c *gin.Context) {
 		e.Targets = req.Targets
 		e.Source = mapKey(releaseSide{engine: strings.ToLower(inst.DBType), issue: store.ReleaseDDL{TenantID: tid, InstanceID: t.InstanceID, DBName: t.DBName}})
 	case "link", "unlink":
+		changes, err := h.Store.DDLChanges(tid)
+		if err != nil {
+			c.JSON(500, gin.H{"message": "查询变更组失败"})
+			return
+		}
+		for _, ch := range changes {
+			if slices.Contains(ch.Tests, t.ID) {
+				c.JSON(400, gin.H{"message": "请在变更组中维护关联"})
+				return
+			}
+		}
 		p, err := h.Store.GetIssueByTicketNo(strings.TrimSpace(req.Prod))
 		if err != nil || p == nil || p.TenantID != tid || p.IssueType != store.IssueTypeDDL {
 			c.JSON(400, gin.H{"message": "生产工单不可用"})
 			return
+		}
+		for _, ch := range changes {
+			if slices.Contains(ch.Prods, p.ID) {
+				c.JSON(400, gin.H{"message": "该生产单已纳入变更组"})
+				return
+			}
 		}
 		dst, err := h.Store.GetInstance(p.InstanceID)
 		if err != nil || dst == nil || group(dst) != ticketenv.CodeProd || !strings.EqualFold(inst.DBType, dst.DBType) || resourceTenantID(h.Store, p.InstanceID, p.DBName) != tid {
@@ -516,7 +550,7 @@ func (h *TicketHandler) EditDDLRelease(c *gin.Context) {
 }
 
 // 来源只用于建立关联。提交仍经过原有工单权限、检测、审批和生产租户服务规则。
-func (h *TicketHandler) validateReleaseSource(c *gin.Context, it *store.Issue, source string, confirmed bool) bool {
+func (h *TicketHandler) validateReleaseSource(c *gin.Context, it *store.Issue, source string, confirmed bool, changeID ...string) bool {
 	reject := func(msg string) bool { c.JSON(400, gin.H{"message": msg}); return false }
 	if it.IssueType != store.IssueTypeDDL || it.TenantID == "" || auditScope(h.Store, c) || it.TenantID != middleware.TenantID(c) {
 		return reject("请在当前租户创建生产 DDL")
@@ -543,8 +577,11 @@ func (h *TicketHandler) validateReleaseSource(c *gin.Context, it *store.Issue, s
 		if !h.canManageRelease(c) && r.TestSubmitter != middleware.Username(c) {
 			return reject("仅测试工单提交人或管理员可以关联创建")
 		}
-		if r.Kind != "test" || r.Override != "" || r.Intent != "" || r.Review || len(r.TestTickets) != 1 || r.Conclusion == ticketver.ConclusionHistoryDone {
+		if r.Kind != "test" || r.Override != "" || r.Intent != "" || r.Review || (r.Change == nil && len(r.TestTickets) != 1) || (r.Change != nil && !r.ReadyToPublish) || r.Conclusion == ticketver.ConclusionHistoryDone {
 			return reject("请先核实变更状态")
+		}
+		if r.Change != nil && (len(changeID) != 1 || changeID[0] != r.Change.ID) {
+			return reject("请从变更组确认发布范围")
 		}
 		if !confirmed && !sameDDLText(r.SQLSnippet, it.SQLContent) {
 			return reject("SQL 与测试版本不同，请确认差异后再提交")
