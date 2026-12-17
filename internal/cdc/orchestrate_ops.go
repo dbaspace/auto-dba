@@ -566,7 +566,7 @@ func (o *Orchestrator) applyAlterSchema(ctx context.Context, t *store.CDCTask) e
 			waitCols[key] = append(waitCols[key], c.Name)
 		}
 	}
-	// ALTER 之后必须确认加列完成，才能动 Routine Load；确认不了任务即失败，重试时从 ALTER（列已存在跳过）接着等。
+	// 暂停后等待目标表就绪，再更新列映射。
 	wait := func(table string) error {
 		o.appendLog(t, "INFO", "starrocks", fmt.Sprintf("等待 StarRocks 表 %s 加列完成（最长 %s）", table, SRAlterWaitTimeout))
 		if err := WaitSRAlterReady(ctx, db, targetDB, table, waitCols[strings.ToLower(table)], SRAlterWaitTimeout); err != nil {
@@ -575,50 +575,54 @@ func (o *Orchestrator) applyAlterSchema(ctx context.Context, t *store.CDCTask) e
 		o.appendLog(t, "INFO", "starrocks", "StarRocks 表 "+table+" 加列已完成")
 		return nil
 	}
-	if override := strings.TrimSpace(extra["alter_schema_sql_override"]); override != "" {
-		o.appendLog(t, "INFO", "starrocks", "按提交时修改过的迁移 SQL 执行（先 ALTER 并确认完成，再处理 Routine Load）")
-		done, err := execAlterOverride(ctx, db, targetDB, override, func(level, msg string) {
-			o.appendLog(t, level, "starrocks", msg)
-		}, wait)
-		if err != nil {
-			return fail(done, err)
-		}
-		extra["target_sql"] = strings.Join(done, "\n")
-		delete(extra, "error_step")
-		o.saveExtra(t, extra)
-		_ = o.Store.UpdateCDCStatus(t.ID, store.StatusRunning, t.ApprovalStatus)
-		return nil
+	if strings.TrimSpace(extra["alter_schema_sql_override"]) != "" {
+		return fail(nil, fmt.Errorf("旧版自定义加列脚本不能自动执行，请重新生成原地更新计划后提交"))
+	}
+	groups, err := o.planAlterJobs(ctx, db, t, targetDB, parent, items, extra)
+	if err != nil {
+		return fail(nil, err)
 	}
 	var sqls []string
-	for _, item := range items {
-		cols := selectedAlterColumns(item.Columns)
-		existing, _ := ListSRColumns(ctx, db, targetDB, item.TargetTable)
-		have := map[string]struct{}{}
-		for _, name := range existing {
-			have[strings.ToLower(name)] = struct{}{}
-		}
-		var missing []SchemaDiffColumn
-		for _, c := range cols {
-			if _, ok := have[strings.ToLower(c.Name)]; ok {
-				continue
-			}
-			missing = append(missing, c)
-		}
-		if len(missing) == 0 {
-			o.appendLog(t, "INFO", "starrocks", "列已存在，跳过 ALTER "+item.TargetTable)
-		} else if stmt := BuildAlterAddColumnSQL(targetDB, item.TargetTable, missing); stmt != "" {
-			sqls = append(sqls, stmt)
-			if _, err := db.ExecContext(ctx, strings.TrimSuffix(stmt, ";")); err != nil && !srAlreadyExists(err) {
-				return fail(sqls, fmt.Errorf("ALTER %s: %w", item.TargetTable, err))
-			}
-			o.appendLog(t, "INFO", "starrocks", stmt)
-		}
-		if err := wait(item.TargetTable); err != nil {
-			return fail(sqls, err)
-		}
+	run, err := newAlterRun(o, t, extra, db, targetDB, &sqls)
+	if err != nil {
+		return fail(nil, err)
 	}
-	o.appendLog(t, "INFO", "starrocks", "加列已完成，开始重建 Routine Load")
-	sqls = append(sqls, o.rebuildAlterRoutineLoads(ctx, db, t, targetDB, parent, items, extra)...)
+	if err := run.execute(ctx, groups, func() error {
+		for _, item := range items {
+			cols := selectedAlterColumns(item.Columns)
+			existing, err := ListSRColumns(ctx, db, targetDB, item.TargetTable)
+			if err != nil {
+				return err
+			}
+			have := map[string]struct{}{}
+			for _, name := range existing {
+				have[strings.ToLower(name)] = struct{}{}
+			}
+			var missing []SchemaDiffColumn
+			for _, c := range cols {
+				if _, ok := have[strings.ToLower(c.Name)]; ok {
+					continue
+				}
+				missing = append(missing, c)
+			}
+			if len(missing) == 0 {
+				o.appendLog(t, "INFO", "starrocks", "列已存在，跳过 ALTER "+item.TargetTable)
+			} else if stmt := BuildAlterAddColumnSQL(targetDB, item.TargetTable, missing); stmt != "" {
+				sqls = append(sqls, stmt)
+				if _, err := db.ExecContext(ctx, strings.TrimSuffix(stmt, ";")); err != nil && !srAlreadyExists(err) {
+					return fmt.Errorf("ALTER %s: %w", item.TargetTable, err)
+				}
+				o.appendLog(t, "INFO", "starrocks", stmt)
+			}
+			if err := wait(item.TargetTable); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		return fail(sqls, err)
+	}
+	o.appendLog(t, "INFO", "starrocks", "已核验 Routine Load 原地更新结果")
 	extra["target_sql"] = strings.Join(sqls, "\n")
 	delete(extra, "error_step")
 	o.saveExtra(t, extra)
@@ -647,7 +651,7 @@ func parseAlterShardParents(extra map[string]string) []alterShardParent {
 
 // alterRLInputFor 父任务的 Routine Load 链路参数。主父任务沿用子任务继承的链路参数；
 // 合并进来的分库父任务只用它自己的链路参数。
-func (o *Orchestrator) alterRLInputFor(parent *store.CDCTask, sourceDB string, sources []string, extra map[string]string, useChildPipeline bool) AlterRLInput {
+func (o *Orchestrator) alterRLInputFor(parent *store.CDCTask, sourceDB, targetTable string, sources []string, extra map[string]string, useChildPipeline bool) AlterRLInput {
 	parentExtra := parseTaskExtra(parent.Description)
 	childExtra := extra
 	if !useChildPipeline {
@@ -659,6 +663,7 @@ func (o *Orchestrator) alterRLInputFor(parent *store.CDCTask, sourceDB string, s
 	}
 	_, _, _, prefix := childPipelineNames(childExtra, parentExtra)
 	return AlterRLInput{
+		BoundName:    ParseRoutineLoadBindings(parentExtra)[strings.ToLower(strings.TrimSpace(targetTable))],
 		ParentID:     parent.ID,
 		SourceDB:     sourceDB,
 		Env:          extra["env"],
@@ -672,9 +677,8 @@ func (o *Orchestrator) alterRLInputFor(parent *store.CDCTask, sourceDB string, s
 	}
 }
 
-// rebuildAlterRoutineLoads 补字段后重建主父任务和合并进来的分库父任务的 Routine Load。
-// 名字按目标端实际存在的解析，同名只处理一次（topic 取并集）。
-func (o *Orchestrator) rebuildAlterRoutineLoads(ctx context.Context, db *sql.DB, t *store.CDCTask, targetDB string, parent *store.CDCTask, items []alterSchemaItem, extra map[string]string) []string {
+// Resolve every shard before pausing the first job.
+func (o *Orchestrator) planAlterJobs(ctx context.Context, db *sql.DB, t *store.CDCTask, targetDB string, parent *store.CDCTask, items []alterSchemaItem, extra map[string]string) ([][]AlterRLPlan, error) {
 	type member struct {
 		task  *store.CDCTask
 		items []alterSchemaItem
@@ -683,8 +687,10 @@ func (o *Orchestrator) rebuildAlterRoutineLoads(ctx context.Context, db *sql.DB,
 	for _, sp := range parseAlterShardParents(extra) {
 		m, merr := o.Store.GetCDC(sp.ParentID)
 		if merr != nil || m == nil {
-			o.appendLog(t, "WARN", "starrocks", "分库父任务 "+sp.ParentID+" 不存在，跳过其 Routine Load")
-			continue
+			return nil, fmt.Errorf("分库父任务 %s 不可用", sp.ParentID)
+		}
+		if m.TenantID != parent.TenantID || m.TargetID != parent.TargetID || m.TargetDB != parent.TargetDB {
+			return nil, fmt.Errorf("分库父任务目标或租户不一致")
 		}
 		mi := items
 		if len(sp.Tables) > 0 {
@@ -692,10 +698,10 @@ func (o *Orchestrator) rebuildAlterRoutineLoads(ctx context.Context, db *sql.DB,
 		}
 		members = append(members, member{task: m, items: mi})
 	}
-	offset := defaultStr(extra["kafka_default_offsets"], "OFFSET_BEGINNING")
-	var sqls []string
+	var groups [][]AlterRLPlan
+	seen := map[string]bool{}
 	for _, item := range items {
-		inputs := []AlterRLInput{o.alterRLInputFor(parent, t.SourceDB, item.SourceTables, extra, true)}
+		inputs := []AlterRLInput{o.alterRLInputFor(parent, t.SourceDB, item.TargetTable, item.SourceTables, extra, true)}
 		for _, m := range members {
 			for _, it := range m.items {
 				if strings.EqualFold(it.TargetTable, item.TargetTable) {
@@ -703,36 +709,28 @@ func (o *Orchestrator) rebuildAlterRoutineLoads(ctx context.Context, db *sql.DB,
 					if len(src) == 0 {
 						src = item.SourceTables
 					}
-					inputs = append(inputs, o.alterRLInputFor(m.task, m.task.SourceDB, src, extra, false))
+					inputs = append(inputs, o.alterRLInputFor(m.task, m.task.SourceDB, item.TargetTable, src, extra, false))
 					break
 				}
 			}
 		}
-		srCols, _ := ListSRColumns(ctx, db, targetDB, item.TargetTable)
-		plans, warns := PlanAlterRoutineLoads(ctx, db, targetDB, item.TargetTable, srCols, item.Columns, offset, inputs)
-		for _, w := range warns {
-			o.appendLog(t, "WARN", "starrocks", w)
+		if len(selectedAlterColumns(item.Columns)) == 0 {
+			return nil, fmt.Errorf("%s 未选择新列", item.TargetTable)
+		}
+		plans, _ := PlanAlterRoutineLoads(ctx, db, targetDB, item.TargetTable, nil, item.Columns, "", inputs)
+		if _, err := AlterSteps(plans, "", ""); err != nil {
+			return nil, err
 		}
 		for _, p := range plans {
-			action, err := ensureRoutineLoad(ctx, db, targetDB, p.Name, p.CreateSQL, srCols)
-			if err != nil {
-				o.appendLog(t, "WARN", "starrocks", "Routine Load "+p.Name+"："+err.Error())
-				continue
+			key := strings.ToLower(p.Name)
+			if seen[key] {
+				return nil, fmt.Errorf("重复的加列作业 %s", p.Name)
 			}
-			switch action {
-			case "skip":
-				o.appendLog(t, "INFO", "starrocks", "Routine Load "+p.Name+" 已覆盖最新列，跳过重建")
-			case "resume":
-				o.appendLog(t, "INFO", "starrocks", "Routine Load "+p.Name+" 已覆盖最新列，已 RESUME")
-			default:
-				o.appendLog(t, "INFO", "starrocks", "已重建 Routine Load "+p.Name)
-				if p.CreateSQL != "" {
-					sqls = append(sqls, p.CreateSQL)
-				}
-			}
+			seen[key] = true
 		}
+		groups = append(groups, plans)
 	}
-	return sqls
+	return groups, nil
 }
 
 func (o *Orchestrator) applyDeleteTask(ctx context.Context, t *store.CDCTask) error {

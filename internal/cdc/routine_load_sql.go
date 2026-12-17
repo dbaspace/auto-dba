@@ -125,23 +125,6 @@ func businessCols(cols []pgCol) []pgCol {
 	return out
 }
 
-func unwrapAssignments(cols []pgCol) []string {
-	var exprs []string
-	for _, c := range cols {
-		switch pgColKind(c) {
-		case "date":
-			exprs = append(exprs, fmt.Sprintf("`%s`=date_add('1970-01-01', INTERVAL `%s` DAY)", c.Name, c.Name))
-		case "timestamp":
-			exprs = append(exprs, fmt.Sprintf("`%s`=DATE_ADD(days_add('1970-01-01 00:00:00', FLOOR(`%s` / 86400000)), INTERVAL `%s`-FLOOR(`%s` / 86400000)*86400000 MILLISECOND)", c.Name, c.Name, c.Name, c.Name))
-		case "json":
-			exprs = append(exprs, fmt.Sprintf("`%s`=parse_json(`%s`)", c.Name, c.Name))
-		case "boolean":
-			exprs = append(exprs, fmt.Sprintf("`%s`=coalesce(`%s`,\"false\")", c.Name, c.Name))
-		}
-	}
-	return exprs
-}
-
 func routineLoadExprsUnwrap(cols []pgCol) []string {
 	biz := businessCols(cols)
 	var exprs []string

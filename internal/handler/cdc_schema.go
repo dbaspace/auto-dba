@@ -180,24 +180,20 @@ func (h *CDCHandler) SchemaMigrateSQL(c *gin.Context) {
 		members = append(members, newMigrateRLSource(m))
 	}
 
-	// 重建 Routine Load 的列清单要包含目标表已有列，连不上目标端时只能按新增列生成并提示。
+	// 只基于目标端真实作业生成映射。
 	ctx, cancel := context.WithTimeout(c.Request.Context(), 20*time.Second)
 	defer cancel()
 	var srDB *sql.DB
-	srWarn := ""
 	if init.TargetID != "" && targetDB != "" {
 		if tgt, _ := resolveTaskInstance(h.Store, c, init, init.TargetID); tgt != nil {
-			if db, oerr := dbmig.OpenInstance(ctx, cdc.TaskTargetInstance(tgt, extra), h.Secret, targetDB); oerr == nil {
-				defer db.Close()
-				srDB = db
-			} else {
-				srWarn = "目标端 StarRocks 暂不可用，Routine Load 列清单只含新增列、名称未核对实际存在的任务，执行前请核对：" + oerr.Error()
+			srDB, err = dbmig.OpenInstance(ctx, cdc.TaskTargetInstance(tgt, extra), h.Secret, targetDB)
+			if err != nil {
+				c.JSON(409, gin.H{"message": "连接目标端失败"})
+				return
 			}
+			defer srDB.Close()
 		}
-	} else {
-		srWarn = "未配置目标端，Routine Load 列清单只含新增列，执行前请核对"
 	}
-
 	type migrateItem struct {
 		TargetTable     string            `json:"target_table"`
 		RoutineLoadName string            `json:"routine_load_name,omitempty"`
@@ -208,66 +204,28 @@ func (h *CDCHandler) SchemaMigrateSQL(c *gin.Context) {
 	}
 	var items []migrateItem
 	var sqls []string
-	offset := firstNonEmpty(req.KafkaDefaultOffsets, extra["kafka_default_offsets"], "OFFSET_BEGINNING")
+	var planErr error
 	buildOne := func(target string, sources []string, cols []cdc.SchemaDiffColumn) {
-		if strings.TrimSpace(target) == "" {
+		if planErr != nil {
 			return
 		}
-		var warns []string
-		if srWarn != "" {
-			warns = append(warns, srWarn)
-		}
-		var existing []string
-		if srDB != nil {
-			got, serr := cdc.ListSRColumns(ctx, srDB, targetDB, target)
-			if serr != nil {
-				warns = append(warns, "读取目标表列失败："+serr.Error())
-			} else {
-				existing = got
-			}
+		if srDB == nil || target == "" {
+			planErr = fmt.Errorf("无法核验目标表及作业，请检查 StarRocks 连接")
+			return
 		}
 		inputs := []cdc.AlterRLInput{primary.input(target, sources)}
 		for _, m := range members {
 			inputs = append(inputs, m.input(target, sources))
 		}
-		// 先 ALTER 并确认加列完成，再暂停、停止、重建各分库的 Routine Load；分库共用目标表时 ALTER 只出现一次。
-		rls, rlWarns := cdc.PlanAlterRoutineLoads(ctx, srDB, targetDB, target, existing, cols, offset, inputs)
-		warns = append(warns, rlWarns...)
-		alter := cdc.BuildAlterAddColumnSQL(targetDB, target, cols)
-		check := cdc.AlterCheckSQL(targetDB, target)
-		plan := map[string]string{"alter_sql": alter, "check_sql": check}
-		if len(rls) > 0 {
-			plan["pause_sql"], plan["stop_sql"], plan["create_sql"] = rls[0].PauseSQL, rls[0].StopSQL, rls[0].CreateSQL
+		rls, warns := cdc.PlanAlterRoutineLoads(ctx, srDB, targetDB, target, nil, cols, "", inputs)
+		alter, check := cdc.BuildAlterAddColumnSQL(targetDB, target, cols), cdc.AlterCheckSQL(targetDB, target)
+		steps, e := cdc.AlterSteps(rls, alter, check)
+		if e != nil {
+			planErr = e
+			return
 		}
-		item := migrateItem{
-			TargetTable:    target,
-			ExecutionOrder: []string{"alter", "check", "pause", "stop", "create"},
-			SQLs:           plan,
-			RoutineLoads:   rls,
-			Warnings:       warns,
-		}
-		if len(rls) > 0 {
-			item.RoutineLoadName = rls[0].Name
-		}
-		items = append(items, item)
-		if alter != "" {
-			sqls = append(sqls, alter, "-- 确认加列完成（State=FINISHED）后再执行下面的 Routine Load 语句：", "-- "+check)
-		}
-		for _, rl := range rls {
-			if rl.PauseSQL != "" {
-				sqls = append(sqls, rl.PauseSQL)
-			}
-		}
-		for _, rl := range rls {
-			if rl.StopSQL != "" {
-				sqls = append(sqls, rl.StopSQL)
-			}
-		}
-		for _, rl := range rls {
-			if rl.CreateSQL != "" {
-				sqls = append(sqls, rl.CreateSQL)
-			}
-		}
+		items = append(items, migrateItem{TargetTable: target, ExecutionOrder: []string{"pause", "alter", "check", "alter_rl", "resume"}, SQLs: map[string]string{"alter_sql": alter, "check_sql": check}, RoutineLoads: rls, RoutineLoadName: rls[0].Name, Warnings: warns})
+		sqls = append(sqls, steps...)
 	}
 	if len(req.Items) > 0 {
 		for _, it := range req.Items {
@@ -275,6 +233,10 @@ func (h *CDCHandler) SchemaMigrateSQL(c *gin.Context) {
 		}
 	} else if req.TargetTable != "" {
 		buildOne(req.TargetTable, nil, req.Columns)
+	}
+	if planErr != nil {
+		c.JSON(http.StatusConflict, gin.H{"message": planErr.Error()})
+		return
 	}
 	c.JSON(http.StatusOK, gin.H{"ok": true, "data": gin.H{"init_task_id": init.ID, "sql": strings.Join(sqls, "\n"), "items": items}})
 }

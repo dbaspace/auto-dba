@@ -116,6 +116,16 @@ func (r *alterRun) read(ctx context.Context, p AlterRLPlan) (TargetRoutineLoad, 
 	}
 	return job, nil
 }
+func (r *alterRun) execute(ctx context.Context, groups [][]AlterRLPlan, addAndWait func() error) error {
+	if err := r.pause(ctx, groups); err != nil {
+		return err
+	}
+	if err := addAndWait(); err != nil {
+		return err
+	}
+	return r.apply(ctx, groups)
+}
+
 func (r *alterRun) pause(ctx context.Context, groups [][]AlterRLPlan) error {
 	seen := map[string]bool{}
 	for _, plans := range groups {

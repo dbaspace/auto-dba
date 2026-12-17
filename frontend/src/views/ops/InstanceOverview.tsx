@@ -68,6 +68,9 @@ type Row = {
 }
 
 type HostInfo = {
+  disk_error?: string
+  disk_stale?: boolean
+  mounts?: { path: string; device: string; size: number; avail: number }[]
   cloud_matched?: boolean
   cloud_status?: string
   cpu?: number
@@ -132,12 +135,55 @@ function memGbText(mb?: number) {
   return `${Number.isInteger(gb) ? gb : gb.toFixed(1)} GB`
 }
 
+function hostStale(h?: HostInfo) {
+  return h?.disk_stale || stale(h)
+}
+
+function diskStatus(h?: HostInfo) {
+  return h?.disk_error || (hostStale(h) ? '采样已过期' : !h?.collected_at ? '未采集' : '')
+}
+
+function hostLevel(pct: number) {
+  return pct >= 90 ? 'danger' : pct >= 80 ? 'warn' : 'ok'
+}
+
+export function HostDiskCell({ h, system = false }: { h?: HostInfo; system?: boolean }) {
+  const pct = system ? hostSysPct(h) : hostDiskPct(h)
+  const mounts = h?.mounts?.filter((m) => (m.path === '/') === system) || []
+  const status = diskStatus(h)
+  const known = system ? h?.sys_used_known : h?.data_used_known
+  const previous = system ? h?.sys_used_rate : h?.data_used_rate
+  const empty = status || (system ? '缺少根分区指标' : '未发现独立数据盘')
+  const detail = (
+    <div>
+      {status && <div>{status}</div>}
+      {h?.collected_at && <div>采样时间 {new Date(h.collected_at).toLocaleString()}</div>}
+      {mounts.map((m) => (
+        <div key={m.device}>
+          <strong>{m.path} · {m.device}</strong> {((1 - m.avail / m.size) * 100).toFixed(1)}%
+          <div>已用 {bytesText(m.size - m.avail)} / 总量 {bytesText(m.size)} · 可用 {bytesText(m.avail)}</div>
+        </div>
+      ))}
+    </div>
+  )
+  return (
+    <Tooltip title={status || mounts.length ? detail : null}>
+      <div>
+        {pct != null ? <RateCell pct={pct} host /> : (
+          <span className="ov-muted">{known ? `历史 ${(previous ?? 0).toFixed(1)}%` : empty}</span>
+        )}
+        {pct != null && mounts.length > 1 && <div>单盘最高 {Math.max(...mounts.map((m) => (1 - m.avail / m.size) * 100)).toFixed(1)}%</div>}
+      </div>
+    </Tooltip>
+  )
+}
+
 function hostDiskPct(h?: HostInfo) {
-  return h?.data_used_known ? h.data_used_rate ?? 0 : null
+  return !hostStale(h) && h?.data_used_known ? h.data_used_rate ?? 0 : null
 }
 
 function hostSysPct(h?: HostInfo) {
-  return h?.sys_used_known ? h.sys_used_rate ?? 0 : null
+  return !hostStale(h) && h?.sys_used_known ? h.sys_used_rate ?? 0 : null
 }
 
 const HOST_DISK_TAGS = ['数据盘偏高', '系统盘偏高']
@@ -154,7 +200,14 @@ function hostTags(row: Row) {
   return tags
 }
 
-type CollectState = { status?: string; done?: number; total?: number; message?: string }
+type CollectState = { host_total?: number; host_failed?: number; finished_at?: string; status?: string; done?: number; total?: number; message?: string }
+
+export function hostSampleResult({ host_failed = 0, host_total = 0, finished_at }: CollectState) {
+  const result = host_failed === host_total ? '磁盘采样失败' : `磁盘采样 ${host_total - host_failed}/${host_total}`
+  const failures = host_failed ? ` · ${host_failed} 台异常` : ''
+  const time = finished_at ? ` · ${new Date(finished_at).toLocaleTimeString()}` : ''
+  return result + failures + time
+}
 
 type EnvOpt = { id: string; name?: string; code?: string }
 
@@ -230,9 +283,9 @@ function formatRatePct(pct: number, preciseBelowOne?: boolean) {
   return `${Math.round(pct)}%`
 }
 
-function RateCell({ pct, extra, preciseBelowOne }: { pct: number | null; extra?: string; preciseBelowOne?: boolean }) {
+function RateCell({ pct, extra, preciseBelowOne, host }: { host?: boolean; pct: number | null; extra?: string; preciseBelowOne?: boolean }) {
   if (pct == null || !Number.isFinite(pct)) return <span className="ov-muted">{extra || '—'}</span>
-  const lv = rateLevel(pct)
+  const lv = host ? hostLevel(pct) : rateLevel(pct)
   const width = Math.max(0, Math.min(100, pct))
   return (
     <div className={`ov-metric ov-metric-${lv}`}>
@@ -308,7 +361,7 @@ function lagText(s?: Sample) {
   return parts.length ? parts.join(' / ') : '—'
 }
 
-function stale(s?: Sample) {
+function stale(s?: { collected_at?: string }) {
   if (!s?.collected_at) return false
   const t = Date.parse(s.collected_at)
   return Number.isFinite(t) && Date.now() - t > STALE_MS
@@ -372,18 +425,21 @@ export default function InstanceOverview() {
   const [sampledAt, setSampledAt] = useState('')
   const wasRunning = useRef(false)
 
+  const requestId = useRef(0)
   const load = useCallback(async () => {
+    const id = ++requestId.current
     setLoading(true)
     try {
       const { data } = await api.get('/instance-overview', {
         params: { db_type: dbType, env: env || '', q },
       })
+      if (id !== requestId.current) return
       setRows((data?.data || []) as Row[])
       setCollect((data?.collect || {}) as CollectState)
     } catch {
       /* 拦截器已提示 */
     } finally {
-      setLoading(false)
+      if (id === requestId.current) setLoading(false)
     }
   }, [dbType, env, q])
 
@@ -410,11 +466,10 @@ export default function InstanceOverview() {
 
   useEffect(() => {
     if (collect.status !== 'running') return
-    const timer = window.setInterval(() => {
-      void load()
-    }, 1000)
-    return () => window.clearInterval(timer)
-  }, [collect.status, load])
+    if (loading) return
+    const timer = window.setTimeout(() => void load(), 1000)
+    return () => window.clearTimeout(timer)
+  }, [collect.status, load, loading])
 
   useEffect(() => {
     if (collect.status === 'running') {
@@ -440,6 +495,14 @@ export default function InstanceOverview() {
     }
   }
 
+  // Re-evaluate the five-minute freshness limit even when polling has stopped.
+  const [freshnessTick, setFreshnessTick] = useState(0)
+  useEffect(() => {
+    if (!isHostEngine(dbType)) return
+    const timer = window.setInterval(() => setFreshnessTick((n) => n + 1), 30000)
+    return () => window.clearInterval(timer)
+  }, [dbType])
+
   const sorted = useMemo(() => {
     return [...rows].sort((a, b) => {
       const da = anomalyTags(a).filter((t) => t !== '暂不采集').length
@@ -447,7 +510,7 @@ export default function InstanceOverview() {
       if (da !== db) return db - da
       return (a.name || a.host).localeCompare(b.name || b.host)
     })
-  }, [rows])
+  }, [rows, freshnessTick])
 
   const summary = useMemo(() => {
     let alert = 0
@@ -457,6 +520,8 @@ export default function InstanceOverview() {
     let feBad = 0
     let beBad = 0
     let diskHigh = 0
+    let missing = 0
+    let dataKnown = 0
     let unmatched = 0
     const versions = new Set<string>()
     for (const row of rows) {
@@ -468,6 +533,8 @@ export default function InstanceOverview() {
         if (String(h?.cloud_status || '').toLowerCase() === 'running') ok++
         if (!h?.cloud_matched) unmatched++
         const pct = hostDiskPct(h)
+        if (diskStatus(h)) missing++
+        if (pct != null) dataKnown++
         if (pct != null && pct >= 80) diskHigh++
         continue
       }
@@ -480,14 +547,15 @@ export default function InstanceOverview() {
         if (s.reachable && (((s.be_total || 0) > 0 && (s.be_alive || 0) < (s.be_total || 0)) || s.be_decommissioning)) beBad++
       }
     }
-    return { total: rows.length, alert, ok, primary, replica, feBad, beBad, diskHigh, unmatched, versions: versions.size }
-  }, [rows])
+    return { total: rows.length, alert, ok, primary, replica, feBad, beBad, diskHigh, dataKnown, missing, unmatched, versions: versions.size }
+  }, [rows, freshnessTick])
 
   const engine = normEngine(dbType)
   const showRedis = engine === 'redis'
   const showStarRocks = engine === 'starrocks'
   const showRuntime = engine === 'postgres' || engine === 'redis'
   const showHost = isHostEngine(engine)
+  const hostResult = showHost && collect.host_total ? hostSampleResult(collect) : ''
 
   useEffect(() => {
     setPage(1)
@@ -570,38 +638,18 @@ export default function InstanceOverview() {
       width: 190,
       onCell: (row) => {
         const pct = hostDiskPct(row.host_info)
-        return { className: pct == null ? '' : `ov-cell ov-cell-${rateLevel(pct)}` }
+        return { className: pct == null ? '' : `ov-cell ov-cell-${hostLevel(pct)}` }
       },
-      render: (_, row) => {
-        const h = row.host_info
-        const pct = hostDiskPct(h)
-        const cell = <RateCell pct={pct} />
-        if (pct == null || !h) return cell
-        return (
-          <Tooltip title={`已用 ${bytesText(h.data_used_bytes || 0)} / 挂载合计 ${bytesText(h.data_size_bytes || 0)}`}>
-            {cell}
-          </Tooltip>
-        )
-      },
+      render: (_, row) => <HostDiskCell h={row.host_info} />,
     },
     {
       title: '系统盘使用率',
       width: 190,
       onCell: (row) => {
         const pct = hostSysPct(row.host_info)
-        return { className: pct == null ? '' : `ov-cell ov-cell-${rateLevel(pct)}` }
+        return { className: pct == null ? '' : `ov-cell ov-cell-${hostLevel(pct)}` }
       },
-      render: (_, row) => {
-        const h = row.host_info
-        const pct = hostSysPct(h)
-        const cell = <RateCell pct={pct} />
-        if (pct == null || !h) return cell
-        return (
-          <Tooltip title={`根分区 / 已用 ${bytesText(h.sys_used_bytes || 0)} / ${bytesText(h.sys_size_bytes || 0)}`}>
-            {cell}
-          </Tooltip>
-        )
-      },
+      render: (_, row) => <HostDiskCell h={row.host_info} system />,
     },
   ]
 
@@ -792,7 +840,7 @@ export default function InstanceOverview() {
   }
 
   const exportHostCsv = () => {
-    const header = ['实例名', '应用', '域名', '地址', '环境', '状态', 'CPU核', '内存GB', '系统盘GB', '数据盘总大小', '数据盘使用率', '系统盘使用率']
+    const header = ['实例名', '应用', '域名', '地址', '环境', '状态', 'CPU核', '内存GB', '系统盘GB', '数据盘总大小', '数据盘使用率', '系统盘使用率', '磁盘采样状态', '采样时间']
     const lines = [header.join(',')]
     let latest = ''
     for (const row of sorted) {
@@ -817,6 +865,8 @@ export default function InstanceOverview() {
           dataDiskText(h) === '—' ? '' : dataDiskText(h),
           pct == null ? '' : `${Math.round(pct)}%`,
           sys == null ? '' : `${Math.round(sys)}%`,
+          diskStatus(h) || '正常',
+          h?.collected_at || '',
         ]
           .map((v) => csvCell(String(v)))
           .join(','),
@@ -945,13 +995,15 @@ export default function InstanceOverview() {
                 正在采样 {sampleDone}/{sampleTotal}
               </span>
             </span>
-          ) : sampledAt ? (
+          ) : hostResult ? (
+            <span className="ov-collect-done" role="status">{hostResult}</span>
+          ) : !showHost && sampledAt ? (
             <span className="ov-collect-done">采样完成 {sampledAt}</span>
           ) : null}
           <Button onClick={exportCsv}>导出</Button>
         </Space>
       </div>
-      <div className="instance-overview-cards">
+      <div className={showHost ? "instance-overview-cards ov-host-cards" : "instance-overview-cards"}>
         <div className="ov-card">
           <div className="label">实例总数</div>
           <div className="value">{summary.total}<span className="unit">个</span></div>
@@ -962,13 +1014,17 @@ export default function InstanceOverview() {
         </div>
         <div className="ov-card warn">
           <div className="label">告警中</div>
-          <div className="value">{summary.alert}</div>
+          <div className="value">{showHost && summary.total && summary.missing === summary.total && !summary.alert ? '—' : summary.alert}</div>
         </div>
         {showHost ? (
           <>
             <div className="ov-card">
               <div className="label">数据盘使用率 ≥80%</div>
-              <div className="value">{summary.diskHigh}<span className="unit">台</span></div>
+              <div className="value">{summary.dataKnown ? summary.diskHigh : '—'}<span className="unit"> / {summary.dataKnown} 台有数据</span></div>
+            </div>
+            <div className="ov-card">
+              <div className="label">磁盘异常或未采集</div>
+              <div className="value">{summary.missing}<span className="unit">台</span></div>
             </div>
             <div className="ov-card">
               <div className="label">未关联云主机</div>

@@ -11,6 +11,9 @@ import (
 
 // HostInfo 是主机行的云规格和磁盘。容量来自云清单，数据盘使用率来自 node_exporter。
 type HostInfo struct {
+	DiskStale     bool                 `json:"disk_stale,omitempty"`
+	DiskError     string               `json:"disk_error,omitempty"`
+	Mounts        []HostMount          `json:"mounts,omitempty"`
 	CloudMatched  bool                 `json:"cloud_matched,omitempty"`
 	CloudStatus   string               `json:"cloud_status,omitempty"`
 	CPU           int                  `json:"cpu,omitempty"`
@@ -280,4 +283,11 @@ func HostDataUsage(samples []FSSample) map[string]DiskUsage {
 		out[ip] = u
 	}
 	return out
+}
+
+type HostMount struct {
+	Path   string  `json:"path"`
+	Device string  `json:"device"`
+	Size   float64 `json:"size"`
+	Avail  float64 `json:"avail"`
 }

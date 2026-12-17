@@ -1549,7 +1549,7 @@ function alterGroupKey(r: BatchAlterSchemaPlanRow): string {
 
 /**
  * 分库父任务共用同一张 StarRocks 目标表时合并为一组：只建一个任务、ALTER 一次，
- * 各分库的 Routine Load 在该任务里逐个重建。组内第一个父任务为主父任务。跳过的父任务不参与。
+ * 各分库的 Routine Load 在该任务里逐个原地更新。组内第一个父任务为主父任务。跳过的父任务不参与。
  */
 export function groupBatchAlterSchemaPlan(rows: BatchAlterSchemaPlanRow[]): AlterPlanGroup[] {
   const groups: AlterPlanGroup[] = []

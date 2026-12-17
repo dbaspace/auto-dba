@@ -386,6 +386,12 @@ html[data-color-mode='dark'] .instance-overview .ant-table-tbody > tr > td.ov-ce
   color: rgba(0, 0, 0, 0.45);
 }
 
+@media (min-width: 1201px) {
+  .instance-overview-cards.ov-host-cards {
+    grid-template-columns: repeat(7, minmax(0, 1fr));
+  }
+}
+
 @media (max-width: 1200px) {
   .instance-overview-cards {
     grid-template-columns: repeat(3, minmax(0, 1fr));

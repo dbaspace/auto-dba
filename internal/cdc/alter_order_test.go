@@ -5,12 +5,14 @@ import (
 	"database/sql"
 	"database/sql/driver"
 	"errors"
+	"io"
 	"strings"
 	"sync"
 	"testing"
 )
 
 type recDriver struct {
+	query func(string) (driver.Rows, error)
 	mu    sync.Mutex
 	execs []string
 	fail  func(q string) error
@@ -42,7 +44,7 @@ func (s *recStmt) Exec([]driver.Value) (driver.Result, error) {
 	}
 	return driver.RowsAffected(0), nil
 }
-func (s *recStmt) Query([]driver.Value) (driver.Rows, error) { return nil, errors.New("no query") }
+func (s *recStmt) Query([]driver.Value) (driver.Rows, error) { return s.d.query(s.q) }
 
 var recSeq struct {
 	sync.Mutex
@@ -65,68 +67,6 @@ func openRecDB(t *testing.T, fail func(string) error) (*sql.DB, *recDriver) {
 	return db, d
 }
 
-const oldOrderOverride = "PAUSE ROUTINE LOAD FOR `ods`.`rl_t`;\n" +
-	"STOP ROUTINE LOAD FOR `ods`.`rl_t`;\n" +
-	"ALTER TABLE `ods`.`t` ADD COLUMN `c1` INT;\n" +
-	"CREATE ROUTINE LOAD `ods`.`rl_t` ON `t` PROPERTIES ('format'='json') FROM KAFKA ('kafka_topic'='x');"
-
-func TestExecAlterOverrideRunsAlterFirst(t *testing.T) {
-	db, d := openRecDB(t, nil)
-	var waited []string
-	_, err := execAlterOverride(context.Background(), db, "ods", oldOrderOverride, func(string, string) {}, func(table string) error {
-		waited = append(waited, table)
-		return nil
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(d.execs) != 4 || !strings.HasPrefix(d.execs[0], "ALTER TABLE") {
-		t.Fatalf("execs=%q", d.execs)
-	}
-	if !strings.HasPrefix(d.execs[1], "PAUSE") || !strings.HasPrefix(d.execs[2], "STOP") || !strings.HasPrefix(d.execs[3], "CREATE") {
-		t.Fatalf("rl order=%q", d.execs)
-	}
-	if len(waited) != 1 || waited[0] != "t" {
-		t.Fatalf("waited=%v", waited)
-	}
-}
-
-func TestExecAlterOverrideWaitFailureSkipsRoutineLoad(t *testing.T) {
-	db, d := openRecDB(t, nil)
-	_, err := execAlterOverride(context.Background(), db, "ods", oldOrderOverride, func(string, string) {}, func(string) error {
-		return errors.New("等待加列超时")
-	})
-	if err == nil || !strings.Contains(err.Error(), "超时") {
-		t.Fatalf("err=%v", err)
-	}
-	if len(d.execs) != 1 || !strings.HasPrefix(d.execs[0], "ALTER TABLE") {
-		t.Fatalf("routine load must not run, execs=%q", d.execs)
-	}
-}
-
-func TestExecAlterOverrideExistingColumnStillWaits(t *testing.T) {
-	db, d := openRecDB(t, func(q string) error {
-		if strings.HasPrefix(q, "ALTER") {
-			return errors.New("Duplicate column name 'c1'")
-		}
-		if strings.HasPrefix(q, "PAUSE") {
-			return errors.New("routine load job not found")
-		}
-		return nil
-	})
-	waits := 0
-	_, err := execAlterOverride(context.Background(), db, "ods", oldOrderOverride, func(string, string) {}, func(string) error {
-		waits++
-		return nil
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if waits != 1 || len(d.execs) != 4 {
-		t.Fatalf("waits=%d execs=%q", waits, d.execs)
-	}
-}
-
 func TestPlanAlterRoutineLoadsMergeSameName(t *testing.T) {
 	add := []SchemaDiffColumn{{Name: "c1", SRType: "INT", Selected: true}}
 	base := AlterRLInput{Env: "prod", TopicPrefix: "pfx", Brokers: "k:9092", Conc: 2}
@@ -137,11 +77,8 @@ func TestPlanAlterRoutineLoadsMergeSameName(t *testing.T) {
 	if len(plans) == 0 {
 		t.Fatal("no plans")
 	}
-	if !strings.HasPrefix(plans[0].PauseSQL, "PAUSE ROUTINE LOAD FOR `ods`.`"+plans[0].Name+"`") {
-		t.Fatalf("pause=%s", plans[0].PauseSQL)
-	}
-	if !strings.Contains(plans[0].CreateSQL, "pfx.public.t") || !strings.Contains(plans[0].CreateSQL, "c1") {
-		t.Fatalf("create=%s", plans[0].CreateSQL)
+	if steps, err := AlterSteps(plans, "ALTER TABLE t", ""); err == nil || len(steps) > 0 {
+		t.Fatal("必须拒绝未经核实的作业")
 	}
 	total := 0
 	for _, p := range plans {
@@ -157,9 +94,6 @@ func TestPlanAlterRoutineLoadsMergeSameName(t *testing.T) {
 	if len(merged) != 1 || len(merged[0].Topics) != 2 || len(merged[0].ParentIDs) != 2 {
 		t.Fatalf("merged=%+v", merged)
 	}
-	if !strings.Contains(merged[0].CreateSQL, "pfx.public.t,pfx.public.t_2") {
-		t.Fatalf("create=%s", merged[0].CreateSQL)
-	}
 	if len(warns) == 0 || !strings.Contains(strings.Join(warns, "\n"), "共用") {
 		t.Fatalf("warns=%v", warns)
 	}
@@ -169,5 +103,107 @@ func TestAlterCheckSQL(t *testing.T) {
 	got := AlterCheckSQL("ods", "t'x")
 	if got != "SHOW ALTER TABLE COLUMN FROM `ods` WHERE TableName = 't''x' ORDER BY CreateTime DESC LIMIT 1;" {
 		t.Fatal(got)
+	}
+}
+
+type alterTestRows struct {
+	names []string
+	data  []driver.Value
+}
+
+func (r *alterTestRows) Columns() []string { return r.names }
+func (r *alterTestRows) Close() error      { return nil }
+func (r *alterTestRows) Next(dest []driver.Value) error {
+	if r.data == nil {
+		return io.EOF
+	}
+	copy(dest, r.data)
+	r.data = nil
+	return nil
+}
+
+func TestAlterInPlace(t *testing.T) {
+	for _, tc := range []string{"running", "paused", "offset_changed", "job_changed", "add_failed", "alter_failed", "mapping_changed"} {
+		t.Run(tc, func(t *testing.T) {
+			ctx := context.Background()
+			state, id, offset := "RUNNING", "42", `{"0":12,"1":20}`
+			if tc == "paused" {
+				state = "PAUSED"
+			}
+			create := "CREATE ROUTINE LOAD ods.rl_t ON t COLUMNS(id, __deleted, x = if(id > 0, 1, 0))"
+			db, d := openRecDB(t, func(q string) error {
+				switch {
+				case strings.HasPrefix(q, "PAUSE "):
+					state = "PAUSED"
+				case strings.HasPrefix(q, "ALTER ROUTINE LOAD"):
+					if tc == "alter_failed" {
+						return errors.New("alter failed")
+					}
+					if tc != "mapping_changed" {
+						create = "CREATE ROUTINE LOAD ods.rl_t ON t " + q[strings.Index(q, "COLUMNS"):]
+					}
+					if tc == "offset_changed" {
+						offset = `{"0":13,"1":20}`
+					}
+					if tc == "job_changed" {
+						id = "43"
+					}
+				case strings.HasPrefix(q, "RESUME "):
+					state = "RUNNING"
+					offset = `{"0":13,"1":21}`
+				default:
+					t.Fatal("unexpected SQL", q)
+				}
+				return nil
+			})
+			d.query = func(q string) (driver.Rows, error) {
+				if strings.HasPrefix(q, "SHOW CREATE") {
+					return &alterTestRows{[]string{"Create"}, []driver.Value{create}}, nil
+				}
+				return &alterTestRows{[]string{"Id", "Name", "TableName", "State", "DataSourceProperties", "Progress"}, []driver.Value{id, "rl_t", "t", state, `{"topic":"pfx.public.t"}`, offset}}, nil
+			}
+			plan := func() []AlterRLPlan {
+				p, _ := PlanAlterRoutineLoads(ctx, db, "ods", "t", nil, []SchemaDiffColumn{{Name: "c1", PGType: "int", Selected: true}}, "OFFSET_END", []AlterRLInput{{BoundName: "rl_t", SchemaMode: "without_schema", SourceTables: []string{"t"}, TopicPrefix: "pfx"}})
+				return p
+			}
+			p := plan()
+			steps, err := AlterSteps(p, "ALTER TABLE t ADD COLUMN c1 INT", "SHOW ALTER")
+			if err != nil || !strings.Contains(p[0].AlterSQL, "c1") || !strings.Contains(p[0].AlterSQL, "if(id > 0, 1, 0)") || strings.Contains(strings.Join(steps, " "), "STOP ") || strings.Contains(strings.Join(steps, " "), "CREATE ") {
+				t.Fatal(steps, err)
+			}
+			var sqls []string
+			run := alterRun{jobs: map[string]*alterRecord{}, db: db, target: "ods", sqls: &sqls, save: func() error { return nil }}
+			groups := [][]AlterRLPlan{p}
+			addErr := errors.New("add failed")
+			err = run.execute(ctx, groups, func() error {
+				if state != "PAUSED" {
+					t.Fatal("ADD before pause")
+				}
+				if tc == "add_failed" {
+					return addErr
+				}
+				return nil
+			})
+			switch tc {
+			case "add_failed":
+				if !errors.Is(err, addErr) || state != "PAUSED" || len(sqls) != 1 {
+					t.Fatal(err, state, sqls)
+				}
+			case "running", "paused":
+				if err != nil || id != "42" || plan()[0].AlterSQL != "" {
+					t.Fatal(err, sqls)
+				}
+				if tc == "running" && (len(sqls) != 3 || state != "RUNNING") {
+					t.Fatal(sqls)
+				}
+				if tc == "paused" && (len(sqls) != 1 || state != "PAUSED") {
+					t.Fatal(sqls)
+				}
+			default:
+				if err == nil || state != "PAUSED" {
+					t.Fatal("unsafe resume", err, sqls)
+				}
+			}
+		})
 	}
 }

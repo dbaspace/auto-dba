@@ -26,12 +26,10 @@ type OverviewHandler struct {
 	Store  *store.DB
 	Secret string
 
-	mu    sync.Mutex
-	jobs  map[string]*overviewJob
-	cache map[string]map[string]instoverview.Sample
-	// hostDisk 按租户缓存 node_exporter 数据盘和根分区用量，键是主机 IP。
-	hostDisk   map[string]map[string]instoverview.HostDisk
-	hostDiskAt map[string]map[string]string
+	mu       sync.Mutex
+	jobs     map[string]*overviewJob
+	cache    map[string]map[string]instoverview.Sample
+	hostDisk map[string]map[string]hostSnapshot
 	// trendJobs 是后台磁盘分析，同一租户同时只保留一条。
 	trendJobs map[string]*trendJob
 	// pgTrendJobs 是 PostgreSQL 智能分析，与主机磁盘分析分开，互不占用对方的进行中任务。
@@ -39,10 +37,13 @@ type OverviewHandler struct {
 }
 
 type overviewJob struct {
-	Status  string `json:"status"`
-	Done    int    `json:"done"`
-	Total   int    `json:"total"`
-	Message string `json:"message,omitempty"`
+	Status     string `json:"status"`
+	Done       int    `json:"done"`
+	Total      int    `json:"total"`
+	HostTotal  int    `json:"host_total,omitempty"`
+	HostFailed int    `json:"host_failed,omitempty"`
+	FinishedAt string `json:"finished_at,omitempty"`
+	Message    string `json:"message,omitempty"`
 }
 
 type overviewRow struct {
@@ -60,6 +61,9 @@ type overviewRow struct {
 	IDC             string                 `json:"-"`
 	Sample          *instoverview.Sample   `json:"sample,omitempty"`
 	HostInfo        *instoverview.HostInfo `json:"host_info,omitempty"`
+
+	cachedExporter string
+	owners         hostOwners
 }
 
 func (h *OverviewHandler) List(c *gin.Context) {
@@ -105,7 +109,8 @@ func (h *OverviewHandler) Collect(c *gin.Context) {
 	}
 	job := &overviewJob{Status: "running", Total: len(targets)}
 	if len(hosts) > 0 {
-		job.Total++
+		job.Total += len(hosts)
+		job.HostTotal = len(hosts)
 	}
 	if job.Total == 0 {
 		job.Status = "done"
@@ -154,6 +159,7 @@ func (h *OverviewHandler) runCollect(tid string, targets, hosts []overviewRow) {
 	if job := h.jobs[tid]; job != nil {
 		job.Status = "done"
 		job.Done = job.Total
+		job.FinishedAt = time.Now().Format(time.RFC3339)
 	}
 	h.mu.Unlock()
 }
@@ -229,6 +235,10 @@ func (h *OverviewHandler) listRows(tid, userID, dbType, env, q string) ([]overvi
 		}
 	}
 	h.mu.Unlock()
+	var owners hostOwners
+	if matchOverviewType(wantType, "host") {
+		owners = indexHosts(list)
+	}
 	out := make([]overviewRow, 0, len(list))
 	for _, inst := range list {
 		norm := store.NormalizeDBType(inst.DBType)
@@ -256,6 +266,7 @@ func (h *OverviewHandler) listRows(tid, userID, dbType, env, q string) ([]overvi
 			EnvID: envID, Collectable: !instoverview.Unsupported(norm), Domain: domain, App: app,
 			CloudInstanceID: strings.TrimSpace(inst.CloudInstanceID),
 			IDC:             strings.TrimSpace(inst.IDC),
+			owners:          owners,
 		}
 		if envID == "" {
 			row.EnvName = "未设置环境"
@@ -296,7 +307,7 @@ func (h *OverviewHandler) attachHostInfo(tid string, rows []overviewRow) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	usage := h.hostDisk[tid]
-	at := h.hostDiskAt[tid]
+
 	for i := range rows {
 		if !store.IsHostInstanceType(rows[i].DBType) {
 			continue
@@ -305,8 +316,13 @@ func (h *OverviewHandler) attachHostInfo(tid string, rows []overviewRow) {
 		if it, ok := matched[rows[i].ID]; ok {
 			info = instoverview.CloudHostInfo(it)
 		}
-		ip := store.HostAddrKey(rows[i].Host)
-		if d, ok := usage[ip]; ok {
+		if snap, ok := usage[hostCacheKey(rows[i])]; ok {
+			info.DiskError = snap.err
+			info.DiskStale = snap.stale
+			info.CollectedAt = snap.at
+			info.Mounts = snap.mounts
+			rows[i].cachedExporter = snap.instance
+			d := snap.disk
 			if u := d.Data; u.Size > 0 {
 				info.DataUsedKnown = true
 				info.DataUsedRate = u.Rate()
@@ -319,57 +335,8 @@ func (h *OverviewHandler) attachHostInfo(tid string, rows []overviewRow) {
 				info.SysUsedBytes = u.Used
 				info.SysSizeBytes = u.Size
 			}
-			info.CollectedAt = at[ip]
 		}
 		rows[i].HostInfo = &info
-	}
-}
-
-// collectHostDisk 只查这些主机的文件系统，按 IP 归并成数据盘和根分区用量，覆盖这些 IP 的缓存。
-func (h *OverviewHandler) collectHostDisk(tid string, hosts []overviewRow) {
-	if h.Store == nil {
-		return
-	}
-	raw := make([]string, 0, len(hosts))
-	for _, row := range hosts {
-		raw = append(raw, row.Host)
-	}
-	addrs := instoverview.HostAddrs(raw)
-	if len(addrs) == 0 {
-		return
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-	cli, err := h.promClient()
-	if err != nil || cli == nil {
-		return
-	}
-	now := time.Now()
-	fs, err := queryHostFS(ctx, cli, addrs, now)
-	if err != nil {
-		log.Printf("instance overview host fs: %v", err)
-		return
-	}
-	usage := instoverview.HostDiskUsage(fs)
-	at := now.Format(time.RFC3339)
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	if h.hostDisk == nil {
-		h.hostDisk = map[string]map[string]instoverview.HostDisk{}
-		h.hostDiskAt = map[string]map[string]string{}
-	}
-	if h.hostDisk[tid] == nil {
-		h.hostDisk[tid] = map[string]instoverview.HostDisk{}
-		h.hostDiskAt[tid] = map[string]string{}
-	}
-	for _, ip := range addrs {
-		if u, ok := usage[ip]; ok {
-			h.hostDisk[tid][ip] = u
-			h.hostDiskAt[tid][ip] = at
-		} else {
-			delete(h.hostDisk[tid], ip)
-			delete(h.hostDiskAt[tid], ip)
-		}
 	}
 }
 
@@ -815,7 +782,14 @@ func capacityHits(samples []promclient.Sample) []instoverview.CapacityHit {
 }
 
 func (h *OverviewHandler) promClient() (*promclient.Client, error) {
-	base, _ := h.Store.GetGlobalArg("awr_prometheus_base_url")
+	return h.promClientWithTimeout(8 * time.Second)
+}
+
+func (h *OverviewHandler) promClientWithTimeout(timeout time.Duration) (*promclient.Client, error) {
+	base, err := h.Store.GetGlobalArg("awr_prometheus_base_url")
+	if err != nil {
+		return nil, err
+	}
 	token, _ := h.Store.GetGlobalArg("awr_prometheus_auth_token")
 	partial, _ := h.Store.GetGlobalArg("awr_prometheus_partial_response")
 	dedup, _ := h.Store.GetGlobalArg("awr_prometheus_dedup")
@@ -824,7 +798,7 @@ func (h *OverviewHandler) promClient() (*promclient.Client, error) {
 		AuthToken:       token,
 		PartialResponse: strings.EqualFold(strings.TrimSpace(partial), "true"),
 		Dedup:           strings.EqualFold(strings.TrimSpace(dedup), "true"),
-		Timeout:         8 * time.Second,
+		Timeout:         timeout,
 	}), nil
 }
 

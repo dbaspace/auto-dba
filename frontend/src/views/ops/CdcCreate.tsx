@@ -143,8 +143,8 @@ const MIGRATE_STEP_LABELS: Record<string, string> = {
   alter: 'ALTER TABLE 新增列',
   check: '确认加列完成（State=FINISHED）',
   pause: '暂停 Routine Load',
-  stop: '停止 Routine Load',
-  create: '重建 Routine Load',
+  alter_rl: '原地更新列映射',
+  resume: '核验位点和映射后恢复',
 }
 
 /** 源表加列：单个父任务的迁移 SQL（generated 为系统生成，sql 为当前编辑内容） */
@@ -175,27 +175,15 @@ function copyText(text: string, label: string) {
   )
 }
 
-/** 迁移 SQL 步骤：先 ALTER 并确认加列完成，再暂停、停止、重建各 Routine Load。 */
 function migrateSteps(it: any): { key: string; label: string; sql: string }[] {
-  const head = ['alter', 'check'].map((k) => ({
-    key: k,
-    label: MIGRATE_STEP_LABELS[k],
-    sql: it?.sqls?.[`${k}_sql`] || '',
+  const jobs: any[] = it.routine_loads || []
+  const per = (key: string) => jobs.map((job) => ({
+    key: key + '-' + job.name,
+    label: MIGRATE_STEP_LABELS[key] + ' ' + job.name,
+    sql: job[key === 'alter_rl' ? 'alter_sql' : key + '_sql'],
   }))
-  const rls: any[] = it?.routine_loads || []
-  if (!rls.length) {
-    return [
-      ...head.filter((s) => s.key === 'alter' || s.sql),
-      ...['pause', 'stop', 'create'].map((k) => ({
-        key: k,
-        label: MIGRATE_STEP_LABELS[k],
-        sql: it?.sqls?.[`${k}_sql`] || '',
-      })),
-    ]
-  }
-  const per = (k: 'pause' | 'stop' | 'create') =>
-    rls.map((rl) => ({ key: `${k}-${rl.name}`, label: `${MIGRATE_STEP_LABELS[k] || k} ${rl.name}`, sql: rl[`${k}_sql`] || '' }))
-  return [...head, ...per('pause'), ...per('stop'), ...per('create')]
+  const table = ['alter', 'check'].map((key) => ({ key, label: MIGRATE_STEP_LABELS[key], sql: it.sqls?.[key + '_sql'] }))
+  return [...per('pause'), ...table, ...per('alter_rl'), ...per('resume')].filter((step) => step.sql)
 }
 
 function catalogEnvOptions(envs: any[]) {
@@ -726,7 +714,7 @@ export default function CdcCreate() {
           ? Object.fromEntries(alterPlanRef.current.map((r) => [r.parent_id, r.alter_tables]))
           : undefined,
       alterSqlOverrides:
-        formRef.current.task_type === 'alter_schema'
+        formRef.current.task_type === 'alter_schema' && formRef.current.alter_schema_exec_mode === 'sql_only'
           ? Object.fromEntries(
               Object.entries(migrateByParentRef.current)
                 .filter(([, v]) => normSql(v.sql) && normSql(v.sql) !== normSql(v.generated))
@@ -3574,7 +3562,7 @@ export default function CdcCreate() {
                       showIcon
                       className="mb"
                       message={`${g.parent_names.join(' + ')} 共用目标表 ${g.tables_to_alter.join('、')}，合并为 1 个任务`}
-                      description={`ALTER 只执行 1 次，在同一任务内重建 ${g.parent_ids.length} 个分库的 Routine Load。`}
+                      description={`ALTER 只执行 1 次，在同一任务内原地更新 ${g.parent_ids.length} 个分库的 Routine Load。`}
                     />
                   ))}
                 <ResponsiveTable
@@ -3780,7 +3768,7 @@ export default function CdcCreate() {
                   <Descriptions.Item label="执行">
                     {form.alter_schema_exec_mode === 'auto' ? '自动执行' : '仅生成 SQL'}
                   </Descriptions.Item>
-                  <Descriptions.Item label="重建位点">{form.kafka_default_offsets}</Descriptions.Item>
+                  <Descriptions.Item label="消费位点">保留原作业位点</Descriptions.Item>
                   <Descriptions.Item label="父任务数">
                     {alterPlanParentCount}
                     {alterPlanSkipCount ? <span className="muted">（跳过 {alterPlanSkipCount}）</span> : null}
@@ -3818,7 +3806,7 @@ export default function CdcCreate() {
                 className="cdc-card small"
                 title={
                   <div className="card-head">
-                    <span className="card-title">迁移 SQL（ALTER / 确认完成 / PAUSE / STOP / 重建 RL）</span>
+                    <span className="card-title">迁移 SQL（暂停 / 加列 / 更新映射 / 核验恢复）</span>
                     <Button type="link" loading={migrateLoading} onClick={() => void loadAlterMigrateSQL()}>
                       重新生成
                     </Button>
@@ -3831,8 +3819,8 @@ export default function CdcCreate() {
                   className="mb"
                   message={
                     form.alter_schema_exec_mode === 'auto'
-                      ? '可直接修改 SQL：自动执行时按修改后的 SQL 执行；未修改的父任务审批后按目标端实际结构重新生成。平台会等待 StarRocks 加列完成（最长 10 分钟）后再重建 Routine Load，审批通过后在后台执行。'
-                      : '请按顺序在 StarRocks 手动执行：执行 ALTER 后，确认 State=FINISHED 且新列可见再重建 Routine Load；可修改后复制使用。'
+                      ? '审批后重新核验目标端作业，暂停后加列并原地更新映射。校验通过后仅恢复本次暂停的作业，异常时请检查任务日志。'
+                      : '按顺序手动执行。加列完成后再更新映射，恢复前请核对作业 ID、分区位点及映射。'
                   }
                 />
                 <Collapse
@@ -3891,6 +3879,7 @@ export default function CdcCreate() {
                               rows={10}
                               className="sql-box"
                               value={st.sql}
+                              readOnly={form.alter_schema_exec_mode === 'auto'}
                               onChange={(e) => editMigrateSQL(parentId, e.target.value)}
                             />
                             <div className="alter-sql-actions">
@@ -4528,23 +4517,7 @@ export default function CdcCreate() {
                     <div className="form-extra">父任务未开启自动建表或未配置目标端，只能生成 SQL。</div>
                   )}
                 </Form.Item>
-                <Form.Item label="重建 Routine Load 位点">
-                  <Radio.Group
-                    value={form.kafka_default_offsets}
-                    onChange={(e) => patchForm({ kafka_default_offsets: e.target.value })}
-                  >
-                    <Radio value="OFFSET_END">OFFSET_END（默认，从最新位点）</Radio>
-                    <Radio value="OFFSET_BEGINNING">OFFSET_BEGINNING（全量回放，慎用）</Radio>
-                  </Radio.Group>
-                  {form.kafka_default_offsets === 'OFFSET_BEGINNING' && (
-                    <Alert
-                      type="error"
-                      showIcon
-                      className="mt"
-                      message="OFFSET_BEGINNING 会导致 Kafka 全量回放"
-                    />
-                  )}
-                </Form.Item>
+                <Alert type="info" showIcon message="保留现有 Routine Load 和消费位点，无法核验时中止加列。" />
               </Form>
             </Card>
             <Alert
