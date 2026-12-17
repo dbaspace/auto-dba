@@ -6,8 +6,6 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
-	"io"
-	"net/http"
 	"net/url"
 	"regexp"
 	"strconv"
@@ -383,7 +381,11 @@ func ListTables(ctx context.Context, inst *store.Instance, password, dbName stri
 	case "mysql":
 		return listMySQLTables(ctx, host, inst.Port, user, password, dbName)
 	case "clickhouse":
-		return listClickHouseTables(ctx, host, inst.Port, user, password, dbName)
+		ep, e := clickHouseTarget(inst, host)
+		if e != nil {
+			return nil, e
+		}
+		return ep.names(ctx, user, password, dbName, "SHOW TABLES")
 	case "sqlserver":
 		return listSQLServerTables(ctx, host, inst.Port, user, password, dbName)
 	case "oracle":
@@ -441,7 +443,7 @@ func runQuery(ctx context.Context, inst *store.Instance, password, dbName, rawSQ
 	case "mysql":
 		out, err = queryMySQL(ctx, host, inst.Port, user, password, dbName, rawSQL, limit, dbType, stmtTimeout)
 	case "clickhouse":
-		out, err = queryClickHouse(ctx, host, inst.Port, user, password, dbName, rawSQL, limit)
+		out, err = queryClickHouse(ctx, inst, host, user, password, dbName, rawSQL, limit, stmtTimeout)
 	case "sqlserver":
 		out, err = querySQLServer(ctx, host, inst.Port, user, password, dbName, rawSQL, limit)
 	case "oracle":
@@ -631,22 +633,6 @@ func listPostgresTables(ctx context.Context, host string, port int, user, passwo
 	return scanNames(rows)
 }
 
-func listClickHouseTables(ctx context.Context, host string, port int, user, password, dbName string) ([]string, error) {
-	q := "SHOW TABLES FROM `" + strings.ReplaceAll(dbName, "`", "") + "`"
-	body, err := clickhouseHTTP(ctx, host, port, user, password, dbName, q)
-	if err != nil {
-		return nil, err
-	}
-	var names []string
-	for _, line := range strings.Split(string(body), "\n") {
-		line = strings.TrimSpace(line)
-		if line != "" {
-			names = append(names, line)
-		}
-	}
-	return names, nil
-}
-
 func queryMySQL(ctx context.Context, host string, port int, user, password, dbName, rawSQL string, limit int, dbType string, _ time.Duration) (*QueryResult, error) {
 	stmtTimeout, _ := statementTimeoutFrom(ctx)
 	readTimeout := 20 * time.Second
@@ -725,18 +711,6 @@ func queryPostgres(ctx context.Context, host string, port int, user, password, d
 	return scanQuery(ctx, db, rawSQL, limit)
 }
 
-func queryClickHouse(ctx context.Context, host string, port int, user, password, dbName, rawSQL string, limit int) (*QueryResult, error) {
-	sqlText := strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(rawSQL), ";"))
-	if !strings.Contains(strings.ToUpper(sqlText), " FORMAT ") {
-		sqlText += " FORMAT JSON"
-	}
-	body, err := clickhouseHTTP(ctx, host, port, user, password, dbName, sqlText)
-	if err != nil {
-		return nil, err
-	}
-	return parseClickHouseBody(body, limit)
-}
-
 // parseClickHouseBody 解析 FORMAT JSON。整型用 UseNumber 保留原文，64 位及以上再转成十进制字符串。
 func parseClickHouseBody(body []byte, limit int) (*QueryResult, error) {
 	var parsed struct {
@@ -782,51 +756,6 @@ func parseClickHouseBody(body []byte, limit int) (*QueryResult, error) {
 		out.Rows = append(out.Rows, row)
 	}
 	return out, nil
-}
-
-func clickhouseHTTP(ctx context.Context, host string, port int, user, password, dbName, query string) ([]byte, error) {
-	httpPort := clickHouseHTTPPort(port)
-	u := url.URL{
-		Scheme: "http",
-		Host:   fmt.Sprintf("%s:%d", host, httpPort),
-	}
-	q := u.Query()
-	if dbName != "" {
-		q.Set("database", dbName)
-	}
-	clientTimeout := 20 * time.Second
-	if d, ok := statementTimeoutFrom(ctx); ok {
-		sec := int(d / time.Second)
-		if sec < 1 {
-			sec = 1
-		}
-		q.Set("max_execution_time", strconv.Itoa(sec))
-		clientTimeout = d + 5*time.Second
-	}
-	u.RawQuery = q.Encode()
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, u.String(), strings.NewReader(query))
-	if err != nil {
-		return nil, err
-	}
-	setClickHouseAuth(req, user, password)
-	client := &http.Client{Timeout: clientTimeout}
-	resp, err := client.Do(req)
-	if err != nil {
-		return nil, err
-	}
-	defer resp.Body.Close()
-	body, err := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
-	if err != nil {
-		return nil, err
-	}
-	if resp.StatusCode >= 300 {
-		msg := strings.TrimSpace(string(body))
-		if msg == "" {
-			msg = resp.Status
-		}
-		return nil, fmt.Errorf("ClickHouse 查询失败: %s", msg)
-	}
-	return body, nil
 }
 
 func scanQuery(ctx context.Context, db *sql.DB, rawSQL string, limit int) (*QueryResult, error) {

@@ -4,8 +4,6 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
-	"io"
-	"net/http"
 	"net/url"
 	"sort"
 	"strings"
@@ -67,7 +65,11 @@ func List(ctx context.Context, inst *store.Instance, password string) ([]Item, e
 	case "mysql":
 		names, err = listMySQL(ctx, host, inst.Port, user, password)
 	case "clickhouse":
-		names, err = listClickHouse(ctx, host, inst.Port, user, password)
+		ep, e := clickHouseTarget(inst, host)
+		if e != nil {
+			return nil, e
+		}
+		names, err = ep.names(ctx, user, password, "", "SHOW DATABASES")
 	case "sqlserver":
 		names, err = listSQLServer(ctx, host, inst.Port, user, password)
 	case "oracle":
@@ -160,62 +162,6 @@ func listPostgres(ctx context.Context, host string, port int, user, password, de
 	}
 	defer rows.Close()
 	return scanNames(rows)
-}
-
-func clickHouseHTTPPort(port int) int {
-	switch port {
-	case 9000, 9009, 9440:
-		return 8123
-	}
-	return port
-}
-
-func setClickHouseAuth(req *http.Request, user, password string) {
-	req.Header.Set("X-ClickHouse-User", user)
-	if password != "" {
-		req.Header.Set("X-ClickHouse-Key", password)
-	}
-}
-
-func listClickHouse(ctx context.Context, host string, port int, user, password string) ([]string, error) {
-	httpPort := clickHouseHTTPPort(port)
-	u := url.URL{
-		Scheme: "http",
-		Host:   fmt.Sprintf("%s:%d", host, httpPort),
-	}
-	q := u.Query()
-	q.Set("query", "SHOW DATABASES")
-	u.RawQuery = q.Encode()
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
-	if err != nil {
-		return nil, err
-	}
-	setClickHouseAuth(req, user, password)
-	client := &http.Client{Timeout: 8 * time.Second}
-	resp, err := client.Do(req)
-	if err != nil {
-		return nil, err
-	}
-	defer resp.Body.Close()
-	body, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
-	if err != nil {
-		return nil, err
-	}
-	if resp.StatusCode >= 300 {
-		msg := strings.TrimSpace(string(body))
-		if msg == "" {
-			msg = resp.Status
-		}
-		return nil, fmt.Errorf("ClickHouse 探测失败: %s", msg)
-	}
-	var names []string
-	for _, line := range strings.Split(string(body), "\n") {
-		line = strings.TrimSpace(line)
-		if line != "" {
-			names = append(names, line)
-		}
-	}
-	return names, nil
 }
 
 func scanNames(rows *sql.Rows) ([]string, error) {

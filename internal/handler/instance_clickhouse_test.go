@@ -78,12 +78,17 @@ func TestClickHouseInstanceHTTP(t *testing.T) {
 					http.Error(w, "authentication failed", 403)
 					return
 				}
-				if r.Method == "GET" {
+
+				buf := new(bytes.Buffer)
+				buf.ReadFrom(r.Body)
+				if buf.String() == "SELECT 1" {
+					w.Write([]byte("1\n"))
+					return
+				}
+				if r.Method == "GET" && r.URL.Query().Get("query") == "SHOW DATABASES" {
 					w.Write([]byte("analytics\n"))
 					return
 				}
-				buf := new(bytes.Buffer)
-				buf.ReadFrom(r.Body)
 				if bytes.HasPrefix(buf.Bytes(), []byte("SHOW TABLES")) {
 					w.Write([]byte("events\n"))
 					return
@@ -92,7 +97,7 @@ func TestClickHouseInstanceHTTP(t *testing.T) {
 			}))
 			defer srv.Close()
 			addr := srv.Listener.Addr().(*net.TCPAddr)
-			req := testConnectionReq{Host: addr.IP.String(), Port: addr.Port, DBType: "clickhouse", Username: tc.user, Password: tc.pass, ClearPassword: tc.clear}
+			req := testConnectionReq{ClickHouseProtocol: "http", Host: addr.IP.String(), Port: addr.Port, DBType: "clickhouse", Username: tc.user, Password: tc.pass, ClearPassword: tc.clear}
 			if tc.clear {
 				req.ID = "saved"
 			}
@@ -111,6 +116,10 @@ func TestClickHouseInstanceHTTP(t *testing.T) {
 				return
 			}
 			inst := store.Instance{Host: req.Host, Port: req.Port, DBType: req.DBType, Username: tc.user}
+			dbs, err := dbprobe.List(t.Context(), &inst, tc.pass)
+			if err != nil || len(dbs) != 1 || dbs[0].Name != "analytics" {
+				t.Fatal(dbs, err)
+			}
 			tables, err := dbprobe.ListTables(t.Context(), &inst, tc.pass, "analytics")
 			if err != nil || len(tables) != 1 || tables[0] != "events" {
 				t.Fatal(tables, err)

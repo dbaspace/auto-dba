@@ -1,6 +1,6 @@
 import React, { useEffect, useMemo, useState } from 'react'
 import { Button, Checkbox, Input, InputNumber, Modal, Pagination, Radio, Select, Tag, Tooltip, message } from 'antd'
-import { clickHouseCredentials, clickHouseHTTPPort } from './clickHouseCredentials'
+import { clickHouseCredentials, clickHouseTarget, initialProtocol, isProtocolTag, protocols, protocolTags } from './clickHouseCredentials'
 import ResponsiveTable from '../../components/ResponsiveTable'
 import { useLocation, useNavigate } from 'react-router-dom'
 import api from '../../api/request'
@@ -79,7 +79,7 @@ function isHostType(dbType?: string) {
 function defaultPort(dbType?: string) {
   const map: Record<string, number> = {
     mysql: 3306, postgres: 5432, postgresql: 5432, tidb: 4000,
-    starrocks: 9030, clickhouse: 8123, kafka: 9092, redis: 6379,
+    starrocks: 9030, clickhouse: 9000, kafka: 9092, redis: 6379,
     cockroachdb: 26257, cockroach: 26257, oceanbase: 2881, cassandra: 9042,
     oracle: 1521, elasticsearch: 9200, mongodb: 27017, sqlserver: 1433, mssql: 1433,
     host: 22, os: 22,
@@ -227,6 +227,8 @@ export default function Instances() {
   const dbTypeKey = typeKey(form.db_type)
   const hostType = isHostType(form.db_type)
   const clickHouse = dbTypeKey === 'clickhouse'
+  const [protocol, setProtocol] = useState('auto')
+  const target = clickHouseTarget(protocol, form.port)
   const clearPassword = clickHouse && !!form.id && !!form.password_set && !!form.clear_password
   const passwordRequired = !hostType && REQUIRED_PASSWORD_TYPES.has(String(form.db_type || '').toLowerCase())
   const showPassword = !hostType && (passwordRequired || OPTIONAL_PASSWORD_TYPES.has(String(form.db_type || '').toLowerCase()))
@@ -351,7 +353,7 @@ export default function Instances() {
     for (const r of rows) {
       for (const t of r.tags || []) {
         const s = String(t).trim()
-        if (s) set.add(s)
+        if (s && !isProtocolTag(s)) set.add(s)
       }
     }
     return [...set].sort()
@@ -548,6 +550,8 @@ export default function Instances() {
     if (cur && !typeOptions.some((t) => t.value === cur)) {
       setTypeOptions((prev) => [...prev, { value: cur, label: cur }])
     }
+    setProtocol(typeKey(next.db_type) === 'clickhouse' ? initialProtocol(next.id, next.tags) : 'auto')
+    if (typeKey(next.db_type) === 'clickhouse') next.tags = next.tags?.filter(t => !isProtocolTag(t))
     setForm(next)
     setApproverText((next.approvers || []).join(','))
     setVisible(true)
@@ -614,6 +618,8 @@ export default function Instances() {
     }
     delete payload.clear_password
     if (clickHouse) {
+      if (target.error) return message.warning(target.error)
+      payload.tags = protocolTags(payload.tags || [], protocol)
       delete payload.password
       Object.assign(payload, clickHouseCredentials(form))
     } else if (!String(payload.password || '').trim()) delete payload.password
@@ -660,6 +666,7 @@ export default function Instances() {
       message.warning('请填写密码')
       return
     }
+    if (clickHouse && target.error) return message.warning(target.error)
     setTesting(true)
     try {
       const body: Record<string, unknown> = {
@@ -669,7 +676,7 @@ export default function Instances() {
         username: form.username?.trim() || '',
       }
       if (form.id) body.id = form.id
-      if (clickHouse) Object.assign(body, clickHouseCredentials(form))
+      if (clickHouse) Object.assign(body, clickHouseCredentials(form), { clickhouse_protocol: protocol })
       else if (String(form.password || '').trim()) body.password = form.password
       const { data } = await api.post('/instances/test-connection', body)
       if (data?.ok) message.success('连接成功')
@@ -1039,7 +1046,7 @@ export default function Instances() {
               width: 180,
               sorter: true,
               sortOrder: sortKey === 'tags' ? sortOrder : null,
-              render: (_: unknown, row: InstanceRow) => renderCollapsedTags(row.tags || [], 2, 'default'),
+              render: (_: unknown, row: InstanceRow) => renderCollapsedTags((row.tags || []).filter(t => !isProtocolTag(t)), 2, 'default'),
             },
             {
               title: '云厂商',
@@ -1211,12 +1218,22 @@ export default function Instances() {
               <div className="type-hint">多节点集群可填多个地址，连接时按顺序尝试</div>
             </div>
           </div>
+          {clickHouse && (
+            <div className="fi">
+              <label>连接协议</label>
+              <div className="fi-body">
+                <Select style={{ width: '100%' }} value={protocol} onChange={setProtocol}
+                  options={form.id ? [...protocols, { value: 'legacy', label: '历史兼容（HTTP）' }] : protocols} />
+                {protocol === 'legacy' && <div className="type-hint">沿用原有 HTTP 端口映射。要直连 9000，请选择自动识别或 Native TCP。</div>}
+              </div>
+            </div>
+          )}
           <div className="fi">
             <label>{hostType ? 'SSH 端口' : '端口'}</label>
             <div className="fi-body">
               <InputNumber min={1} value={form.port} onChange={(v) => setForm((f) => ({ ...f, port: v ?? undefined }))} />
               {clickHouse && !!form.port && <div className="type-hint">
-                测试连接和查询使用 HTTP 端口 {clickHouseHTTPPort(form.port)}
+                {target.error || `测试连接和查询使用 ${target.label}，实际端口 ${target.port}`}
               </div>}
             </div>
           </div>

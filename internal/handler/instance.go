@@ -495,13 +495,14 @@ func (h *InstanceHandler) prepareInstanceCredentials(c *gin.Context, it, exist *
 }
 
 type testConnectionReq struct {
-	ClearPassword bool   `json:"clear_password"`
-	ID            string `json:"id"`
-	DBType        string `json:"db_type"`
-	Host          string `json:"host"`
-	Port          int    `json:"port"`
-	Username      string `json:"username"`
-	Password      string `json:"password"`
+	ClickHouseProtocol string `json:"clickhouse_protocol"`
+	ClearPassword      bool   `json:"clear_password"`
+	ID                 string `json:"id"`
+	DBType             string `json:"db_type"`
+	Host               string `json:"host"`
+	Port               int    `json:"port"`
+	Username           string `json:"username"`
+	Password           string `json:"password"`
 }
 
 func (h *InstanceHandler) TestConnection(c *gin.Context) {
@@ -540,12 +541,14 @@ func (h *InstanceHandler) TestConnection(c *gin.Context) {
 		c.JSON(http.StatusOK, gin.H{"ok": false, "message": "请填写账号"})
 		return
 	}
+	var previous *store.Instance
 	if !req.ClearPassword && strings.TrimSpace(password) == "" && strings.TrimSpace(req.ID) != "" {
 		stored, err := h.loadInstance(c, strings.TrimSpace(req.ID))
 		if err != nil || stored == nil {
 			c.JSON(http.StatusOK, gin.H{"ok": false, "message": "实例不存在，无法使用已存密码"})
 			return
 		}
+		previous = stored
 		plain, err := secret.Decrypt(h.Secret, stored.Password)
 		if err != nil {
 			c.JSON(http.StatusOK, gin.H{"ok": false, "message": "解密已存密码失败：密钥可能已变更，请重新填写密码（请确认 app.crypto_secret 与入库时一致，或配置 crypto_secret_previous）"})
@@ -585,7 +588,23 @@ func (h *InstanceHandler) TestConnection(c *gin.Context) {
 	case "mongodb", "mongo", "elasticsearch", "es", "elastic", "cassandra":
 		// 账号密码可选：未填则无认证探测，填了则带认证
 		_, err = dbprobe.List(ctx, inst, password)
-	case "mysql", "postgres", "postgresql", "tidb", "starrocks", "clickhouse",
+	case "clickhouse":
+		if req.ClickHouseProtocol != "" {
+			inst.Tags = []string{dbprobe.ClickHouseProtocolTag + "=" + req.ClickHouseProtocol}
+		} else if previous != nil {
+			inst.Tags = previous.Tags
+		} else if req.ID == "" {
+			inst.Tags = []string{dbprobe.ClickHouseProtocolTag + "=auto"}
+		} else {
+			stored, loadErr := h.loadInstance(c, req.ID)
+			if loadErr != nil || stored == nil {
+				c.JSON(http.StatusOK, gin.H{"ok": false, "message": "无法获取实例连接协议"})
+				return
+			}
+			inst.Tags = stored.Tags
+		}
+		err = dbprobe.CheckClickHouseConnection(ctx, inst, password)
+	case "mysql", "postgres", "postgresql", "tidb", "starrocks",
 		"oceanbase", "cockroachdb", "cockroach", "sqlserver", "mssql", "oracle":
 		if user == "" {
 			c.JSON(http.StatusOK, gin.H{"ok": false, "message": "请填写账号"})
@@ -647,6 +666,12 @@ func (h *InstanceHandler) Create(c *gin.Context) {
 	if msg := validateHostACL(&it); msg != "" {
 		c.JSON(http.StatusBadRequest, gin.H{"message": msg})
 		return
+	}
+	if isClickHouseInstance(it.DBType) {
+		if err := dbprobe.PrepareClickHouseProtocol(&it, nil); err != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"message": err.Error()})
+			return
+		}
 	}
 	if !h.prepareInstanceCredentials(c, &it, nil, false) {
 		return
@@ -1222,6 +1247,12 @@ func (h *InstanceHandler) Update(c *gin.Context) {
 	if it.Host == "" {
 		c.JSON(http.StatusBadRequest, gin.H{"message": "连接主机必填"})
 		return
+	}
+	if isClickHouseInstance(it.DBType) {
+		if err := dbprobe.PrepareClickHouseProtocol(&it, exist); err != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"message": err.Error()})
+			return
+		}
 	}
 	if !h.prepareInstanceCredentials(c, &it, exist, req.ClearPassword) {
 		return
