@@ -2,7 +2,6 @@ package srcluster
 
 import (
 	"context"
-	"database/sql"
 	"encoding/json"
 	"fmt"
 	"sort"
@@ -13,10 +12,9 @@ import (
 )
 
 // TwoVoterPlan is calculated from SHOW PROC, never from the request body.
-// Bind approval to the exact voters, target service and validation record.
+// Bind approval to the exact voters, target service and observed build.
 type TwoVoterPlan struct {
 	Version   string    `json:"version"`
-	Evidence  string    `json:"evidence"`
 	Remaining [2]string `json:"remaining"`
 	Target    string    `json:"target"`
 	AgentID   string    `json:"agent_id"`
@@ -72,28 +70,6 @@ func twoVoterPlan(rows []procVersionRow, n *store.SrNode) (*TwoVoterPlan, []stri
 	return plan, warnings
 }
 
-// Read without the global-argument cache so revocations apply at the DROP step.
-func (e *Engine) validateTwoVoterVersion(ctx context.Context, cl *store.SrCluster, plan *TwoVoterPlan) error {
-	var raw string
-	err := e.Store.QueryRowContext(ctx, "SELECT value FROM tbl_global_args WHERE key=?", "sr_two_voter_validations").Scan(&raw)
-	if err != nil && err != sql.ErrNoRows {
-		return err
-	}
-	var records map[string]struct {
-		Version  string `json:"version"`
-		Evidence string `json:"evidence"`
-	}
-	if raw != "" && json.Unmarshal([]byte(raw), &records) != nil {
-		return fmt.Errorf("sr_two_voter_validations 配置格式错误")
-	}
-	record := records[cl.ID]
-	if plan.Version == "" || record.Version != plan.Version || strings.TrimSpace(record.Evidence) == "" {
-		return fmt.Errorf("集群 %s 尚无匹配版本 %q 的 3 → 2 → 3 验证记录，执行前须补齐", cl.Name, plan.Version)
-	}
-	plan.Evidence = record.Evidence
-	return nil
-}
-
 func (e *Engine) approvedTwoVoter(ctx context.Context, cl *store.SrCluster, n *store.SrNode, issueID string) (*TwoVoterPlan, error) {
 	it, err := e.Store.GetIssue(issueID)
 	if err != nil {
@@ -128,18 +104,12 @@ func (e *Engine) approvedTwoVoter(ctx context.Context, cl *store.SrCluster, n *s
 	if err != nil {
 		return nil, err
 	}
-	// A missing record can be supplied before execution. Never ignore a
-	// change to an existing approval binding or skip live validation.
-	if p.TwoVoter != nil {
-		if a.Plan.Version == "" {
-			a.Plan.Version = p.TwoVoter.Version
-		}
-		if a.Plan.Evidence == "" {
-			a.Plan.Evidence = p.TwoVoter.Evidence
-		}
+	// A build unknown at submission must still be consistent at execution.
+	if p.TwoVoter != nil && a.Plan.Version == "" {
+		a.Plan.Version = p.TwoVoter.Version
 	}
 	if p.TwoVoter == nil || *p.TwoVoter != a.Plan {
-		return nil, fmt.Errorf("审批后成员、版本、Agent 或验证记录已变化，请重新申请")
+		return nil, fmt.Errorf("审批后成员、版本、Agent 或服务单元已变化，请重新申请")
 	}
 	return p.TwoVoter, nil
 }

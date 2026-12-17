@@ -267,11 +267,7 @@ func (e *Engine) checkFE(ctx context.Context, cl *store.SrCluster, n *store.SrNo
 	if err = check(conflict); err != nil {
 		return p, err
 	}
-	if p.TwoVoter != nil {
-		if err = check(e.validateTwoVoterVersion(ctx, cl, p.TwoVoter)); err != nil {
-			return p, err
-		}
-	} else if action == "remove_node" && p.Role != "OBSERVER" && p.After < 3 && e.ProductionFE(cl) {
+	if p.TwoVoter == nil && action == "remove_node" && p.Role != "OBSERVER" && p.After < 3 && e.ProductionFE(cl) {
 		return p, fmt.Errorf("生产集群至少保留 3 个投票 FE")
 	}
 	if action == "remove_node" && (n.IsPrimaryFE || strings.EqualFold(n.Host, cl.FeHost)) {

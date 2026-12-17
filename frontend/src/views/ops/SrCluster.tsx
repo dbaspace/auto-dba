@@ -35,7 +35,7 @@ type Maintenance = {
   id: string; node_id: string; host: string; status: string; expected_end_at: number
   operator: string; reason: string; error_message?: string; issue_id: string
 }
-type FECheck = { two_voter?: { version: string; remaining: string[]; evidence?: string }; role: string; voters: number; after: number; online_after: number; quorum: number; entry: boolean }
+type FECheck = { warnings?: string[]; two_voter?: { version: string; remaining: string[] }; role: string; voters: number; after: number; online_after: number; quorum: number; entry: boolean }
 const maintenanceStates: Record<string, string> = {
   entering: '进入维护中', active: '维护中', recovering: '恢复中', enter_failed: '停机异常', recovery_failed: '恢复异常',
 }
@@ -3610,7 +3610,10 @@ sha256sum StarRocks-3.2.10.${art.role}.tar.gz`}
           {riskPlan && !feCheck.error && <>
             <Alert showIcon type="error" style={{ marginBottom: 12 }}
               message="永久移除 Follower 后，单节点故障容忍能力将从 1 降至 0"
-              description={`剩余成员 ${riskPlan.remaining.join('、')}。实际版本 ${riskPlan.version}，验证记录 ${riskPlan.evidence}。任一投票 FE 离线都可能导致集群不可用。`} />
+              description={`剩余成员 ${riskPlan.remaining.join('、')}。FE 运行版本 ${riskPlan.version || "待核实"}。任一投票 FE 离线都可能导致集群不可用。`} />
+            {!!feCheck.data?.warnings?.length && <Alert type="warning" showIcon style={{ marginBottom: 12 }}
+              message="可提交审批，执行前需解决以下问题"
+              description={feCheck.data.warnings.map((w, i) => <div key={i}>{w}</div>)} />}
             <Form.Item name="traffic_confirmed" valuePropName="checked" rules={[{ validator: (_, v) => v ? Promise.resolve() : Promise.reject(new Error('请先摘除流量')) }]}>
               <Checkbox>已完成目标节点业务流量摘除</Checkbox>
             </Form.Item>

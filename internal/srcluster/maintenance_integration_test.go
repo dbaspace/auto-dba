@@ -35,9 +35,9 @@ func (f *mockMaintenanceFE) HandleQuery(q string) (*mysql.Result, error) {
 		return nil, fmt.Errorf("unexpected SQL %s", q)
 	}
 	rows := [][]interface{}{
-		{"127.0.0.1", "FOLLOWER", "true", "101", "9010", "true", "test-build"},
-		{"127.0.0.2", "FOLLOWER", "true", "101", "9010", "false", "test-build"},
-		{"127.0.0.3", "FOLLOWER", fmt.Sprint(!f.stopped.Load()), "101", "9010", "false", "test-build"},
+		{"127.0.0.1", "FOLLOWER", "true", "101", "9010", "true", "3.2.10-f61f51a"},
+		{"127.0.0.2", "FOLLOWER", "true", "101", "9010", "false", "3.2.10-f61f51a"},
+		{"127.0.0.3", "FOLLOWER", fmt.Sprint(!f.stopped.Load()), "101", "9010", "false", "3.2.10-f61f51a"},
 	}
 	if f.dropped.Load() {
 		rows = rows[:2]
@@ -117,7 +117,7 @@ func TestSrMaintenanceRoundTrip(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer db.DeleteSrAgent(a.ID)
-	cl := &store.SrCluster{TenantID: store.DefaultTenantID, Name: uuid.NewString(), FeHost: "127.0.0.1", Environment: "prod", FeQueryPort: ln.Addr().(*net.TCPAddr).Port, Status: store.SrClusterReady}
+	cl := &store.SrCluster{TenantID: store.DefaultTenantID, Name: uuid.NewString(), FeHost: "127.0.0.1", Environment: "prod", Version: "3.2.10", FeQueryPort: ln.Addr().(*net.TCPAddr).Port, Status: store.SrClusterReady}
 	if err = db.CreateSrCluster(cl); err != nil {
 		t.Fatal(err)
 	}
@@ -132,8 +132,8 @@ func TestSrMaintenanceRoundTrip(t *testing.T) {
 		t.Fatal("direct stop allowed")
 	}
 	preview, err := engine.PrecheckFE(context.Background(), cl, n, "remove_node")
-	if err != nil || preview.TwoVoter == nil || preview.TwoVoter.Evidence != "" || len(preview.Warnings) == 0 {
-		t.Fatalf("remove precheck: %v", err)
+	if err != nil || preview.TwoVoter == nil || preview.TwoVoter.Version != "3.2.10-f61f51a" || len(preview.Warnings) != 0 {
+		t.Fatalf("remove precheck: %+v %v", preview, err)
 	}
 	wait := func(id string) string {
 		t.Helper()
@@ -215,12 +215,6 @@ func TestSrMaintenanceRoundTrip(t *testing.T) {
 			t.Fatal(err)
 		}
 		defer db.DeleteSrNode(retained.ID)
-		const key = "sr_two_voter_validations"
-		raw := fmt.Sprintf(`{"%s":{"version":"test-build","evidence":"mock-only"}}`, cl.ID)
-		if err := db.CreateGlobalArg(key, raw, "isolated test"); err != nil {
-			t.Fatal(err)
-		}
-		defer db.DeleteGlobalArg(key)
 		p, err := engine.PrecheckFE(ctx, cl, n, "remove_node")
 		if err != nil || p.TwoVoter == nil {
 			t.Fatalf("precheck %+v %v", p, err)
@@ -230,6 +224,8 @@ func TestSrMaintenanceRoundTrip(t *testing.T) {
 		}
 		approval := TwoVoterApproval{Plan: *preview.TwoVoter, ClusterName: cl.Name, TrafficConfirmed: true, RiskConfirmed: true}
 		content, _ := json.Marshal(map[string]any{"action": "remove_node", "node_id": n.ID, "host": n.Host, "cluster_id": cl.ID, "role": "FOLLOWER", "two_voter_approval": approval})
+		// Reapproval of a legacy ticket must ignore the retired evidence field.
+		content = []byte(strings.Replace(string(content), `"plan":{`, `"plan":{"evidence":"legacy",`, 1))
 		issue := &store.Issue{IssueType: store.IssueTypeSrCluster, DBName: cl.ID, TenantID: cl.TenantID, Submitter: "test", AssignedTo: "approver", Description: "retire node", SQLContent: string(content)}
 		if err = db.CreateIssue(issue); err != nil {
 			t.Fatal(err)
@@ -240,15 +236,6 @@ func TestSrMaintenanceRoundTrip(t *testing.T) {
 			t.Fatal("unapproved issue")
 		}
 		if err = db.UpdateIssueStatus(issue.ID, store.StatusRunning, ""); err != nil {
-			t.Fatal(err)
-		}
-		if err = db.SetGlobalArg(key, "{}", "revoke"); err != nil {
-			t.Fatal(err)
-		}
-		if _, err = remove(); err == nil {
-			t.Fatal("revoked version")
-		}
-		if err = db.SetGlobalArg(key, raw, "restore"); err != nil {
 			t.Fatal(err)
 		}
 		failStop.Store(true)

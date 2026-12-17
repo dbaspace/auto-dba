@@ -802,7 +802,7 @@ export default function TicketDetail() {
         fields.push(
           { key: 'risk', label: '高风险专项审批', kind: 'pre', value: '永久缩容 3 → 2，投票 FE 容错数 1 → 0。任一投票节点离线均可能导致集群不可用。' },
           { key: 'retained', label: '保留投票成员', value: approval.plan.remaining?.join('、') },
-          { key: 'version', label: '实际版本及验证记录', value: [approval.plan.version, approval.plan.evidence].join(' · ') },
+          { key: 'version', label: '提交时 FE 运行版本', value: approval.plan.version || '待核实' },
           { key: 'confirmed', label: '申请人确认', value: [approval.confirmed_cluster, approval.traffic_confirmed && '已摘除流量', approval.risk_confirmed && '已确认风险'].filter(Boolean).join(' · ') },
         )
       }
