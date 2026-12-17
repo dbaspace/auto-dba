@@ -30,7 +30,7 @@ func TestMapPGTypeToSR(t *testing.T) {
 
 func TestBuildAlterMigratePlan(t *testing.T) {
 	plan := BuildAlterMigratePlan("db", "t", "k:9092", "pref.public.t", "after_only", []string{"id"}, []SchemaDiffColumn{{Name: "c1", SRType: "STRING", Selected: true}}, 3)
-	if plan["alter_sql"] == "" || plan["stop_sql"] == "" || plan["create_sql"] == "" {
+	if plan["alter_sql"] == "" || plan["warning"] == "" || plan["stop_sql"] != "" || plan["create_sql"] != "" {
 		t.Fatalf("%+v", plan)
 	}
 }

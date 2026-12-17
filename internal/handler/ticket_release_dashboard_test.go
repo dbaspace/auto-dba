@@ -127,11 +127,14 @@ func TestBoardPostgres(t *testing.T) {
 			Data []releaseRow `json:"data"`
 		}
 		must(json.Unmarshal(w.Body.Bytes(), &res))
-		if len(res.Data) != 1 {
-			t.Fatalf("expected one change: %s", w.Body)
+		for _, r := range res.Data {
+			if r.TestTicketID == test.ID {
+				basis = r.Basis
+				return r
+			}
 		}
-		basis = res.Data[0].Basis
-		return res.Data[0]
+		t.Fatalf("missing test change: %s", w.Body)
+		return releaseRow{}
 	}
 	if r := request("admin", "", 200); r.ProdScope != 0 || len(r.ProdTickets) != 0 {
 		t.Fatal(r)

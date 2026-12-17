@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"sort"
 	"time"
 
@@ -13,8 +14,14 @@ import (
 )
 
 func (r releaseRow) automaticStatus() string {
+	if r.Kind == "other" && len(r.TestTickets) > 0 {
+		return boardTicketStatus(r.TestTickets[0].Status)
+	}
 	if r.Review {
 		return "待核实"
+	}
+	if r.Kind == "process" && len(r.TestTickets) > 0 {
+		return boardTicketStatus(r.TestTickets[0].Status)
 	}
 	if len(r.ProdTickets) == 0 {
 		if r.Intent != "" {
@@ -32,13 +39,17 @@ func (r releaseRow) automaticStatus() string {
 	for _, p := range r.ProdTickets {
 		states[p.Status] = true
 	}
+	// A failed attempt does not cancel another successful production ticket.
+	if states[store.StatusFailed] && states[store.StatusExecuted] {
+		return "生产已执行"
+	}
 	if states[store.StatusFailed] {
 		return "执行失败"
 	}
 	if r.ProdDone > 0 {
 		return "部分执行"
 	}
-	for _, pair := range [][2]string{{"running", "执行中"}, {"pending", "待审批"}, {"approved", "待执行"}, {"rejected", "已拒绝"}, {"stopped", "已停止"}} {
+	for _, pair := range [][2]string{{"running", "执行中"}, {"scheduled", "定时执行"}, {"paused", "已暂停"}, {"canceled", "已取消"}, {"pending", "待审批"}, {"approved", "待执行"}, {"rejected", "已拒绝"}, {"stopped", "已停止"}} {
 		if states[pair[0]] {
 			return pair[1]
 		}
@@ -56,18 +67,28 @@ func releaseHash(v any) string {
 
 func (r *releaseRow) resolveStatus(g boardGroup) {
 	r.Auto = r.automaticStatus()
-	if r.Auto == "生产已执行" && r.ProdScope > 0 {
+	if r.Auto == "生产已执行" && r.ProdDone > 0 {
+		r.Reasons = append(r.Reasons, fmt.Sprintf("生产工单有成功和失败记录，当前覆盖 %d/%d，请核对未覆盖的目标", r.ProdDone, r.ProdScope))
+	} else if r.Auto == "生产已执行" && r.ProdScope > 0 {
 		r.Reasons = append(r.Reasons, "生产工单已执行，缺少逐库成功记录")
 	}
 	var evidence []string
 	for _, side := range append(append([]releaseSide{}, g.tests...), g.prods...) {
-		evidence = append(evidence, releaseHash([]string{side.group, side.issue.ID, side.issue.Status, side.issue.SQLContent, side.issue.InstanceID, side.issue.DBName, side.issue.NeedRollback, side.issue.BizServiceID}))
+		evidence = append(evidence, side.evidenceHash())
 	}
 	sort.Strings(evidence)
 	r.snapshotKey = releaseHash([]any{evidence, r.Mapping})
 	r.useSnapshot()
 	r.autoBeforeReview = r.Auto
-	r.evidenceKey = releaseHash([]any{evidence, r.Databases, r.Mapping, r.Auto, r.Intent, r.Reasons})
+	// Presentation-only ticket fields must not invalidate earlier confirmations.
+	targets := slices.Clone(r.Databases)
+	for i, db := range targets {
+		targets[i].Tickets = nil
+		for _, ref := range db.Tickets {
+			targets[i].Tickets = append(targets[i].Tickets, prodTicket{Status: ref.Status, TicketID: ref.TicketID, TicketNo: ref.TicketNo})
+		}
+	}
+	r.evidenceKey = releaseHash([]any{evidence, targets, r.Mapping, r.Auto, r.Intent, r.Reasons})
 	var last *store.DDLEvent
 	for i := range r.Events {
 		e := &r.Events[i]

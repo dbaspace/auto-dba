@@ -34,7 +34,9 @@ func (o *Orchestrator) RecoverInflight() (int, error) {
 		}
 		step := strings.TrimSpace(extra["error_step"])
 		if step == "" {
-			if t.Status == store.StatusReinitializing {
+			if t.TaskType == "alter_schema" {
+				step = "starrocks"
+			} else if t.Status == store.StatusReinitializing {
 				step = "reinit"
 			} else {
 				step = "pg"

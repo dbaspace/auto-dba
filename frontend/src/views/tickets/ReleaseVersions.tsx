@@ -40,7 +40,7 @@ function History({ ticket, compare }: { ticket: TicketRef; compare?: string }) {
       }}
     >
       <summary>
-        {ticket.ticket_no} · {compare === undefined ? '测试版本历史' : '生产 SQL 对比及历史'}
+        {ticket.ticket_no} · {compare === undefined ? 'SQL 版本历史' : '生产 SQL 对比及历史'}
       </summary>
       {loading && <Spin />}
       {failed && <Button onClick={load}>读取失败，重试</Button>}
@@ -59,8 +59,8 @@ function History({ ticket, compare }: { ticket: TicketRef; compare?: string }) {
         .map((v) => (
           <details key={v.version_no}>
             <summary>
-              V{v.version_no} {v.current ? '当前版本' : ''} {v.virtual ? '历史记录' : ''} · {v.submitter}{' '}
-              {v.created_at} · {v.review_status} / {v.land_status}
+              V{v.version_no} {v.current ? '当前版本' : ''} {v.virtual ? '历史记录' : ''} · {v.submitter} {v.created_at}{' '}
+              · {v.review_status} / {v.land_status}
             </summary>
             <pre>{v.sql_content}</pre>
             {v.diff_from_prev && (
@@ -83,7 +83,7 @@ export default function ReleaseVersions({ row }: { row: Release }) {
         <History key={t.ticket_id} ticket={t} />
       ))}
       {row.prod_tickets?.map((t) => (
-        <History key={t.ticket_id} ticket={t} compare={row.sql_snippet} />
+        <History key={t.ticket_id} ticket={t} compare={row.kind === 'prod' ? undefined : row.sql_snippet} />
       ))}
     </>
   )

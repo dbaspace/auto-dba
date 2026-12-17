@@ -1,4 +1,14 @@
-export type TicketRef = { ticket_id: string; ticket_no: string; status?: string }
+export type TicketRef = {
+  ambiguous?: boolean
+  target_id?: string
+  env?: string
+  submitter?: string
+  created?: string
+  restricted?: boolean
+  ticket_id: string
+  ticket_no: string
+  status?: string
+}
 export type Target = {
   env?: string
   tickets?: TicketRef[]
@@ -24,6 +34,11 @@ export type ChangeEvent = {
   targets?: string[]
 }
 export type Release = {
+  kind?: string
+  link_state?: string
+  tenant_id?: string
+  writable?: boolean
+  restricted?: boolean
   snapshot?: ChangeEvent & { done?: number }
   new_targets?: string[]
   auto_status?: string
@@ -59,6 +74,8 @@ export type Release = {
 }
 
 export const labels: Record<string, string> = {
+  scheduled: '定时执行',
+  paused: '已暂停',
   pending: '待审批',
   approved: '待执行',
   running: '执行中',
@@ -76,13 +93,29 @@ export function statusOf(row: Release) {
   if (row.conclusion === '历史已执行') return row.conclusion
   if (row.prod_scope > 0 && row.prod_done === row.prod_scope && row.prod_tickets?.length) return '已上线'
   const statuses = new Set(row.prod_tickets?.map((t) => t.status))
-  if (statuses.has('failed')) return '执行失败'
+  if (statuses.has('failed')) return statuses.has('executed') ? '生产已执行' : '执行失败'
   if (row.prod_done && row.prod_done < row.prod_scope) return '部分执行'
   for (const key of ['running', 'pending', 'approved', 'rejected', 'stopped']) {
     if (statuses.has(key)) return labels[key]
   }
   if (statuses.has('executed')) return '生产已执行'
   return row.prod_tickets?.length ? '待核实' : '未关联生产单'
+}
+
+export function targetProgress(targets: Target[]) {
+  const historical = targets.filter((t) => t.historical && !t.landed).length
+  const done = targets.filter((t) => t.landed).length
+  if (historical === targets.length && historical) return historical + ' 个库 · 缺少逐库明细'
+  return done + '/' + targets.length + ' 个库' + (historical ? ' · 其中 ' + historical + ' 个库缺少明细' : '')
+}
+
+export function correctionHint(row: Release, correct: boolean, audit: boolean) {
+  if (audit) return '审计模式仅可查看。请在工单所属租户的正常会话中核实。'
+  if (row.restricted) return '当前仅可查看摘要，需先核对库授权。'
+  if (row.kind !== 'test' && row.kind !== 'prod') return '请先核对工单执行状态与环境分组。'
+  if (!row.writable) return '跨租户仅可查看。请切换到「' + row.tenant + '」租户后核实。'
+  if (!correct) return '请联系所属租户管理员，或申请「修正 DDL 上线状态」权限。'
+  return ''
 }
 
 export function coverage(row: Release) {
@@ -96,6 +129,14 @@ export function coverage(row: Release) {
 }
 
 // 仅概括首条语句，无法识别的方言保留原文；不用于判断 SQL 是否等价。
+const encoder = new TextEncoder()
+
+// encodeInto stops at a complete UTF-8 character without encoding the rest of a long script.
+export function previewField(value: string) {
+  const { read } = encoder.encodeInto(value, new Uint8Array(10))
+  return value.slice(0, read)
+}
+
 export function summarize(sql: string) {
   const text = sql.trim().replace(/\s+/g, ' ')
   const m = text.match(
@@ -111,6 +152,7 @@ export function summarize(sql: string) {
 export function canPrepare(r: Release, db: Target) {
   return (
     !!r.can_create &&
+    (!r.kind || r.kind === 'test') &&
     !r.override &&
     r.test_tickets.length === 1 &&
     !r.review &&

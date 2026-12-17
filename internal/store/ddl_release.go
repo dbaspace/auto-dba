@@ -1,6 +1,7 @@
 package store
 
 import (
+	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -190,4 +191,41 @@ func (d *DB) SaveReleaseCorrection(e DDLEvent, expected int64) error {
 		}
 		return d.addDDLEvent(tx, e)
 	})
+}
+
+// visitReleaseDetails bounds each lookup by issue IDs, also checking the recorded tenant.
+func (d *DB) visitReleaseDetails(ctx context.Context, ids []string, query string, visit func(tenant, id, first, second, third string)) error {
+	for _, part := range chunkStrings(uniqueTrimmed(ids), idQueryChunk) {
+		args := make([]any, len(part))
+		for i, id := range part {
+			args[i] = id
+		}
+		rows, err := d.QueryContext(ctx, query+" IN (?"+strings.Repeat(",?", len(part)-1)+")", args...)
+		if err != nil {
+			return err
+		}
+		for rows.Next() {
+			var tenant, id, a, b, c string
+			if err := rows.Scan(&tenant, &id, &a, &b, &c); err != nil {
+				rows.Close()
+				return err
+			}
+			visit(tenant, id, a, b, c)
+		}
+		rows.Close()
+		if err := rows.Err(); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (d *DB) BoardSQL(ctx context.Context, ids []string, visit func(tenant, id, sql string)) error {
+	return d.visitReleaseDetails(ctx, ids, `SELECT COALESCE(tenant_id,''),id,COALESCE(sql_content,''),'','' FROM tbl_issues WHERE id`, func(t, id, s, _, _ string) { visit(t, id, s) })
+}
+func (d *DB) BoardExecution(ctx context.Context, ids []string, visit func(tenant, id, raw string)) error {
+	return d.visitReleaseDetails(ctx, ids, `SELECT COALESCE(tenant_id,''),id,COALESCE(execute_result,''),'','' FROM tbl_issues WHERE status='executed' AND id`, func(t, id, s, _, _ string) { visit(t, id, s) })
+}
+func (d *DB) BoardRevisions(ctx context.Context, ids []string, visit func(tenant, id, instance, db, sha string)) error {
+	return d.visitReleaseDetails(ctx, ids, `SELECT tenant_id,issue_id,instance_id,db_name,logical_sha FROM tbl_db_revisions WHERE issue_id`, visit)
 }

@@ -1,9 +1,47 @@
 .ddl-board {
+  min-width: 0;
+  max-width: 100%;
   overflow: auto;
 }
-.ddl-board > .ant-space .ant-input-affix-wrapper,
-.ddl-board input[type='date'] {
-  width: 160px;
+.ddl-filters {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: none;
+  overflow-x: auto;
+  padding: 2px;
+}
+.ddl-filters > .ant-input-affix-wrapper {
+  flex: 1 0 126px;
+  max-width: 240px;
+}
+.ddl-filters > .ant-input-affix-wrapper:first-of-type {
+  flex-basis: 164px;
+}
+.ddl-filters > .ant-space,
+.ddl-filters > button {
+  flex: none;
+}
+.ddl-extra {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  width: min(400px, calc(100vw - 56px));
+  max-height: 60vh;
+  overflow: auto;
+  gap: 10px;
+  padding: 2px;
+}
+.ddl-dates {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  grid-column: 1/-1;
+}
+.ddl-dates span {
+  white-space: nowrap;
+}
+.ddl-dates input {
+  min-width: 0;
 }
 .ddl-counts {
   display: flex;
@@ -11,7 +49,9 @@
   gap: 8px;
   margin: 16px 0 10px;
 }
-.ddl-board > .ant-table-wrapper {
+.ddl-grid {
+  container-type: inline-size;
+  min-width: 0;
   margin-top: 12px;
 }
 .ddl-info {
@@ -26,5 +66,72 @@
   background: var(--app-content-bg, #f6f8fa);
   white-space: pre-wrap;
   max-height: 360px;
+  min-width: 0;
+  max-width: 100%;
   overflow: auto;
+}
+
+.ddl-scroll {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 6px;
+}
+.ddl-scroll input {
+  flex: 1;
+  min-width: 0;
+  cursor: ew-resize;
+  accent-color: var(--ant-color-primary, #7350c9);
+}
+.ddl-state {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 3px;
+}
+.ddl-state .ant-btn {
+  padding-inline: 0;
+  margin-right: 12px;
+}
+.ddl-grid .ant-table-content {
+  scrollbar-width: auto;
+}
+.ddl-grid .ant-table-content::-webkit-scrollbar {
+  height: 12px;
+}
+@container (max-width: 560px) {
+  .ddl-grid .ant-table-cell-fix-left {
+    position: static !important;
+  }
+  .ddl-grid .ant-table-cell-fix-left-last::after {
+    display: none;
+  }
+}
+@media (max-width: 600px) {
+  .ddl-dates {
+    flex-wrap: wrap;
+  }
+  .ddl-extra {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+.ddl-preview {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+.ddl-preview > span {
+  min-width: 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.ddl-preview > button {
+  flex: none;
+}
+.ddl-full-field {
+  max-height: 60vh;
+  overflow: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
 }

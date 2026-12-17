@@ -4,22 +4,24 @@ import (
 	"context"
 	"net/http"
 	"slices"
+	"sort"
 	"strings"
 
 	"github.com/gin-gonic/gin"
 
 	"auto-dba/internal/config"
-	"auto-dba/internal/middleware"
 	"auto-dba/internal/store"
 	"auto-dba/internal/ticketenv"
 	"auto-dba/internal/ticketver"
 )
 
 type releaseSide struct {
-	issue  store.ReleaseDDL
-	engine string
-	group  string
-	sha    string
+	textKey, evidence string
+	textMatch         bool
+	issue             store.ReleaseDDL
+	engine            string
+	group             string
+	sha               string
 }
 
 type prodDB struct {
@@ -29,6 +31,15 @@ type prodDB struct {
 }
 
 type releaseRow struct {
+	textMatch  bool
+	sqlKey     string
+	TenantID   string `json:"tenant_id"`
+	Kind       string `json:"kind"`
+	LinkState  string `json:"link_state"`
+	Writable   bool   `json:"writable"`
+	Restricted bool   `json:"restricted,omitempty"`
+	members    []store.ReleaseDDL
+
 	seq              int64
 	evidenceKey      string
 	Snapshot         *store.DDLEvent `json:"snapshot,omitempty"`
@@ -61,7 +72,7 @@ type releaseRow struct {
 	Conclusion    string       `json:"conclusion"`
 	TestTicketNo  string       `json:"test_ticket_no"`
 	TestTicketID  string       `json:"test_ticket_id"`
-	TestTickets   []prodTicket `json:"test_tickets,omitempty"`
+	TestTickets   []prodTicket `json:"test_tickets"`
 	ProdTicketNo  string       `json:"prod_ticket_no,omitempty"`
 	ProdTicketID  string       `json:"prod_ticket_id,omitempty"`
 	ProdTickets   []prodTicket `json:"prod_tickets,omitempty"`
@@ -78,9 +89,15 @@ type releaseRow struct {
 }
 
 type prodTicket struct {
-	Status   string `json:"status,omitempty"`
-	TicketNo string `json:"ticket_no"`
-	TicketID string `json:"ticket_id"`
+	Ambiguous  bool   `json:"ambiguous,omitempty"`
+	TargetID   string `json:"target_id,omitempty"`
+	Env        string `json:"env,omitempty"`
+	Submitter  string `json:"submitter,omitempty"`
+	Created    string `json:"created,omitempty"`
+	Restricted bool   `json:"restricted,omitempty"`
+	Status     string `json:"status,omitempty"`
+	TicketNo   string `json:"ticket_no"`
+	TicketID   string `json:"ticket_id"`
 }
 
 type releaseDB struct {
@@ -96,6 +113,18 @@ type releaseDB struct {
 }
 
 type releaseBoard struct {
+	Counts   map[string]int    `json:"counts"`
+	Tenants  map[string]string `json:"tenants"`
+	Envs     []string          `json:"envs"`
+	Services []string          `json:"services"`
+	Total    int               `json:"total"`
+	Page     int               `json:"page"`
+
+	registered map[string]string
+	owners     map[string]string
+	Global     bool   `json:"global"`
+	View       string `json:"view"`
+
 	Correct bool            `json:"correct"`
 	Data    []releaseRow    `json:"data"`
 	Targets []releaseTarget `json:"targets"`
@@ -120,31 +149,15 @@ func (h *TicketHandler) loadReleaseBoard(c *gin.Context) *releaseBoard {
 		c.JSON(403, gin.H{"message": "请选择租户"})
 		return nil
 	}
-	board, err := h.buildReleaseBoard(c.Request.Context(), tid, "", "")
-	if err != nil {
-		c.JSON(500, gin.H{"message": "读取 DDL 版本对照失败"})
-		return nil
-	}
-	out := board.Data
-	h.fillReleaseServiceNames(out)
-	manage := h.canManageRelease(c)
-	for i := range out {
-		out[i].CanCreate = out[i].Override == "" && !auditScope(h.Store, c) && (manage || out[i].TestSubmitter == middleware.Username(c))
-	}
-	if !manage {
-		board.Targets = nil
-	}
-	board.Manage = manage
-	board.Correct = manage || h.canCorrectRelease(c)
-	board.Audit = auditScope(h.Store, c)
-	return board
+	return h.visibleReleaseBoard(c, tid)
 }
 
 func (h *TicketHandler) buildReleaseBoard(ctx context.Context, tid, prodID, testID string) (*releaseBoard, error) {
-	issues, err := h.Store.ListDDLForRelease(tid)
-	if err != nil {
-		return nil, err
-	}
+	return h.queryReleaseBoard(ctx, tid, prodID, testID, "", nil)
+}
+func (h *TicketHandler) queryReleaseBoard(ctx context.Context, tid, prodID, testID, text string, include func(boardGroup) bool) (*releaseBoard, error) {
+	var rows []releaseSide
+	groupOf := h.tenantEnvGroup(tid)
 	insts, err := h.Store.ListInstancesPageContext(ctx, tid, "", "")
 	if err != nil {
 		return nil, err
@@ -153,12 +166,25 @@ func (h *TicketHandler) buildReleaseBoard(ctx context.Context, tid, prodID, test
 	for i := range insts {
 		byID[insts[i].ID] = &insts[i]
 	}
-	groupOf := h.tenantEnvGroup(tid)
 	dbs, err := h.Store.ReleaseDatabases(tid)
 	if err != nil {
 		return nil, err
 	}
 	var missing []string
+	err = h.Store.VisitBoardDDL(ctx, tid, func(it store.ReleaseDDL, meta store.Instance) {
+		if byID[it.InstanceID] == nil {
+			missing = append(missing, it.InstanceID)
+		}
+		side := releaseSide{issue: it, group: groupOf(&meta), sha: ticketver.LogicalSHA(store.IssueTypeDDL, it.SQLContent, it.NeedRollback)}
+		side.textKey = boardTextKey(it.SQLContent)
+		side.textMatch = text != "" && containsBoard(it.SQLContent, text)
+		side.evidence = side.evidenceHash()
+		side.issue.SQLContent = ""
+		rows = append(rows, side)
+	})
+	if err != nil {
+		return nil, err
+	}
 	for _, db := range dbs {
 		if byID[db.InstanceID] == nil {
 			missing = append(missing, db.InstanceID)
@@ -216,21 +242,14 @@ func (h *TicketHandler) buildReleaseBoard(ctx context.Context, tid, prodID, test
 	if err != nil {
 		return nil, err
 	}
-	var rows []releaseSide
-	for _, it := range issues {
-		inst := byID[it.InstanceID]
-		if inst == nil || (inst.TenantID != it.TenantID && owners[it.InstanceID+"\x00"+it.DBName] != it.TenantID) {
-			continue
+	for i := range rows {
+		side := &rows[i]
+		if inst := byID[side.issue.InstanceID]; inst != nil {
+			side.group = groupOf(inst)
+			side.engine = strings.ToLower(strings.TrimSpace(inst.DBType))
 		}
-		group := groupOf(inst)
-		if group != ticketenv.CodeTest && group != ticketenv.CodeProd {
-			continue
-		}
-		rows = append(rows, releaseSide{
-			issue: it, engine: strings.ToLower(strings.TrimSpace(inst.DBType)), group: group,
-			sha: ticketver.LogicalSHA(store.IssueTypeDDL, it.SQLContent, it.NeedRollback),
-		})
 	}
+	sort.Slice(rows, func(i, j int) bool { return earlierRelease(rows[j], rows[i]) })
 	if prodID != "" && !slices.ContainsFunc(rows, func(s releaseSide) bool {
 		return s.issue.ID == prodID && s.group == ticketenv.CodeProd && s.issue.Status == store.StatusExecuted
 	}) {
@@ -246,17 +265,91 @@ func (h *TicketHandler) buildReleaseBoard(ctx context.Context, tid, prodID, test
 	}
 	var out []releaseRow
 	board := newBoardIndex(rows, targets, events)
-	for _, g := range board.groups(rows) {
-		if prodID != "" && !slices.ContainsFunc(g.prods, func(p releaseSide) bool { return p.issue.ID == prodID }) {
-			continue
+	indexTargets := func(dbs []releaseTarget) map[[2]string][]releaseTarget {
+		buckets := map[[2]string][]releaseTarget{}
+		for _, db := range dbs {
+			k := [2]string{db.Tenant, db.Engine}
+			buckets[k] = append(buckets[k], db)
 		}
+		return buckets
+	}
+	board.targetBuckets = indexTargets(targets)
+	nonProd := indexTargets(other)
+	board.fetchSQL = func(ids []string) (map[string]string, error) { return h.releaseScripts(ctx, board.byID, ids) }
+	groups := board.allGroups(rows)
+	if board.err != nil {
+		return nil, board.err
+	}
+	groups = slices.DeleteFunc(groups, func(g boardGroup) bool {
+		return (include != nil && !include(g)) || (testID != "" && g.tests[0].issue.ID != testID) || (prodID != "" && !slices.ContainsFunc(g.prods, func(p releaseSide) bool { return p.issue.ID == prodID }))
+	})
+	var prodIDs []string
+	for _, g := range groups {
+		for _, p := range g.prods {
+			prodIDs = append(prodIDs, p.issue.ID)
+		}
+	}
+	evidence, err := h.loadBoardEvidence(ctx, board.byID, prodIDs)
+	if err != nil {
+		return nil, err
+	}
+	for _, g := range groups {
 		test := g.tests[0].issue
-		if testID != "" && test.ID != testID {
-			continue
-		}
 		scope, problem := board.scope(g.tests[0], g.prods)
-		item := h.releaseRowFromGroup(g.releaseGroup, scope)
+		if g.method == "环境未识别" {
+			scope = nil
+			problem = "实例或环境信息不完整，保留原工单记录"
+		}
+		item := evidence.releaseRowFromGroup(g.releaseGroup, scope)
+		item.sqlKey = g.tests[0].textKey
 		item.Method = g.method
+		item.TenantID = test.TenantID
+		item.Kind = "test"
+		item.LinkState = "未关联生产"
+		members := append(append([]releaseSide{}, g.tests...), g.prods...)
+		switch g.method {
+		case "独立生产单":
+			item.Kind = "prod"
+			item.LinkState = "未关联测试"
+			item.TestTickets = []prodTicket{}
+			members = g.prods
+		case "环境未识别":
+			item.Kind = "other"
+			item.LinkState = "环境未识别"
+		case "测试流程中":
+			item.Kind = "process"
+			item.LinkState = "未关联生产"
+		default:
+			if len(g.prods) > 0 {
+				item.LinkState = "已关联"
+			}
+		}
+		refs := map[string]prodTicket{}
+		for _, m := range members {
+			t := m.issue
+			item.textMatch = item.textMatch || m.textMatch
+			t.SQLContent = ""
+			item.members = append(item.members, t)
+			refs[t.ID] = prodTicket{TicketID: t.ID, TicketNo: t.TicketNo, Status: t.Status, Submitter: t.Submitter, Created: t.CreatedAt, Env: envOf(byID[t.InstanceID])}
+		}
+		for i, t := range item.TestTickets {
+			ref := refs[t.TicketID]
+			src := board.byID[t.TicketID].issue
+			key := src.InstanceID + "\x00" + src.DBName
+			if owners[key] == src.TenantID {
+				ref.TargetID = registered[key]
+			}
+			item.TestTickets[i] = ref
+		}
+		for i, t := range item.ProdTickets {
+			ref := refs[t.TicketID]
+			ref.Ambiguous = slices.Contains(g.ambiguous, t.TicketID)
+			item.ProdTickets[i] = ref
+			if ref.Ambiguous {
+				item.LinkState = "关联待确认"
+			}
+		}
+
 		item.Review = g.review || problem != ""
 		item.Reasons = append(item.Reasons, g.reasons...)
 		if problem != "" {
@@ -270,13 +363,13 @@ func (h *TicketHandler) buildReleaseBoard(ctx context.Context, tid, prodID, test
 			}
 			item.Reasons = append(item.Reasons, reason)
 		}
-		for _, db := range other {
+		for _, db := range nonProd[[2]string{test.TenantID, item.Engine}] {
 			if targetMatches(db, g.tests[0]) {
 				item.Other = append(item.Other, db)
 			}
 		}
 		item.Mapping = board.mappings[mapKey(g.tests[0])]
-		for _, t := range append(append([]releaseSide{}, g.tests...), g.prods...) {
+		for _, t := range members {
 			for _, event := range board.history[t.issue.ID] {
 				if t.issue.ID == test.ID {
 					switch event.Kind {
@@ -292,20 +385,23 @@ func (h *TicketHandler) buildReleaseBoard(ctx context.Context, tid, prodID, test
 		}
 		owner := owners[test.InstanceID+"\x00"+test.DBName]
 		if owner == "" {
-			owner = byID[test.InstanceID].TenantID
+			owner = test.TenantID
 		}
 		policy := policies[owner]
 		item.RequireService = policy.DDLRequireService != 0
 		item.Tenant = policies[test.TenantID].Name
+		if item.Tenant == "" {
+			item.Tenant = test.TenantID
+		}
 		for i := range item.Databases {
 			db := &item.Databases[i]
 			db.RegisteredID = registered[db.InstanceID+"\x00"+db.DBName]
 			db.Env = envOf(byID[db.InstanceID])
 			for _, p := range g.prods {
 				if coversTarget(p, releaseTarget{Tenant: test.TenantID, Engine: item.Engine, Instance: db.InstanceID, DB: db.DBName}) {
-					db.Tickets = append(db.Tickets, prodTicket{TicketID: p.issue.ID, TicketNo: p.issue.TicketNo, Status: p.issue.Status})
+					db.Tickets = append(db.Tickets, refs[p.issue.ID])
 					switch p.issue.Status {
-					case store.StatusPending, store.StatusApproved, store.StatusRunning:
+					case store.StatusPending, store.StatusApproved, store.StatusScheduled, store.StatusPaused, store.StatusRunning:
 						db.Blocked = "已有在途生产工单"
 					case store.StatusExecuted:
 						if !db.Landed {
@@ -318,30 +414,35 @@ func (h *TicketHandler) buildReleaseBoard(ctx context.Context, tid, prodID, test
 		item.resolveStatus(g)
 		out = append(out, item)
 	}
+	if testID != "" {
+		if err := h.hydrateBoard(ctx, out); err != nil {
+			return nil, err
+		}
+	}
 	if out == nil {
 		out = []releaseRow{}
 	}
-	return &releaseBoard{Data: out, Targets: targets, Scanned: len(issues), Limit: 1000}, nil
+	return &releaseBoard{Data: out, Targets: targets, registered: registered, owners: owners, Scanned: len(rows)}, nil
 }
 
-func (h *TicketHandler) releaseRowFromGroup(g releaseGroup, scope []prodDB) releaseRow {
+func (e *boardEvidence) releaseRowFromGroup(g releaseGroup, scope []prodDB) releaseRow {
 	rep := groupRep(g)
 	prods := g.prodPtrs()
 
 	var matched []*releaseSide
 	for _, p := range prods {
-		if p.sha == g.sha && sameDDLText(g.sql, p.issue.SQLContent) {
+		if p.sha == g.sha && groupMatchesSQL(g, *p) {
 			matched = append(matched, p)
 		}
 	}
 	counted := landScope(scope, func(instanceID, dbName string) bool {
 		for _, p := range matched {
-			if h.Store.HasReleaseRevision(p.issue.TenantID, p.issue.ID, instanceID, dbName, g.sha) {
+			if e.revisions[[4]string{p.issue.ID, instanceID, dbName, g.sha}] {
 				return true
 			}
 		}
 		return false
-	}, h.prodExecHits(matched), true)
+	}, e.hits(matched), true)
 	conclusion, dbs, done := finishReleaseLanding(len(prods) > 0, len(scope), historicalReleaseSet(&rep, prods), counted)
 	item := releaseRow{
 		TestDB: rep.issue.DBName, Engine: rep.engine, LogicalSHA: g.sha, Conclusion: conclusion,

@@ -7,6 +7,7 @@ const names = {
   intent: '设置发布意图',
   version: '关联发布版本',
   map: '设置生产库映射',
+  reverse_link: '关联测试工单',
   link: '关联生产工单',
   unlink: '解除关联',
 }
@@ -30,9 +31,9 @@ export default function ReleaseActions({
   const [ids, setIds] = useState<string[]>([])
   const [reason, setReason] = useState('')
   const [saving, setSaving] = useState(false)
-  function open(k: Kind) {
+  function open(k: Kind, candidate = '') {
     setValue(k === 'intent' ? row.intent || '' : row.release_version || '')
-    setProd('')
+    setProd(candidate)
     setReason('')
     setIds(row.mapping || [])
     setTest(row.test_ticket_id)
@@ -55,11 +56,20 @@ export default function ReleaseActions({
     <>
       {manage && (
         <Space wrap>
-          {(Object.keys(names) as Kind[]).map((k) => (
-            <Button key={k} onClick={() => open(k)}>
-              {names[k]}
-            </Button>
-          ))}
+          {row.prod_tickets
+            ?.filter((t) => t.ambiguous)
+            .map((t) => (
+              <Button key={t.ticket_id} onClick={() => open('link', t.ticket_no)}>
+                确认关联 {t.ticket_no}
+              </Button>
+            ))}
+          {(Object.keys(names) as Kind[])
+            .filter((k) => (row.kind === 'prod' ? k === 'reverse_link' : k !== 'reverse_link'))
+            .map((k) => (
+              <Button key={k} onClick={() => open(k)}>
+                {names[k]}
+              </Button>
+            ))}
         </Space>
       )}
       {kind && (
@@ -69,15 +79,21 @@ export default function ReleaseActions({
           onCancel={() => choose(undefined)}
           onOk={save}
           confirmLoading={saving}
-          okButtonProps={{ disabled: !reason.trim() || (['link', 'unlink'].includes(kind) && !prod.trim()) }}
+          okButtonProps={{
+            disabled: !reason.trim() || (['link', 'unlink', 'reverse_link'].includes(kind) && !prod.trim()),
+          }}
         >
           <Space direction="vertical" style={{ width: '100%' }}>
-            <Select
-              value={test}
-              style={{ width: '100%' }}
-              onChange={setTest}
-              options={row.test_tickets.map((t) => ({ value: t.ticket_id, label: t.ticket_no }))}
-            />
+            {kind === 'reverse_link' ? (
+              <div>生产工单 {row.prod_tickets?.[0]?.ticket_no} · 请选择同租户已执行的测试单</div>
+            ) : (
+              <Select
+                value={test}
+                style={{ width: '100%' }}
+                onChange={setTest}
+                options={row.test_tickets.map((t) => ({ value: t.ticket_id, label: t.ticket_no }))}
+              />
+            )}
             {kind === 'intent' ? (
               <Select
                 style={{ width: '100%' }}
@@ -111,7 +127,11 @@ export default function ReleaseActions({
                 />
               </>
             ) : (
-              <Input placeholder="生产 DDL 工单号" value={prod} onChange={(e) => setProd(e.target.value)} />
+              <Input
+                placeholder={kind === 'reverse_link' ? '测试 DDL 工单号' : '生产 DDL 工单号'}
+                value={prod}
+                onChange={(e) => setProd(e.target.value)}
+              />
             )}
             <Input.TextArea
               placeholder="操作原因（必填）"
@@ -119,6 +139,12 @@ export default function ReleaseActions({
               value={reason}
               onChange={(e) => setReason(e.target.value)}
             />
+            {kind === 'link' && (
+              <div>
+                请核对测试工单 {row.test_tickets.map((t) => t.ticket_no).join('、')}{' '}
+                和生产工单。明确关联后将重新判定状态。
+              </div>
+            )}
             <div>仅调整版本对照，不会执行 SQL 或改变发布门禁。</div>
           </Space>
         </Modal>
@@ -237,7 +263,10 @@ export function StatusCorrection({
               </Checkbox>
             )}
             <strong>
-              {row.test_db} · 测试 {row.test_tickets.map((t) => t.ticket_no).join('、')}
+              {row.test_db} ·{' '}
+              {row.test_tickets.length
+                ? '测试 ' + row.test_tickets.map((t) => t.ticket_no + ' ' + (labels[t.status || ''] || '')).join('、')
+                : '未关联测试'}
             </strong>
             <div>
               生产{' '}
@@ -269,6 +298,7 @@ export function StatusCorrection({
             </Button>
           </Space>
         )}
+        <div>仅更新看板状态，保留原始执行记录和自动判定。工单或目标变化后需重新核实。</div>
         <Select
           aria-label="修正状态"
           style={{ width: '100%' }}

@@ -109,27 +109,6 @@ func execSRIgnoreMissing(ctx context.Context, db *sql.DB, stmt string) error {
 	return err
 }
 
-// ensureRoutineLoad 已覆盖最新列则不重建；CREATE 会把消费位点重置。
-func ensureRoutineLoad(ctx context.Context, db *sql.DB, targetDB, rlName, createSQL string, want []string) (string, error) {
-	mu := srRLRebuildLock(targetDB, rlName)
-	mu.Lock()
-	defer mu.Unlock()
-	state, props, exists, err := showRoutineLoad(ctx, db, targetDB, rlName)
-	if err == nil && exists && routineLoadCoversColumns(props, want) {
-		switch strings.ToUpper(strings.TrimSpace(state)) {
-		case "RUNNING", "NEED_SCHEDULE":
-			return "skip", nil
-		case "PAUSED":
-			resume := fmt.Sprintf("RESUME ROUTINE LOAD FOR `%s`.`%s`", targetDB, rlName)
-			if rerr := execSRIgnoreMissing(ctx, db, resume); rerr != nil {
-				return "resume", rerr
-			}
-			return "resume", nil
-		}
-	}
-	return "rebuild", recreateRoutineLoad(ctx, db, targetDB, rlName, createSQL)
-}
-
 func recreateRoutineLoad(ctx context.Context, db *sql.DB, targetDB, rlName, createSQL string) error {
 	stop := fmt.Sprintf("STOP ROUTINE LOAD FOR `%s`.`%s`", targetDB, rlName)
 	_ = execSRIgnoreMissing(ctx, db, stop)

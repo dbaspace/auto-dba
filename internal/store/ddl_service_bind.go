@@ -174,20 +174,26 @@ func (d *DB) tenantNameByID() (map[string]string, error) {
 
 func (d *DB) BizServiceNames(ids []string) (map[string]string, error) {
 	out := map[string]string{}
-	for _, id := range ids {
-		id = strings.TrimSpace(id)
-		if id == "" {
-			continue
+	for _, part := range chunkStrings(uniqueTrimmed(ids), idQueryChunk) {
+		args := make([]any, len(part))
+		for i, id := range part {
+			args[i] = id
 		}
-		if _, ok := out[id]; ok {
-			continue
-		}
-		svc, err := d.GetBizService(id, "")
+		rows, err := d.Query(`SELECT id,name FROM tbl_biz_services WHERE id IN (?`+strings.Repeat(",?", len(part)-1)+")", args...)
 		if err != nil {
 			return nil, err
 		}
-		if svc != nil {
-			out[id] = svc.Name
+		for rows.Next() {
+			var id, name string
+			if err := rows.Scan(&id, &name); err != nil {
+				rows.Close()
+				return nil, err
+			}
+			out[id] = name
+		}
+		rows.Close()
+		if err := rows.Err(); err != nil {
+			return nil, err
 		}
 	}
 	return out, nil

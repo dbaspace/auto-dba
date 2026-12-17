@@ -1,7 +1,42 @@
 import { describe, expect, it } from 'vitest'
-import { canPrepare, compareLines, type Target, coverage, Release, statusOf, summarize } from './ddlRelease'
+import {
+  previewField,
+  correctionHint,
+  targetProgress,
+  canPrepare,
+  compareLines,
+  type Target,
+  coverage,
+  Release,
+  statusOf,
+  summarize,
+} from './ddlRelease'
+
+describe('DDL 字段预览', () => {
+  it('最多展示十个 UTF-8 字节，短内容保持完整', () => {
+    expect(previewField('')).toBe('')
+    expect(previewField('新建表')).toBe('新建表')
+    expect(previewField('ADD COLUMN IF NOT EXISTS')).toBe('ADD COLUMN')
+    expect(previewField('数据库A')).toBe('数据库A')
+    expect(previewField('数据库表')).toBe('数据库')
+    expect(previewField('123456😀a')).toBe('123456😀')
+    expect(previewField('1234567😀')).toBe('1234567')
+  })
+})
 
 describe('DDL 上线对照', () => {
+  it('历史工单缺少逐库明细时不显示零成功', () => {
+    const db = { historical: true, landed: false } as Target
+    expect(targetProgress([db])).toBe('1 个库 · 缺少逐库明细')
+    expect(targetProgress([db, { ...db, landed: true }])).toBe('1/2 个库 · 其中 1 个库缺少明细')
+  })
+  it('待核实给出权限和租户指引', () => {
+    const row = { kind: 'test', tenant: 'A', writable: true } as Release
+    expect(correctionHint(row, true, false)).toBe('')
+    expect(correctionHint(row, false, false)).toContain('修正 DDL 上线状态')
+    expect(correctionHint({ ...row, writable: false }, true, false)).toContain('「A」')
+    expect(correctionHint(row, true, true)).toContain('审计模式')
+  })
   it('区分未知范围和成功，保留历史证据限制', () => {
     const r = { prod_scope: 0, prod_done: 0, prod_tickets: [{ status: 'executed' }] } as Release
     expect(coverage(r)).toBe('范围待确认')
@@ -9,6 +44,12 @@ describe('DDL 上线对照', () => {
     expect(statusOf({ ...r, review: true })).toBe('待核实')
     expect(statusOf({ ...r, auto_status: '待核实', override: '已上线' })).toBe('已上线')
     expect(statusOf({ ...r, conclusion: '历史已执行' })).toBe('历史已执行')
+  })
+  it('同组生产工单有成功和失败记录时保留实际覆盖', () => {
+    const r = { prod_scope: 14, prod_done: 10, prod_tickets: [{ status: 'failed' }, { status: 'executed' }] } as Release
+    expect(statusOf(r)).toBe('生产已执行')
+    expect(coverage(r)).toBe('10/14')
+    expect(statusOf({ ...r, prod_done: 14 })).toBe('已上线')
   })
   it('工单失败和逐库进度可以同时展示', () => {
     const r = { prod_scope: 4, prod_done: 1, prod_tickets: [{ status: 'failed' }] } as Release
@@ -37,4 +78,13 @@ it('SQL 对比保留大小写和缺失行', () => {
   expect(compareLines('A', 'a')).toContain('+ 1  a')
   expect(compareLines('a', 'a')).toBe('')
   expect(compareLines('a\nb', 'a')).toContain('- 2  b')
+})
+
+it('独立生产单及未完成测试单无法创建生产补单', () => {
+  const db = { landed: false } as Target
+  for (const kind of ['prod', 'process', 'other']) {
+    const row = { kind, can_create: true, test_tickets: [{}], auto_status: '定时执行' } as Release
+    expect(canPrepare(row, db)).toBe(false)
+    expect(statusOf(row)).toBe('定时执行')
+  }
 })

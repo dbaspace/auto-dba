@@ -184,7 +184,7 @@ export default function CdcRoutineLoadRenameModal({
             children: (
               <div>
                 <p style={{ color: '#8c8c8c', fontSize: 12 }}>
-                  只改平台记录的名字，不动 StarRocks 里的作业。绑定后状态查询、暂停/恢复、加列重建都用这个名字。
+                  只改平台记录的名字，不动 StarRocks 里的作业。绑定后状态查询、暂停/恢复、加列修改映射都用这个名字。
                 </p>
                 <AutoComplete
                   style={{ width: '100%' }}

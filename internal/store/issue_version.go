@@ -1,6 +1,7 @@
 package store
 
 import (
+	"context"
 	"crypto/sha256"
 	"database/sql"
 	"encoding/hex"
@@ -63,7 +64,10 @@ func (d *DB) ensureIssueVersionSchema() error {
 		created_at TEXT NOT NULL,
 		UNIQUE (instance_id, db_name, logical_sha)
 	)`)
-	return err
+	if err != nil {
+		return err
+	}
+	return d.ensureIndexIfMissing("idx_db_revisions_issue", `CREATE INDEX IF NOT EXISTS idx_db_revisions_issue ON tbl_db_revisions(issue_id,tenant_id)`)
 }
 
 func (d *DB) attachCurrentVersion(it *Issue) {
@@ -296,6 +300,8 @@ func (d *DB) InsertDBRevision(it *Issue, instanceID, databaseID, dbName, sha str
 
 // ReleaseDDL 是上线对照要用的 DDL 工单摘要。
 type ReleaseDDL struct {
+	AssignedTo       string
+	DatabaseID       string
 	TenantID         string
 	ID               string
 	TicketNo         string
@@ -333,6 +339,34 @@ func (d *DB) ListDDLForRelease(tenantID string) ([]ReleaseDDL, error) {
 		out = append(out, it)
 	}
 	return out, rows.Err()
+}
+
+// VisitBoardDDL streams SQL for comparison without retaining every script in memory.
+func (d *DB) VisitBoardDDL(ctx context.Context, tenantID string, visit func(ReleaseDDL, Instance)) error {
+	q := `SELECT COALESCE(i.env_id,''),COALESCE(i.idc,''),COALESCE(t.assigned_to,''),COALESCE(t.database_id,''),t.id,t.ticket_no,t.status,
+ COALESCE(t.instance_id,''),COALESCE(t.db_name,''),COALESCE(t.sql_content,''),COALESCE(t.need_rollback,''),COALESCE(t.current_version_no,0),
+ t.created_at,COALESCE(t.submitter,''),COALESCE(t.biz_service_id,''),COALESCE(t.tenant_id,'')
+ FROM tbl_issues t LEFT JOIN tbl_instances i ON i.id=t.instance_id WHERE t.issue_type=? AND t.status NOT IN ('deleted','superseded')`
+	args := []any{IssueTypeDDL}
+	if tenantID != "" {
+		q += " AND t.tenant_id=?"
+		args = append(args, tenantID)
+	}
+	rows, err := d.QueryContext(ctx, q, args...)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+
+	for rows.Next() {
+		var it ReleaseDDL
+		var inst Instance
+		if err := rows.Scan(&inst.EnvID, &inst.IDC, &it.AssignedTo, &it.DatabaseID, &it.ID, &it.TicketNo, &it.Status, &it.InstanceID, &it.DBName, &it.SQLContent, &it.NeedRollback, &it.CurrentVersionNo, &it.CreatedAt, &it.Submitter, &it.BizServiceID, &it.TenantID); err != nil {
+			return err
+		}
+		visit(it, inst)
+	}
+	return rows.Err()
 }
 
 func (d *DB) ensureGateAuditSchema() error {

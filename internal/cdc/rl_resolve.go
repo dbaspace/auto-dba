@@ -22,12 +22,14 @@ const (
 
 // TargetRoutineLoad 目标库 SHOW ALL ROUTINE LOAD 的一行。
 type TargetRoutineLoad struct {
-	Name     string   `json:"name"`
-	Table    string   `json:"table"`
-	State    string   `json:"state"`
-	Reason   string   `json:"reason,omitempty"`
-	Topics   []string `json:"topics,omitempty"`
-	Progress string   `json:"progress,omitempty"`
+	JobID     string   `json:"-"`
+	Statistic string   `json:"-"`
+	Name      string   `json:"name"`
+	Table     string   `json:"table"`
+	State     string   `json:"state"`
+	Reason    string   `json:"reason,omitempty"`
+	Topics    []string `json:"topics,omitempty"`
+	Progress  string   `json:"progress,omitempty"`
 }
 
 // RoutineLoadSpec 解析一个任务 Routine Load 名字所需的参数。
@@ -97,7 +99,7 @@ func ListTargetRoutineLoads(ctx context.Context, db *sql.DB, targetDB string) ([
 			return asString(vals[i])
 		}
 		out = append(out, TargetRoutineLoad{
-			Name:     col(nameI),
+			JobID: col(idx("Id")), Statistic: col(idx("Statistic")), Name: col(nameI),
 			Table:    col(tableI),
 			State:    strings.ToUpper(col(stateI)),
 			Reason:   col(reasonI),
