@@ -240,16 +240,21 @@ func mapNodeLive(nodes []store.SrNode, fe, be []procVersionRow) map[string]NodeL
 // 生产集群 BE 多，每次请求只解析一次凭据。/frontends 按 FE 列表换机，跳过已停止的主机；连上后再查 /backends。
 // FE 查询失败返回错误；BE 查询失败时仅返回 FE 部分且不做缩容收尾。
 func (e *Engine) ClusterLive(ctx context.Context, cl *store.SrCluster) (map[string]NodeLive, []store.SrNode, error) {
+	live, removed, _, err := e.ClusterLiveHealth(ctx, cl)
+	return live, removed, err
+}
+
+func (e *Engine) ClusterLiveHealth(ctx context.Context, cl *store.SrCluster) (map[string]NodeLive, []store.SrNode, FEHealth, error) {
 	if e == nil || e.Store == nil || cl == nil || e.Cfg.DryRun {
-		return map[string]NodeLive{}, nil, nil
+		return map[string]NodeLive{}, nil, FEHealth{}, nil
 	}
 	nodes, err := e.Store.ListSrNodes(cl.ID)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, FEHealth{}, err
 	}
 	fe, be, beErr, err := e.queryLiveProc(ctx, cl, nodes)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, FEHealth{}, err
 	}
 	var removed []store.SrNode
 	if beErr == nil {
@@ -262,7 +267,7 @@ func (e *Engine) ClusterLive(ctx context.Context, cl *store.SrCluster) (map[stri
 	live := mapNodeLive(nodes, fe, be)
 	e.reconcileNodeReadyFromAlive(ctx, nodes, live)
 	e.alignPrimaryToLeader(cl, nodes, live)
-	return live, removed, nil
+	return live, removed, feHealth(fe), nil
 }
 
 // feLiveQueryHosts 实时查询要用的 FE 地址：fe_host 优先，其余 FE 随后，已停止的主机跳过。

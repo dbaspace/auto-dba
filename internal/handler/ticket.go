@@ -876,6 +876,10 @@ func (h *TicketHandler) Submit(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"message": "不支持的工单类型: " + req.Type})
 		return
 	}
+	if req.Type == store.IssueTypeSrCluster {
+		c.JSON(http.StatusBadRequest, gin.H{"message": "请通过 StarRocks 集群工作台预检并提交工单"})
+		return
+	}
 	if req.Type == store.IssueTypeResourceApply {
 		c.JSON(http.StatusBadRequest, gin.H{"message": "请使用 POST /resource-apply 提交平台资源申请"})
 		return
@@ -2039,6 +2043,15 @@ func (h *TicketHandler) beginAsyncAutoExec(it *store.Issue) error {
 	}
 	if ticketexec.IsExecuting(it.Status) {
 		return errors.New("工单正在执行中")
+	}
+	if it.IssueType == store.IssueTypeSrCluster && it.Status != store.StatusApproved {
+		var tp SrClusterTicketPayload
+		if err := json.Unmarshal([]byte(it.SQLContent), &tp); err != nil {
+			return errors.New("集群工单内容无效")
+		}
+		if tp.Approval != nil {
+			return errors.New("高风险 FE 缩容失败后须重新审批，不能直接重试")
+		}
 	}
 	if err := h.Store.UpdateIssueStatus(it.ID, store.StatusRunning, ""); err != nil {
 		return err

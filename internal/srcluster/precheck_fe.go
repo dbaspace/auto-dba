@@ -12,12 +12,13 @@ import (
 )
 
 type FECheck struct {
-	Role   string `json:"role"`
-	Voters int    `json:"voters"`
-	After  int    `json:"after"`
-	Online int    `json:"online_after"`
-	Quorum int    `json:"quorum"`
-	Entry  bool   `json:"entry"`
+	TwoVoter *TwoVoterPlan `json:"two_voter,omitempty"`
+	Role     string        `json:"role"`
+	Voters   int           `json:"voters"`
+	After    int           `json:"after"`
+	Online   int           `json:"online_after"`
+	Quorum   int           `json:"quorum"`
+	Entry    bool          `json:"entry"`
 }
 
 func feRole(n *store.SrNode) string {
@@ -79,6 +80,10 @@ func feTarget(rows []procVersionRow, n *store.SrNode) (*procVersionRow, error) {
 }
 
 func evaluateFE(rows []procVersionRow, n *store.SrNode, action string) (p FECheck, err error) {
+	return evaluateFEPolicy(rows, n, action, false)
+}
+
+func evaluateFEPolicy(rows []procVersionRow, n *store.SrNode, action string, special bool) (p FECheck, err error) {
 	t, err := feTarget(rows, n)
 	if err != nil {
 		return p, err
@@ -147,7 +152,15 @@ func evaluateFE(rows []procVersionRow, n *store.SrNode, action string) (p FEChec
 	if action == "remove_node" && p.Role != "OBSERVER" && p.Online < p.Voters/2+1 {
 		return p, fmt.Errorf("剩余成员无法维持变更前的多数派")
 	}
-	if action == "remove_node" || action == "add_node" {
+	if action == "remove_node" && p.Role == "FOLLOWER" && p.Voters == 2 {
+		return p, fmt.Errorf("禁止将两个投票 FE 继续缩减至一个")
+	}
+	if special && action == "remove_node" && p.Role == "FOLLOWER" && p.Voters == 3 && p.After == 2 {
+		p.TwoVoter, err = twoVoterPlan(rows, n)
+		if err != nil {
+			return p, err
+		}
+	} else if action == "remove_node" || action == "add_node" {
 		if p.Role != "OBSERVER" && (p.After < 1 || p.After%2 == 0) {
 			return p, fmt.Errorf("投票 FE 将由 %d 变为 %d，须保持奇数。临时停机请使用「临时维护」", p.Voters, p.After)
 		}
@@ -180,6 +193,10 @@ func (e *Engine) checkMaintenanceAgent(n *store.SrNode) error {
 }
 
 func (e *Engine) CheckFE(ctx context.Context, cl *store.SrCluster, n *store.SrNode, action string) (FECheck, error) {
+	return e.checkFE(ctx, cl, n, action, false)
+}
+
+func (e *Engine) checkFE(ctx context.Context, cl *store.SrCluster, n *store.SrNode, action string, special bool) (FECheck, error) {
 	var p FECheck
 	if n.Component != "fe" || n.ClusterID != cl.ID {
 		return p, fmt.Errorf("目标不是该集群的 FE")
@@ -197,11 +214,15 @@ func (e *Engine) CheckFE(ctx context.Context, cl *store.SrCluster, n *store.SrNo
 	if copyNode.EditPort == 0 {
 		copyNode.EditPort = cl.FeEditPort
 	}
-	p, err = evaluateFE(rows, &copyNode, action)
+	p, err = evaluateFEPolicy(rows, &copyNode, action, special)
 	if err != nil {
 		return p, err
 	}
-	if action == "remove_node" && p.Role != "OBSERVER" && p.After < 3 && e.ProductionFE(cl) {
+	if p.TwoVoter != nil {
+		if err = e.validateTwoVoterVersion(ctx, cl, p.TwoVoter); err != nil {
+			return p, err
+		}
+	} else if action == "remove_node" && p.Role != "OBSERVER" && p.After < 3 && e.ProductionFE(cl) {
 		return p, fmt.Errorf("生产集群至少保留 3 个投票 FE")
 	}
 	if action == "remove_node" && (n.IsPrimaryFE || strings.EqualFold(n.Host, cl.FeHost)) {
@@ -211,7 +232,7 @@ func (e *Engine) CheckFE(ctx context.Context, cl *store.SrCluster, n *store.SrNo
 		if n.SystemdUnit == "" {
 			return p, fmt.Errorf("FE 未配置 systemd_unit")
 		}
-		if action == store.SrMaintenanceEnter {
+		if action == store.SrMaintenanceEnter || p.TwoVoter != nil {
 			if err = e.checkMaintenanceAgent(n); err != nil {
 				return p, err
 			}
@@ -237,5 +258,5 @@ func (e *Engine) PrecheckFE(ctx context.Context, cl *store.SrCluster, n *store.S
 	if err := e.rejectIfActiveChange(cl.ID); err != nil {
 		return FECheck{}, err
 	}
-	return e.CheckFE(ctx, cl, n, action)
+	return e.checkFE(ctx, cl, n, action, true)
 }

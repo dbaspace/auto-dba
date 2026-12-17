@@ -418,7 +418,7 @@ func (h *SrClusterHandler) GetClusterLive(c *gin.Context) {
 		c.JSON(http.StatusNotFound, gin.H{"message": "集群不存在"})
 		return
 	}
-	live, removed, err := h.eng().ClusterLive(c.Request.Context(), cl)
+	live, removed, health, err := h.eng().ClusterLiveHealth(c.Request.Context(), cl)
 	removedOut := make([]gin.H, 0, len(removed))
 	for _, n := range removed {
 		removedOut = append(removedOut, gin.H{"id": n.ID, "host": n.Host, "component": n.Component})
@@ -427,7 +427,7 @@ func (h *SrClusterHandler) GetClusterLive(c *gin.Context) {
 		c.JSON(http.StatusOK, gin.H{"data": gin.H{"nodes": gin.H{}, "removed_nodes": removedOut}, "message": err.Error()})
 		return
 	}
-	c.JSON(http.StatusOK, gin.H{"data": gin.H{"nodes": live, "removed_nodes": removedOut}})
+	c.JSON(http.StatusOK, gin.H{"data": gin.H{"nodes": live, "fe_health": health, "removed_nodes": removedOut}})
 }
 
 // ProbeLayout POST /sr-cluster/probe-layout — 登记前自动发现 FE/BE software_base 与 BE storage_root_path（不写库）。

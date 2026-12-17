@@ -510,6 +510,15 @@ func (e *Engine) RetryChange(changeID string) error {
 	if err != nil || ch == nil {
 		return fmt.Errorf("变更单不存在")
 	}
+	if isTwoVoterChange(ch) {
+		if ch.Status != store.SrChangeFailed && ch.Status != store.SrChangeCancelled {
+			return fmt.Errorf("专项缩容只允许重试失败或已取消的步骤")
+		}
+		issue, x := e.Store.GetIssue(ch.ID)
+		if x != nil || issue == nil || issue.Status != store.StatusRunning {
+			return fmt.Errorf("请从原专项工单重新审批后继续")
+		}
+	}
 	if ch.Status == store.SrChangeRunning {
 		return fmt.Errorf("变更单仍在执行")
 	}
@@ -571,13 +580,21 @@ func (e *Engine) runChange(changeID string) {
 		return
 	}
 	defer unlock()
-	if !maintenanceType(ch.Type) {
+	if !maintenanceType(ch.Type) && !isTwoVoterChange(ch) {
 		if err = e.ensureClusterRelease(cl); err != nil {
 			fail(err)
 			return
 		}
-	} else if len(ch.Steps) != 1 {
+	} else if maintenanceType(ch.Type) && len(ch.Steps) != 1 {
 		fail(fmt.Errorf("维护步骤缺失"))
+		return
+	}
+	if isTwoVoterChange(ch) && len(ch.Steps) != 4 {
+		fail(fmt.Errorf("专项下线步骤不完整"))
+		return
+	}
+	if err := e.guardDisruptiveFE(ctx, cl, ch, nodeByID); err != nil {
+		fail(err)
 		return
 	}
 	if ch.Type == store.SrChangeUpgrade || ch.Type == store.SrChangeUpgradeRollback {
@@ -624,6 +641,9 @@ func (e *Engine) runChange(changeID string) {
 		_ = e.Store.UpdateSrCluster(cl)
 	}
 	msg := "全部步骤完成"
+	if isTwoVoterChange(ch) {
+		msg += "；高可用降级，两个投票 FE 均须在线，请尽快扩容"
+	}
 	if s := powerChangeSummary(ch); s != "" {
 		msg = s
 	}

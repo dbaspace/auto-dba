@@ -22,19 +22,27 @@ import (
 type mockMaintenanceFE struct {
 	server.EmptyHandler
 	stopped   atomic.Bool
+	dropped   atomic.Bool
 	mutations atomic.Int32
 }
 
 func (f *mockMaintenanceFE) HandleQuery(q string) (*mysql.Result, error) {
 	if !strings.HasPrefix(q, "SHOW PROC '/frontends'") {
 		f.mutations.Add(1)
+		if q == `ALTER SYSTEM DROP FOLLOWER "127.0.0.3:9010"` && f.dropped.CompareAndSwap(false, true) {
+			return &mysql.Result{}, nil
+		}
 		return nil, fmt.Errorf("unexpected SQL %s", q)
 	}
-	rs, err := mysql.BuildSimpleResultset([]string{"IP", "Role", "Alive", "ReplayedJournalId", "EditLogPort", "IsMaster"}, [][]interface{}{
-		{"127.0.0.1", "FOLLOWER", "true", "101", "9010", "true"},
-		{"127.0.0.2", "FOLLOWER", "true", "101", "9010", "false"},
-		{"127.0.0.3", "FOLLOWER", fmt.Sprint(!f.stopped.Load()), "101", "9010", "false"},
-	}, false)
+	rows := [][]interface{}{
+		{"127.0.0.1", "FOLLOWER", "true", "101", "9010", "true", "test-build"},
+		{"127.0.0.2", "FOLLOWER", "true", "101", "9010", "false", "test-build"},
+		{"127.0.0.3", "FOLLOWER", fmt.Sprint(!f.stopped.Load()), "101", "9010", "false", "test-build"},
+	}
+	if f.dropped.Load() {
+		rows = rows[:2]
+	}
+	rs, err := mysql.BuildSimpleResultset([]string{"IP", "Role", "Alive", "ReplayedJournalId", "EditLogPort", "IsMaster", "Version"}, rows, false)
 	return &mysql.Result{Resultset: rs}, err
 }
 
@@ -72,7 +80,7 @@ func TestSrMaintenanceRoundTrip(t *testing.T) {
 		}
 	}()
 	var stops atomic.Int32
-	var failStart atomic.Bool
+	var failStart, failStop atomic.Bool
 	agent := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/v1/sr/systemd/ctrl" {
 			var req SystemdCtrlReq
@@ -81,6 +89,10 @@ func TestSrMaintenanceRoundTrip(t *testing.T) {
 			}
 			switch req.Action {
 			case "stop":
+				if failStop.Load() {
+					http.Error(w, "stop failed", 500)
+					return
+				}
 				fe.stopped.Store(true)
 				stops.Add(1)
 			case "start":
@@ -181,4 +193,75 @@ func TestSrMaintenanceRoundTrip(t *testing.T) {
 	if m, err = db.ActiveSrMaintenance(cl.ID); err != nil || m != nil || fe.stopped.Load() || fe.mutations.Load() != 0 {
 		t.Fatalf("end %+v %v", m, err)
 	}
+
+	t.Run("approved removal", func(t *testing.T) {
+		ctx := context.Background()
+		const key = "sr_two_voter_validations"
+		raw := fmt.Sprintf(`{"%s":{"version":"test-build","evidence":"mock-only"}}`, cl.ID)
+		if err := db.CreateGlobalArg(key, raw, "isolated test"); err != nil {
+			t.Fatal(err)
+		}
+		defer db.DeleteGlobalArg(key)
+		p, err := engine.PrecheckFE(ctx, cl, n, "remove_node")
+		if err != nil || p.TwoVoter == nil {
+			t.Fatalf("precheck %+v %v", p, err)
+		}
+		if _, err = engine.StartRemoveNode(cl.ID, n.ID, "test", true); err == nil {
+			t.Fatal("direct API bypass")
+		}
+		approval := TwoVoterApproval{Plan: *p.TwoVoter, ClusterName: cl.Name, TrafficConfirmed: true, RiskConfirmed: true}
+		content, _ := json.Marshal(map[string]any{"action": "remove_node", "node_id": n.ID, "host": n.Host, "cluster_id": cl.ID, "role": "FOLLOWER", "two_voter_approval": approval})
+		issue := &store.Issue{IssueType: store.IssueTypeSrCluster, DBName: cl.ID, TenantID: cl.TenantID, Submitter: "test", AssignedTo: "approver", Description: "retire node", SQLContent: string(content)}
+		if err = db.CreateIssue(issue); err != nil {
+			t.Fatal(err)
+		}
+		defer db.Exec("DELETE FROM tbl_issues WHERE id=?", issue.ID)
+		remove := func() (string, error) { return engine.StartTwoVoterRemoval(cl.ID, n.ID, "test", issue.ID) }
+		if _, err = remove(); err == nil {
+			t.Fatal("unapproved issue")
+		}
+		if err = db.UpdateIssueStatus(issue.ID, store.StatusRunning, ""); err != nil {
+			t.Fatal(err)
+		}
+		if err = db.SetGlobalArg(key, "{}", "revoke"); err != nil {
+			t.Fatal(err)
+		}
+		if _, err = remove(); err == nil {
+			t.Fatal("revoked version")
+		}
+		if err = db.SetGlobalArg(key, raw, "restore"); err != nil {
+			t.Fatal(err)
+		}
+		failStop.Store(true)
+		id, err := remove()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if wait(id) != store.SrChangeFailed || fe.mutations.Load() != 1 || stops.Load() != 1 {
+			t.Fatal("expected partial failure after DROP")
+		}
+		failStop.Store(false)
+		if err = engine.RetryChange(id); err != nil {
+			t.Fatal(err)
+		}
+		if wait(id) != store.SrChangeSuccess || fe.mutations.Load() != 1 || stops.Load() != 2 {
+			t.Fatalf("unexpected mutation count %d or stops %d", fe.mutations.Load(), stops.Load())
+		}
+		if node, err := db.GetSrNode(n.ID); node != nil || err != nil {
+			t.Fatalf("target still registered %v", err)
+		}
+		for _, key := range []string{"restart_node_a", "rollback_node_a"} {
+			voter := &store.SrNode{Host: "127.0.0.2", Component: "fe"}
+			ch := &store.SrChange{Steps: []store.SrChangeStep{{NodeID: "a", StepKey: key}}}
+			if engine.guardDisruptiveFE(ctx, cl, ch, map[string]*store.SrNode{"a": voter}) == nil {
+				t.Fatal("dual voter guard", key)
+			}
+		}
+		if engine.checkUpgradeVoters(ctx, cl) == nil {
+			t.Fatal("dual voter upgrade allowed")
+		}
+		if p, err = engine.CheckFE(ctx, cl, n, "add_node"); err != nil || p.After != 3 {
+			t.Fatalf("2->3 expansion %+v %v", p, err)
+		}
+	})
 }

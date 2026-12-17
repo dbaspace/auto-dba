@@ -35,7 +35,7 @@ type Maintenance = {
   id: string; node_id: string; host: string; status: string; expected_end_at: number
   operator: string; reason: string; error_message?: string; issue_id: string
 }
-type FECheck = { role: string; voters: number; after: number; online_after: number; quorum: number; entry: boolean }
+type FECheck = { two_voter?: { version: string; remaining: string[]; evidence?: string }; role: string; voters: number; after: number; online_after: number; quorum: number; entry: boolean }
 const maintenanceStates: Record<string, string> = {
   entering: '进入维护中', active: '维护中', recovering: '恢复中', enter_failed: '停机异常', recovery_failed: '恢复异常',
 }
@@ -412,6 +412,7 @@ export default function SrClusterPage() {
   const [selected, setSelected] = useState<SrCluster | null>(null)
   const [nodes, setNodes] = useState<SrNode[]>([])
   const [nodeLive, setNodeLive] = useState<Record<string, SrNodeLive>>({})
+  const [feHealth, setFEHealth] = useState<{ voters: number; online: number; quorum: number }>()
   const [nodeLiveErr, setNodeLiveErr] = useState('')
   const [nodeLiveLoading, setNodeLiveLoading] = useState(false)
   const nodeLiveReq = useRef('')
@@ -501,6 +502,7 @@ export default function SrClusterPage() {
     feNode?: SrNode
     nodeComponent?: string
   } | null>(null)
+  const riskPlan = ticketDraft?.action === 'remove_node' && ticketDraft.feNode ? feCheck.data?.two_voter : undefined
   const [ticketBusy, setTicketBusy] = useState(false)
 
   const submitSrTicket = async (
@@ -596,6 +598,21 @@ export default function SrClusterPage() {
     ticketForm.resetFields()
     setTicketDraft(draft)
     void loadTicketApprovers(targetNodes, ticketForm)
+  }
+
+  const openAddNode = (component: 'fe' | 'be') => {
+    nodeForm.resetFields()
+    nodeForm.setFieldsValue({
+      component,
+      is_primary_fe: false,
+      fe_role: 'follower',
+      software_base: undefined,
+      data_root: selected?.data_root || undefined,
+    })
+    setNodePrecheck(null)
+    void nodeApprovers.load(undefined)
+    void loadHosts()
+    setNodeModal(true)
   }
 
   const openFE = async (row: SrNode, action: 'remove_node' | 'maintenance_enter') => {
@@ -1136,6 +1153,7 @@ sha256sum StarRocks-3.2.10.${art.role}.tar.gz`}
       if (failed) {
         setNodeLiveErr(failed)
       } else {
+        setFEHealth(res.data?.data?.fe_health)
         setNodeLive(res.data?.data?.nodes || {})
         setNodeLiveErr('')
         void reloadClusterDetail(clusterId)
@@ -1155,6 +1173,7 @@ sha256sum StarRocks-3.2.10.${art.role}.tar.gz`}
 
   useEffect(() => {
     setNodeLive({})
+    setFEHealth(undefined)
     setNodeLiveErr('')
     if (!selected?.id) {
       nodeLiveReq.current = ''
@@ -1777,18 +1796,7 @@ sha256sum StarRocks-3.2.10.${art.role}.tar.gz`}
                     extra={(
                       <Space wrap onClick={(e) => e.stopPropagation()}>
                         <Button onClick={() => {
-                          nodeForm.resetFields()
-                          nodeForm.setFieldsValue({
-                            component: 'be',
-                            is_primary_fe: false,
-                            fe_role: 'follower',
-                            software_base: undefined,
-                            data_root: selected?.data_root || undefined,
-                          })
-                          setNodePrecheck(null)
-                          void nodeApprovers.load(undefined)
-                          void loadHosts()
-                          setNodeModal(true)
+                          openAddNode('be')
                         }}
                         >
                           添加节点
@@ -1831,6 +1839,13 @@ sha256sum StarRocks-3.2.10.${art.role}.tar.gz`}
                       </Space>
                     )}
                   >
+                    {feHealth && feHealth.voters === 2 && (
+                      <Alert type="error" showIcon style={{ marginBottom: 12 }}
+                        message={`高可用降级 · 投票 FE 在线 ${feHealth.online}/2，多数派要求 2`}
+                        description={feHealth.online < 2 ? '已失去多数派，请先恢复离线投票成员。' : '两个投票 FE 必须同时在线。请先扩容 Follower，再进行维护、重启或升级。'}
+                        action={<Button disabled={feHealth.online < 2 || !!nodeLiveErr} onClick={() => openAddNode('fe')}>扩容 FE</Button>}
+                      />
+                    )}
                     <Descriptions size="small" column={2}>
                       <Descriptions.Item label="版本">{selected.version} ({selected.release_id || '-'})</Descriptions.Item>
                       <Descriptions.Item label="状态">
@@ -2066,6 +2081,7 @@ sha256sum StarRocks-3.2.10.${art.role}.tar.gz`}
                             const live = nodeLive[row.id]
                             const fe = row.component === 'fe'
                             const leader = fe && live?.role === 'LEADER'
+                            const protectedVoter = fe && feHealth?.voters === 2 && live?.role !== 'OBSERVER'
                             const runningFE = fe && (live?.alive === 'true' || nodeProcessRunning(row.status, live?.alive))
                             if (fe && maintenance) {
                               if (maintenance.node_id !== row.id) {
@@ -2124,11 +2140,12 @@ sha256sum StarRocks-3.2.10.${art.role}.tar.gz`}
                                   加入
                                 </Button>
                               )}
-                              {runningFE && <Button size="small" type="link" disabled={leader} onClick={() => void openFE(row, 'maintenance_enter')}>临时维护</Button>}
+                              {runningFE && <Button size="small" type="link" disabled={leader || protectedVoter} onClick={() => void openFE(row, 'maintenance_enter')}>临时维护</Button>}
                               {!(runningFE && productionFE) && (
                               <Button
                                 size="small"
                                 type="link"
+                                disabled={protectedVoter && runningFE}
                                 danger={nodeProcessRunning(row.status, nodeLive[row.id]?.alive)}
                                 onClick={async () => {
                                   if (!selected) return
@@ -2152,7 +2169,7 @@ sha256sum StarRocks-3.2.10.${art.role}.tar.gz`}
                                 {nodeProcessRunning(row.status, nodeLive[row.id]?.alive) ? '停止' : '启动'}
                               </Button>
                               )}
-                              <Button size="small" type="link" onClick={async () => {
+                              <Button size="small" type="link" disabled={protectedVoter} onClick={async () => {
                                 try {
                                   const res = await api.post(`/sr-cluster/clusters/${selected.id}/nodes/${row.id}/restart`)
                                   afterChange(res.data?.data?.change_id)
@@ -2163,7 +2180,7 @@ sha256sum StarRocks-3.2.10.${art.role}.tar.gz`}
                               >
                                 重启
                               </Button>
-                              <Button size="small" type="link" danger disabled={leader} onClick={() => {
+                              <Button size="small" type="link" danger disabled={leader || protectedVoter} onClick={() => {
                                 if (!selected) return
                                 if (fe) { void openFE(row, 'remove_node'); return }
                                 openTicketDraft({
@@ -3547,10 +3564,10 @@ sha256sum StarRocks-3.2.10.${art.role}.tar.gz`}
       </Modal>
 
       <Modal
-        title={ticketDraft?.title || '提交审批'}
+        title={riskPlan ? '高风险 · 永久下线 FE（3 → 2）' : ticketDraft?.title || '提交审批'}
         open={!!ticketDraft}
         confirmLoading={ticketBusy}
-        okText="提交工单"
+        okText={riskPlan ? '提交高风险审批' : '提交工单'}
         okButtonProps={{ disabled: !!ticketDraft?.feNode && (!feCheck.data || !!feCheck.error || feCheck.loading), danger: ticketDraft?.action === 'cluster_reinit' || ticketDraft?.action === 'remove_node' }}
         onCancel={() => { setTicketDraft(null); ticketForm.resetFields(); void ticketApprovers.load(undefined) }}
         onOk={async () => {
@@ -3559,6 +3576,10 @@ sha256sum StarRocks-3.2.10.${art.role}.tar.gz`}
           setTicketBusy(true)
           try {
             const payload = { ...ticketDraft.payload }
+            if (riskPlan) Object.assign(payload, {
+              confirmed_cluster: v.confirmed_cluster, confirmed_version: riskPlan.version,
+              risk_confirmed: v.risk_confirmed, traffic_confirmed: v.traffic_confirmed,
+            })
             if (ticketDraft.action === 'maintenance_enter') Object.assign(payload, { minutes: v.minutes, confirmed: v.confirmed })
             if (ticketDraft.action === 'remove_node' && v.force_drop) {
               payload.force_drop = true
@@ -3586,6 +3607,20 @@ sha256sum StarRocks-3.2.10.${art.role}.tar.gz`}
             ? <Button size="small" onClick={() => void openFE(ticketDraft.feNode!, 'maintenance_enter')}>转为临时维护</Button> : undefined} />}
         </div>}
         <Form form={ticketForm} layout="vertical">
+          {riskPlan && !feCheck.error && <>
+            <Alert showIcon type="error" style={{ marginBottom: 12 }}
+              message="永久移除 Follower 后，单节点故障容忍能力将从 1 降至 0"
+              description={`剩余成员 ${riskPlan.remaining.join('、')}。实际版本 ${riskPlan.version}，验证记录 ${riskPlan.evidence}。任一投票 FE 离线都可能导致集群不可用。`} />
+            <Form.Item name="traffic_confirmed" valuePropName="checked" rules={[{ validator: (_, v) => v ? Promise.resolve() : Promise.reject(new Error('请先摘除流量')) }]}>
+              <Checkbox>已完成目标节点业务流量摘除</Checkbox>
+            </Form.Item>
+            <Form.Item name="risk_confirmed" valuePropName="checked" rules={[{ validator: (_, v) => v ? Promise.resolve() : Promise.reject(new Error('请确认高可用降级风险')) }]}>
+              <Checkbox>接受双节点运行风险，确认永久下线该 Follower</Checkbox>
+            </Form.Item>
+            <Form.Item name="confirmed_cluster" label={`输入集群名称 ${selected?.name} 确认`} rules={[{ validator: (_, v) => v && v === selected?.name ? Promise.resolve() : Promise.reject(new Error('集群名称不匹配')) }]}>
+              <Input autoComplete="off" />
+            </Form.Item>
+          </>}
           {ticketDraft?.action === 'maintenance_enter' && <>
             <Form.Item name="minutes" label="预计维护时长（分钟）" initialValue={120} rules={[{ required: true, type: 'number', min: 1, max: 1440 }]}>
               <InputNumber min={1} max={1440} precision={0} />
@@ -3604,7 +3639,7 @@ sha256sum StarRocks-3.2.10.${art.role}.tar.gz`}
             </Form.Item>
           )}
           {ticketApproverField}
-          <Form.Item name="description" label="事由" rules={[{ required: ticketDraft?.action === 'maintenance_enter', whitespace: true }]}><Input.TextArea rows={2} /></Form.Item>
+          <Form.Item name="description" label="事由" rules={[{ required: !!riskPlan || ticketDraft?.action === 'maintenance_enter', whitespace: true }]}><Input.TextArea rows={2} /></Form.Item>
         </Form>
       </Modal>
 

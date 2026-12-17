@@ -404,6 +404,17 @@ func (e *Engine) StartRemoveNode(clusterID, nodeID, operator string, forceDropBE
 }
 
 func (e *Engine) StartApprovedRemoval(clusterID, nodeID, operator string, forceDropBE bool, host, role string) (string, error) {
+	return e.startRemoval(clusterID, nodeID, operator, forceDropBE, host, role, "")
+}
+
+func (e *Engine) StartTwoVoterRemoval(clusterID, nodeID, operator, issueID string) (string, error) {
+	if issueID == "" {
+		return "", fmt.Errorf("缺少专项审批工单")
+	}
+	return e.startRemoval(clusterID, nodeID, operator, false, "", "FOLLOWER", issueID)
+}
+
+func (e *Engine) startRemoval(clusterID, nodeID, operator string, forceDropBE bool, host, role, issueID string) (string, error) {
 	cl, err := e.Store.GetSrCluster(clusterID)
 	if err != nil || cl == nil {
 		return "", fmt.Errorf("集群不存在")
@@ -416,7 +427,21 @@ func (e *Engine) StartApprovedRemoval(clusterID, nodeID, operator string, forceD
 		return "", fmt.Errorf("下线目标已变化，请重新申请")
 	}
 	typ := store.SrChangeRemoveFE
-	if n.Component == "be" {
+	var payload []byte
+	if issueID != "" {
+		if n.Component != "fe" || e.Cfg.DryRun {
+			return "", fmt.Errorf("专项下线只支持实际 FE 变更")
+		}
+		plan, x := e.approvedTwoVoter(context.Background(), cl, n, issueID)
+		if x != nil {
+			return "", x
+		}
+		n.FeRole = "FOLLOWER"
+		payload, err = json.Marshal(plan)
+		if err != nil {
+			return "", err
+		}
+	} else if n.Component == "be" {
 		if forceDropBE {
 			typ = store.SrChangeRemoveBE
 		} else {
@@ -438,6 +463,11 @@ func (e *Engine) StartApprovedRemoval(clusterID, nodeID, operator string, forceD
 		}
 	}
 	ch := &store.SrChange{ClusterID: clusterID, Type: typ, Status: store.SrChangePending, CreatedBy: operator}
+	// One approved issue can authorize at most one removal, even across workers.
+	if issueID != "" {
+		ch.ID = issueID
+		ch.PayloadJSON = string(payload)
+	}
 	if err := e.Store.CreateSrChange(ch); err != nil {
 		return "", err
 	}

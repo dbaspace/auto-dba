@@ -95,6 +95,9 @@ func (e *Engine) PrecheckUpgrade(ctx context.Context, clusterID, targetReleaseID
 		res.add("active_change", true, "无进行中的变更单")
 	}
 
+	if x := e.checkUpgradeVoters(ctx, cl); x != nil {
+		res.add("fe_quorum", false, x.Error())
+	}
 	rel, err := e.Store.GetSrRelease(targetReleaseID)
 	if err != nil || rel == nil {
 		res.add("release", false, fmt.Sprintf("目标版本不存在（release_id=%s）", targetReleaseID))

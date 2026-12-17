@@ -20,19 +20,20 @@ import (
 
 // SrClusterTicketPayload 存于 Issue.SQLContent。
 type SrClusterTicketPayload struct {
-	Host         string             `json:"host,omitempty"`
-	Environment  string             `json:"environment,omitempty"`
-	Role         string             `json:"role,omitempty"`
-	Minutes      int                `json:"minutes,omitempty"`
-	Check        *srcluster.FECheck `json:"fe_check,omitempty"`
-	ClusterID    string             `json:"cluster_id"`
-	ClusterName  string             `json:"cluster_name"`
-	Action       string             `json:"action"`
-	NodeID       string             `json:"node_id,omitempty"`
-	ForceDrop    bool               `json:"force_drop,omitempty"`
-	ReleaseID    string             `json:"release_id,omitempty"`
-	Node         *store.SrNode      `json:"node,omitempty"`
-	SoftwareBase string             `json:"software_base,omitempty"`
+	Approval     *srcluster.TwoVoterApproval `json:"two_voter_approval,omitempty"`
+	Host         string                      `json:"host,omitempty"`
+	Environment  string                      `json:"environment,omitempty"`
+	Role         string                      `json:"role,omitempty"`
+	Minutes      int                         `json:"minutes,omitempty"`
+	Check        *srcluster.FECheck          `json:"fe_check,omitempty"`
+	ClusterID    string                      `json:"cluster_id"`
+	ClusterName  string                      `json:"cluster_name"`
+	Action       string                      `json:"action"`
+	NodeID       string                      `json:"node_id,omitempty"`
+	ForceDrop    bool                        `json:"force_drop,omitempty"`
+	ReleaseID    string                      `json:"release_id,omitempty"`
+	Node         *store.SrNode               `json:"node,omitempty"`
+	SoftwareBase string                      `json:"software_base,omitempty"`
 }
 
 func validSrClusterTicketAction(a string) bool {
@@ -231,8 +232,21 @@ func (h *SrClusterHandler) CreateTicket(c *gin.Context) {
 			}
 			tp.Role = p.Role
 			tp.Check = &p
+			if p.TwoVoter != nil {
+				tp.Approval, err = twoVoterInput(body, req.Description, cl.Name, p.TwoVoter)
+				if err != nil {
+					c.JSON(400, gin.H{"message": err.Error()})
+					return
+				}
+			} else if body["risk_confirmed"] == true {
+				c.JSON(409, gin.H{"message": "拓扑发生变化，请重新预检"})
+				return
+			}
 		}
 		tp.NodeID = nodeID
+		if n.Component == "fe" {
+			break
+		}
 		if v, ok := body["force_drop"].(bool); ok {
 			tp.ForceDrop = v
 		} else if s, ok := body["force_drop"].(string); ok {
@@ -397,6 +411,9 @@ func (h *SrClusterHandler) ExecuteSrClusterTicket(ctx context.Context, it *store
 	eng := h.eng()
 	ops := srChangeOps(h.Store, eng.RetryChange)
 	label := srClusterActionLabel(tp.Action)
+	if tp.Approval != nil {
+		label = "高风险 FE 缩容 3 → 2（无故障容忍能力）"
+	}
 	changeID, err := resumeClusterChange(prevChangeID(it.ExecuteResult), ops)
 	if err != nil {
 		res.Success = false
@@ -450,7 +467,11 @@ func (h *SrClusterHandler) ExecuteSrClusterTicket(ctx context.Context, it *store
 			res.Message = "缺少 node_id"
 			return res, nil
 		}
-		changeID, err = eng.StartApprovedRemoval(tp.ClusterID, tp.NodeID, who, tp.ForceDrop, tp.Host, tp.Role)
+		if tp.Approval != nil {
+			changeID, err = eng.StartTwoVoterRemoval(tp.ClusterID, tp.NodeID, who, it.ID)
+		} else {
+			changeID, err = eng.StartApprovedRemoval(tp.ClusterID, tp.NodeID, who, tp.ForceDrop, tp.Host, tp.Role)
+		}
 	case "restore_node":
 		if strings.TrimSpace(tp.NodeID) == "" {
 			res.Success = false
@@ -486,4 +507,11 @@ func persistTicketProgress(st *store.DB, issueID string, res *ticketexec.Result,
 		res.Summary = "集群变更执行中…"
 	}
 	_ = st.UpdateIssueExec(issueID, store.StatusRunning, ticketexec.ToJSON(res))
+}
+
+func twoVoterInput(body map[string]any, reason, name string, plan *srcluster.TwoVoterPlan) (*srcluster.TwoVoterApproval, error) {
+	if strings.TrimSpace(reason) == "" || body["risk_confirmed"] != true || body["traffic_confirmed"] != true || body["confirmed_cluster"] != name || body["confirmed_version"] != plan.Version {
+		return nil, fmt.Errorf("3 → 2 为高风险永久缩容，请重新核对实际版本、集群名称、流量和故障风险，并填写原因")
+	}
+	return &srcluster.TwoVoterApproval{Plan: *plan, RiskConfirmed: true, TrafficConfirmed: true, ClusterName: name}, nil
 }

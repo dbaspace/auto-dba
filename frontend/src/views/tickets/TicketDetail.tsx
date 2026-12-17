@@ -797,6 +797,15 @@ export default function TicketDetail() {
       const clusterOp =
         it.issue_type === 'sr_cluster' || it.issue_type === 'db_deploy' || it.issue_type === 'ha'
       const check = sr?.fe_check
+      const approval = sr?.two_voter_approval
+      if (approval?.plan) {
+        fields.push(
+          { key: 'risk', label: '高风险专项审批', kind: 'pre', value: '永久缩容 3 → 2，投票 FE 容错数 1 → 0。任一投票节点离线均可能导致集群不可用。' },
+          { key: 'retained', label: '保留投票成员', value: approval.plan.remaining?.join('、') },
+          { key: 'version', label: '实际版本及验证记录', value: [approval.plan.version, approval.plan.evidence].join(' · ') },
+          { key: 'confirmed', label: '申请人确认', value: [approval.confirmed_cluster, approval.traffic_confirmed && '已摘除流量', approval.risk_confirmed && '已确认风险'].filter(Boolean).join(' · ') },
+        )
+      }
       const summary = sr?.action === 'maintenance_enter' || sr?.action === 'remove_node' && sr?.host ? [
         sr.action === 'maintenance_enter' ? `临时维护 ${sr.minutes} 分钟，保留成员，人工恢复` : (sr.force_drop ? '强制下线' : '下线节点'),
         sr.host, sr.role,

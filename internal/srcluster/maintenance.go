@@ -238,6 +238,9 @@ func (e *Engine) runCheckedStep(ctx context.Context, ch *store.SrChange, cl *sto
 	if ch.Type == store.SrChangeRemoveFE && len(ch.Steps) != 4 {
 		return fmt.Errorf("下线步骤不完整，请重新申请")
 	}
+	if isTwoVoterChange(ch) {
+		return e.runTwoVoterStep(ctx, ch, cl, n, s)
+	}
 	if n != nil && n.Component == "fe" && !e.Cfg.DryRun {
 		switch {
 		case strings.HasPrefix(s.StepKey, "restart_node_") || ch.Type == store.SrChangeStopNode && strings.HasPrefix(s.StepKey, "stop_node_"):
