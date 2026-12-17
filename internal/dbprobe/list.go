@@ -55,23 +55,12 @@ func IsSystem(name string) bool {
 }
 
 func List(ctx context.Context, inst *store.Instance, password string) ([]Item, error) {
-	if inst == nil {
-		return nil, fmt.Errorf("实例不存在")
+	host, user, dbType, err := instConn(inst)
+	if err != nil {
+		return nil, err
 	}
-	host := strings.TrimSpace(inst.Host)
-	if host == "" {
-		host = strings.TrimSpace(inst.DomainName)
-	}
-	if host == "" || inst.Port <= 0 {
-		return nil, fmt.Errorf("实例未配置连接主机或端口")
-	}
-	user := strings.TrimSpace(inst.Username)
-	if user == "" {
-		return nil, fmt.Errorf("实例未配置账号")
-	}
-	dbType := strings.ToLower(strings.TrimSpace(inst.DBType))
 	var names []string
-	var err error
+
 	switch family(dbType) {
 	case "postgres":
 		names, err = listPostgres(ctx, host, inst.Port, user, password, pgConnectDB(dbType))
@@ -173,12 +162,23 @@ func listPostgres(ctx context.Context, host string, port int, user, password, de
 	return scanNames(rows)
 }
 
-func listClickHouse(ctx context.Context, host string, port int, user, password string) ([]string, error) {
-	httpPort := port
+func clickHouseHTTPPort(port int) int {
 	switch port {
 	case 9000, 9009, 9440:
-		httpPort = 8123
+		return 8123
 	}
+	return port
+}
+
+func setClickHouseAuth(req *http.Request, user, password string) {
+	req.Header.Set("X-ClickHouse-User", user)
+	if password != "" {
+		req.Header.Set("X-ClickHouse-Key", password)
+	}
+}
+
+func listClickHouse(ctx context.Context, host string, port int, user, password string) ([]string, error) {
+	httpPort := clickHouseHTTPPort(port)
 	u := url.URL{
 		Scheme: "http",
 		Host:   fmt.Sprintf("%s:%d", host, httpPort),
@@ -190,8 +190,7 @@ func listClickHouse(ctx context.Context, host string, port int, user, password s
 	if err != nil {
 		return nil, err
 	}
-	req.Header.Set("X-ClickHouse-User", user)
-	req.Header.Set("X-ClickHouse-Key", password)
+	setClickHouseAuth(req, user, password)
 	client := &http.Client{Timeout: 8 * time.Second}
 	resp, err := client.Do(req)
 	if err != nil {

@@ -105,7 +105,7 @@ func (h *InstanceHandler) checkCloudAccountBind(c *gin.Context, it *store.Instan
 
 func instanceNeedsPassword(dbType string) bool {
 	switch strings.ToLower(strings.TrimSpace(dbType)) {
-	case "mysql", "postgres", "postgresql", "tidb", "starrocks", "clickhouse":
+	case "mysql", "postgres", "postgresql", "tidb", "starrocks":
 		return true
 	default:
 		return false
@@ -447,13 +447,61 @@ func (h *InstanceHandler) Get(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{"data": it})
 }
 
+func isClickHouseInstance(dbType string) bool {
+	return strings.EqualFold(strings.TrimSpace(dbType), "clickhouse")
+}
+
+// An omitted password keeps the stored value. Only an explicit ClickHouse
+// request can remove it, and testing must never write that change.
+func validatePasswordClear(dbType, password string) string {
+	if !isClickHouseInstance(dbType) {
+		return "仅 ClickHouse 支持清除密码"
+	}
+	if strings.TrimSpace(password) != "" {
+		return "清除密码时不能同时填写新密码"
+	}
+	return ""
+}
+
+func (h *InstanceHandler) prepareInstanceCredentials(c *gin.Context, it, exist *store.Instance, clearPassword bool) bool {
+	if isClickHouseInstance(it.DBType) {
+		it.Username = dbprobe.ClickHouseUsername(it.Username)
+	}
+	if clearPassword {
+		if msg := validatePasswordClear(it.DBType, it.Password); msg != "" {
+			c.JSON(http.StatusBadRequest, gin.H{"message": msg})
+			return false
+		}
+		if exist == nil || !isClickHouseInstance(exist.DBType) {
+			c.JSON(http.StatusBadRequest, gin.H{"message": "仅可清除已有 ClickHouse 实例的密码"})
+			return false
+		}
+		it.Password = ""
+	} else if exist != nil && strings.TrimSpace(it.Password) == "" {
+		it.Password = exist.Password
+	} else {
+		enc, err := secret.Encrypt(h.Secret, it.Password)
+		if err != nil {
+			c.JSON(http.StatusInternalServerError, gin.H{"message": "密码加密失败"})
+			return false
+		}
+		it.Password = enc
+	}
+	if instanceNeedsPassword(it.DBType) && strings.TrimSpace(it.Password) == "" {
+		c.JSON(http.StatusBadRequest, gin.H{"message": "该实例类型必须填写密码"})
+		return false
+	}
+	return true
+}
+
 type testConnectionReq struct {
-	ID       string `json:"id"`
-	DBType   string `json:"db_type"`
-	Host     string `json:"host"`
-	Port     int    `json:"port"`
-	Username string `json:"username"`
-	Password string `json:"password"`
+	ClearPassword bool   `json:"clear_password"`
+	ID            string `json:"id"`
+	DBType        string `json:"db_type"`
+	Host          string `json:"host"`
+	Port          int    `json:"port"`
+	Username      string `json:"username"`
+	Password      string `json:"password"`
 }
 
 func (h *InstanceHandler) TestConnection(c *gin.Context) {
@@ -466,6 +514,16 @@ func (h *InstanceHandler) TestConnection(c *gin.Context) {
 	dbType := strings.TrimSpace(req.DBType)
 	user := strings.TrimSpace(req.Username)
 	password := req.Password
+	if isClickHouseInstance(dbType) {
+		user = dbprobe.ClickHouseUsername(user)
+	}
+	if req.ClearPassword {
+		if msg := validatePasswordClear(dbType, password); msg != "" {
+			c.JSON(http.StatusOK, gin.H{"ok": false, "message": msg})
+			return
+		}
+		password = ""
+	}
 	if host == "" {
 		c.JSON(http.StatusOK, gin.H{"ok": false, "message": "请填写连接主机"})
 		return
@@ -482,7 +540,7 @@ func (h *InstanceHandler) TestConnection(c *gin.Context) {
 		c.JSON(http.StatusOK, gin.H{"ok": false, "message": "请填写账号"})
 		return
 	}
-	if strings.TrimSpace(password) == "" && strings.TrimSpace(req.ID) != "" {
+	if !req.ClearPassword && strings.TrimSpace(password) == "" && strings.TrimSpace(req.ID) != "" {
 		stored, err := h.loadInstance(c, strings.TrimSpace(req.ID))
 		if err != nil || stored == nil {
 			c.JSON(http.StatusOK, gin.H{"ok": false, "message": "实例不存在，无法使用已存密码"})
@@ -590,16 +648,9 @@ func (h *InstanceHandler) Create(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"message": msg})
 		return
 	}
-	if instanceNeedsPassword(it.DBType) && strings.TrimSpace(it.Password) == "" {
-		c.JSON(http.StatusBadRequest, gin.H{"message": "该实例类型必须填写密码"})
+	if !h.prepareInstanceCredentials(c, &it, nil, false) {
 		return
 	}
-	enc, err := secret.Encrypt(h.Secret, it.Password)
-	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"message": "密码加密失败"})
-		return
-	}
-	it.Password = enc
 	if err := applyInstanceLocation(h.Store, &it); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"message": err.Error()})
 		return
@@ -1153,11 +1204,15 @@ func (h *InstanceHandler) Update(c *gin.Context) {
 		c.JSON(http.StatusNotFound, gin.H{"message": "实例不存在"})
 		return
 	}
-	var it store.Instance
-	if err := c.ShouldBindJSON(&it); err != nil {
+	var req struct {
+		store.Instance
+		ClearPassword bool `json:"clear_password"`
+	}
+	if err := c.ShouldBindJSON(&req); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"message": err.Error()})
 		return
 	}
+	it := req.Instance
 	it.ID = exist.ID
 	it.TenantID = exist.TenantID
 	if h.rejectUngrantedType(c, exist.DBType) || h.rejectUngrantedType(c, it.DBType) {
@@ -1168,18 +1223,7 @@ func (h *InstanceHandler) Update(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"message": "连接主机必填"})
 		return
 	}
-	if strings.TrimSpace(it.Password) == "" {
-		it.Password = exist.Password
-	} else {
-		enc, err := secret.Encrypt(h.Secret, it.Password)
-		if err != nil {
-			c.JSON(http.StatusInternalServerError, gin.H{"message": "密码加密失败"})
-			return
-		}
-		it.Password = enc
-	}
-	if instanceNeedsPassword(it.DBType) && strings.TrimSpace(it.Password) == "" {
-		c.JSON(http.StatusBadRequest, gin.H{"message": "该实例类型必须填写密码"})
+	if !h.prepareInstanceCredentials(c, &it, exist, req.ClearPassword) {
 		return
 	}
 	if store.IsHostInstanceType(it.DBType) {

@@ -82,6 +82,14 @@ type QueryResult struct {
 	ValidSQL     string   `json:"valid_sql,omitempty"`     // 改写后 SQL
 }
 
+// ClickHouseUsername also covers legacy registrations without a username.
+func ClickHouseUsername(user string) string {
+	if name := strings.TrimSpace(user); name != "" {
+		return name
+	}
+	return "default"
+}
+
 func instConn(inst *store.Instance) (host, user, dbType string, err error) {
 	if inst == nil {
 		return "", "", "", fmt.Errorf("实例不存在")
@@ -94,6 +102,9 @@ func instConn(inst *store.Instance) (host, user, dbType string, err error) {
 		return "", "", "", fmt.Errorf("实例未配置连接主机或端口")
 	}
 	user = strings.TrimSpace(inst.Username)
+	if strings.EqualFold(strings.TrimSpace(inst.DBType), "clickhouse") {
+		user = ClickHouseUsername(user)
+	}
 	if user == "" {
 		return "", "", "", fmt.Errorf("实例未配置账号")
 	}
@@ -774,11 +785,7 @@ func parseClickHouseBody(body []byte, limit int) (*QueryResult, error) {
 }
 
 func clickhouseHTTP(ctx context.Context, host string, port int, user, password, dbName, query string) ([]byte, error) {
-	httpPort := port
-	switch port {
-	case 9000, 9009, 9440:
-		httpPort = 8123
-	}
+	httpPort := clickHouseHTTPPort(port)
 	u := url.URL{
 		Scheme: "http",
 		Host:   fmt.Sprintf("%s:%d", host, httpPort),
@@ -801,8 +808,7 @@ func clickhouseHTTP(ctx context.Context, host string, port int, user, password, 
 	if err != nil {
 		return nil, err
 	}
-	req.Header.Set("X-ClickHouse-User", user)
-	req.Header.Set("X-ClickHouse-Key", password)
+	setClickHouseAuth(req, user, password)
 	client := &http.Client{Timeout: clientTimeout}
 	resp, err := client.Do(req)
 	if err != nil {

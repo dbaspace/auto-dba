@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { filterNamesByMembers } from './Databases'
+import { filterNamesByMembers } from '../../utils/tenantMembers'
 
 describe('filterNamesByMembers', () => {
   it('keeps members and drops outsiders', () => {

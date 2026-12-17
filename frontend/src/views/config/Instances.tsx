@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useState } from 'react'
-import { Button, Input, InputNumber, Modal, Pagination, Radio, Select, Tag, Tooltip, message } from 'antd'
+import { Button, Checkbox, Input, InputNumber, Modal, Pagination, Radio, Select, Tag, Tooltip, message } from 'antd'
+import { clickHouseCredentials, clickHouseHTTPPort } from './clickHouseCredentials'
 import ResponsiveTable from '../../components/ResponsiveTable'
 import { useLocation, useNavigate } from 'react-router-dom'
 import api from '../../api/request'
@@ -34,6 +35,7 @@ interface InstanceRow {
   username?: string
   password?: string
   password_set?: boolean
+  clear_password?: boolean
   cloud_vendor?: string
   cloud_instance_id?: string
   cloud_region?: string
@@ -55,10 +57,10 @@ interface MetaRow {
 
 const OTHER = '__other__'
 const REQUIRED_PASSWORD_TYPES = new Set([
-  'mysql', 'postgres', 'postgresql', 'tidb', 'starrocks', 'clickhouse',
+  'mysql', 'postgres', 'postgresql', 'tidb', 'starrocks',
 ])
 const OPTIONAL_PASSWORD_TYPES = new Set([
-  'kafka', 'redis', 'elasticsearch', 'mongodb', 'cockroachdb', 'cockroach',
+  'clickhouse', 'kafka', 'redis', 'elasticsearch', 'mongodb', 'cockroachdb', 'cockroach',
   'oceanbase', 'cassandra', 'oracle', 'sqlserver', 'mssql',
 ])
 
@@ -224,6 +226,8 @@ export default function Instances() {
 
   const dbTypeKey = typeKey(form.db_type)
   const hostType = isHostType(form.db_type)
+  const clickHouse = dbTypeKey === 'clickhouse'
+  const clearPassword = clickHouse && !!form.id && !!form.password_set && !!form.clear_password
   const passwordRequired = !hostType && REQUIRED_PASSWORD_TYPES.has(String(form.db_type || '').toLowerCase())
   const showPassword = !hostType && (passwordRequired || OPTIONAL_PASSWORD_TYPES.has(String(form.db_type || '').toLowerCase()))
   const showCloud = (() => {
@@ -249,18 +253,21 @@ export default function Instances() {
     if (t === 'postgres' || t === 'postgresql') return 'PostgreSQL 密码'
     if (t === 'tidb') return 'TiDB 密码'
     if (t === 'starrocks') return 'StarRocks 密码'
-    if (t === 'clickhouse') return 'ClickHouse 密码'
+    if (t === 'clickhouse') return '密码（可选）'
     if (t === 'kafka') return '密码（可选）'
     if (t === 'redis') return '密码（可选）'
     return passwordRequired ? '密码' : '密码（可选）'
   })()
   const passwordPlaceholder = (() => {
+    if (clearPassword) return '保存后清除原密码'
     if (form.id && form.password_set) return '已加密保存，不填则不修改'
     return passwordRequired ? '请输入密码' : '无认证则留空'
   })()
-  const passwordHint = passwordRequired
-    ? '密码入库加密存储，接口不回传明文'
-    : '可选。Kafka / Redis 等无 SASL 或无密码时可留空'
+  const passwordHint = (() => {
+    if (clearPassword) return '测试连接会使用空密码，保存后才会清除已存密码。'
+    if (clickHouse) return form.id && form.password_set ? '留空保留原密码，输入新密码可替换。' : '免密账号可留空。'
+    return passwordRequired ? '密码入库加密存储，接口不回传明文' : '可选。Kafka / Redis 等无 SASL 或无密码时可留空'
+  })()
 
   const catalogTypeSet = useMemo(() => new Set(catalogTypes.map((t) => typeKey(t.value))), [catalogTypes])
 
@@ -527,7 +534,7 @@ export default function Instances() {
           domains: [],
           tags: [],
           password: '',
-          username: creatingHost ? 'sysadmin' : '',
+          username: creatingHost ? 'sysadmin' : typeKey(tabType) === 'clickhouse' ? 'default' : '',
           visibility: creatingHost ? 'private' : 'global',
           access_users: creatingHost && selfName ? [selfName] : [],
           role_ids: [],
@@ -605,7 +612,11 @@ export default function Instances() {
         return
       }
     }
-    if (!String(payload.password || '').trim()) delete payload.password
+    delete payload.clear_password
+    if (clickHouse) {
+      delete payload.password
+      Object.assign(payload, clickHouseCredentials(form))
+    } else if (!String(payload.password || '').trim()) delete payload.password
     if (payload.id) {
       await api.put('/instances/' + payload.id, payload)
       await api.put('/instances/' + payload.id + '/approver-template', {
@@ -655,10 +666,11 @@ export default function Instances() {
         db_type: form.db_type,
         host,
         port: form.port,
-        username: String(form.username || '').trim(),
+        username: form.username?.trim() || '',
       }
       if (form.id) body.id = form.id
-      if (String(form.password || '').trim()) body.password = form.password
+      if (clickHouse) Object.assign(body, clickHouseCredentials(form))
+      else if (String(form.password || '').trim()) body.password = form.password
       const { data } = await api.post('/instances/test-connection', body)
       if (data?.ok) message.success('连接成功')
       else message.error(data?.message || '连接失败')
@@ -1156,7 +1168,7 @@ export default function Instances() {
                 placeholder="当前 Tab 类型"
                 style={{ width: '100%' }}
                 options={typeOptions.map((t) => ({ value: t.value, label: t.label }))}
-                onChange={(v) => setForm((f) => ({ ...f, db_type: v }))}
+                onChange={(v) => setForm((f) => ({ ...f, db_type: v, clear_password: false }))}
               />
               {!typeOptions.length && <div className="type-hint">请先在「全局参数」配置 ticket_instance_types</div>}
             </div>
@@ -1201,7 +1213,12 @@ export default function Instances() {
           </div>
           <div className="fi">
             <label>{hostType ? 'SSH 端口' : '端口'}</label>
-            <InputNumber min={1} value={form.port} onChange={(v) => setForm((f) => ({ ...f, port: v ?? undefined }))} />
+            <div className="fi-body">
+              <InputNumber min={1} value={form.port} onChange={(v) => setForm((f) => ({ ...f, port: v ?? undefined }))} />
+              {clickHouse && !!form.port && <div className="type-hint">
+                测试连接和查询使用 HTTP 端口 {clickHouseHTTPPort(form.port)}
+              </div>}
+            </div>
           </div>
           <div className="fi">
             <label>域名</label>
@@ -1250,7 +1267,7 @@ export default function Instances() {
             <div className="fi-body">
               <Input
                 value={form.username || ''}
-                placeholder={hostType ? '默认 sysadmin' : ''}
+                placeholder={hostType ? '默认 sysadmin' : clickHouse ? '留空使用 default' : ''}
                 onChange={(e) => setForm((f) => ({ ...f, username: e.target.value }))}
               />
               {hostType && <div className="type-hint">登录目标机的系统用户；按主机环境（idc）选用 Nacos 对应 SSH 密钥档案，未配置则用全局密钥</div>}
@@ -1310,11 +1327,18 @@ export default function Instances() {
               <label>{passwordLabel}</label>
               <div className="fi-body">
                 <Input.Password
+                  disabled={clearPassword}
                   value={form.password || ''}
                   autoComplete="new-password"
                   placeholder={passwordPlaceholder}
                   onChange={(e) => setForm((f) => ({ ...f, password: e.target.value }))}
                 />
+                {clickHouse && form.id && form.password_set && (
+                  <Checkbox checked={clearPassword} onChange={(e) => {
+                    const checked = e.target.checked
+                    setForm((f) => ({ ...f, clear_password: checked, password: '' }))
+                  }}>清除已保存密码，使用免密连接</Checkbox>
+                )}
                 <div className="type-hint">{passwordHint}</div>
               </div>
             </div>
