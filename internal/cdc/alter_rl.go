@@ -25,16 +25,23 @@ type AlterRLInput struct {
 
 // AlterRLPlan 解析后的一个 Routine Load。多个分库解析到同一个名字时合并为一个，topic 取并集。
 type AlterRLPlan struct {
-	Name      string   `json:"name"`
-	ParentID  string   `json:"parent_id"`
-	ParentIDs []string `json:"parent_ids,omitempty"`
-	SourceDB  string   `json:"source_db"`
-	SourceDBs []string `json:"source_dbs,omitempty"`
-	Topics    []string `json:"topics,omitempty"`
-	Found     bool     `json:"found"`
-	PauseSQL  string   `json:"pause_sql"`
-	StopSQL   string   `json:"stop_sql"`
-	CreateSQL string   `json:"create_sql"`
+	Name      string            `json:"name"`
+	ParentID  string            `json:"parent_id"`
+	ParentIDs []string          `json:"parent_ids,omitempty"`
+	SourceDB  string            `json:"source_db"`
+	SourceDBs []string          `json:"source_dbs,omitempty"`
+	Topics    []string          `json:"topics,omitempty"`
+	Found     bool              `json:"found"`
+	PauseSQL  string            `json:"pause_sql"`
+	StopSQL   string            `json:"stop_sql"`
+	CreateSQL string            `json:"create_sql"`
+	AlterSQL  string            `json:"alter_sql,omitempty"`
+	ResumeSQL string            `json:"resume_sql,omitempty"`
+	Problem   string            `json:"problem,omitempty"`
+	job       TargetRoutineLoad `json:"-"`
+	before    string
+	after     string
+	brokers   string
 }
 
 func (in AlterRLInput) topic() string {
@@ -121,6 +128,7 @@ func PlanAlterRoutineLoads(ctx context.Context, db *sql.DB, targetDB, table stri
 		p := AlterRLPlan{
 			Name: name, ParentID: in.ParentID, ParentIDs: []string{in.ParentID},
 			SourceDB: in.SourceDB, SourceDBs: []string{in.SourceDB}, Found: found,
+			brokers: in.Brokers,
 		}
 		if topic != "" {
 			p.Topics = []string{topic}

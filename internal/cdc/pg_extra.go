@@ -172,33 +172,16 @@ func BuildAlterMigratePlanOpts(targetDB, targetTable, brokers, topic, mode strin
 	cols := selectedAlterColumns(addCols)
 	alter := BuildAlterAddColumnSQL(targetDB, targetTable, cols)
 	pause := fmt.Sprintf("PAUSE ROUTINE LOAD FOR `%s`.`%s`;", targetDB, rl)
-	stop := fmt.Sprintf("STOP ROUTINE LOAD FOR `%s`.`%s`;", targetDB, rl)
-	all := append([]string{}, existingCols...)
-	seen := map[string]struct{}{}
-	for _, c := range all {
-		seen[strings.ToLower(c)] = struct{}{}
-	}
-	for _, c := range cols {
-		if _, ok := seen[strings.ToLower(c.Name)]; ok {
-			continue
-		}
-		all = append(all, c.Name)
-	}
-	var keys []string
-	for _, c := range all {
-		if IsSRMetaColumn(c) {
-			continue
-		}
-		keys = append(keys, c)
-	}
-	create := ""
-	if len(keys) > 0 && strings.TrimSpace(topic) != "" {
-		create = buildRoutineLoadSQL(targetDB, targetTable, rl, keys, conc, brokers, []string{topic}, mode, NormalizeKafkaOffset(kafkaOffset), schemaMode)
-	}
+	_ = existingCols
+	_ = conc
+	_ = brokers
+	_ = topic
+	_ = mode
+	_ = kafkaOffset
+	_ = schemaMode
 	return map[string]string{
-		"pause_sql":  pause,
-		"stop_sql":   stop,
-		"alter_sql":  alter,
-		"create_sql": create,
+		"pause_sql": pause,
+		"alter_sql": alter,
+		"warning":   "将在现有 Routine Load 上暂停并更新列映射，不会停止重建作业，也不会重置消费位点",
 	}
 }
