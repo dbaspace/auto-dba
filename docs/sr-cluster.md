@@ -574,6 +574,12 @@ ALTER SYSTEM DROP FOLLOWER "host:9010";
 
 上例适用于 Follower。Observer 使用 `DROP OBSERVER`，加入时使用 `ADD OBSERVER`，不计入投票数。永久下线先确认目标已离开成员列表，再停服务、复核并同步平台登记。生产投票成员从 3 变为 2 默认在建单前阻断。首 FE、当前 Leader 和平台连接入口须先转移。
 
+#### 添加 Follower
+
+页面预检、提交工单和执行 ADD FOLLOWER 前均检查实时成员、唯一在线 Leader、当前多数派和扩容后投票成员数。未加入的新节点不计入当前多数派。日志位置缺失或落后只提示，不阻止扩容。扩容的 Agent 探活与环境预检只访问目标主机。
+
+启动后通过 `SHOW PROC '/frontends'` 确认目标角色为 FOLLOWER、Join 和 Alive 均为 true，集群仍有唯一在线 Leader 和多数派。最多等待 3 分钟。日志差值记入步骤详情，不等待各节点日志位置相等。集群详情页复用实时刷新结果，同一 Leader 的日志位置连续两次增长而 Follower 的位置保持不变时，显示「回放未推进」。此提示仅在当前页面显示，刷新浏览器后重新采样。Observer 扩容、重启和维护恢复沿用原检查。
+
 #### 3 → 2 永久缩容专项审批
 
 [StarRocks 官方扩缩容文档](https://docs.starrocks.io/docs/administration/management/Scale_up_down/) 要求投票 FE 为奇数。平台将双投票成员视作高可用降级。两者必须同时在线，任意一个投票成员故障都可能导致服务不可用。Observer 无法补充投票数。

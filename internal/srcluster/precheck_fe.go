@@ -18,18 +18,22 @@ const (
 	feSubmit
 	feApproved
 	feVerifyRemoval
+	feVerifyAddition
 )
 
 type FECheck struct {
-	Warnings []string      `json:"warnings,omitempty"`
-	Journal  string        `json:"journal,omitempty"`
-	TwoVoter *TwoVoterPlan `json:"two_voter,omitempty"`
-	Role     string        `json:"role"`
-	Voters   int           `json:"voters"`
-	After    int           `json:"after"`
-	Online   int           `json:"online_after"`
-	Quorum   int           `json:"quorum"`
-	Entry    bool          `json:"entry"`
+	onlineBefore int
+	leaderHost   string
+	failedCheck  string
+	Warnings     []string      `json:"warnings,omitempty"`
+	Journal      string        `json:"journal,omitempty"`
+	TwoVoter     *TwoVoterPlan `json:"two_voter,omitempty"`
+	Role         string        `json:"role"`
+	Voters       int           `json:"voters"`
+	After        int           `json:"after"`
+	Online       int           `json:"online_after"`
+	Quorum       int           `json:"quorum"`
+	Entry        bool          `json:"entry"`
 }
 
 func feRole(n *store.SrNode) string {
@@ -120,7 +124,9 @@ func evaluateFEPolicy(rows []procVersionRow, n *store.SrNode, action string, sta
 		}
 	}
 	removal := candidate && p.Role == "FOLLOWER"
-	journalOptional := removal || stage == feVerifyRemoval
+	adding := action == "add_node" && p.Role == "FOLLOWER"
+	expansion := adding || stage == feVerifyAddition
+	journalOptional := removal || stage == feVerifyRemoval || expansion
 	seen := map[string]bool{}
 	leaders := 0
 	var journal int64
@@ -137,7 +143,13 @@ func evaluateFEPolicy(rows []procVersionRow, n *store.SrNode, action string, sta
 			continue
 		case "LEADER":
 			leaders++
+			p.leaderHost = r.Host
+			if expansion && r.Join != "" && !procTruthy(r.Join) {
+				p.failedCheck = "fe_leader"
+				return p, fmt.Errorf("Leader %s 未确认加入集群", r.Host)
+			}
 			if !procTruthy(r.Alive) {
+				p.failedCheck = "fe_leader"
 				return p, fmt.Errorf("Leader %s 不在线", r.Host)
 			}
 			journal, journalErr = strconv.ParseInt(r.ReplayedJournalID, 10, 64)
@@ -149,12 +161,19 @@ func evaluateFEPolicy(rows []procVersionRow, n *store.SrNode, action string, sta
 			return p, fmt.Errorf("未知 FE 角色 %q", r.Role)
 		}
 		p.Voters++
-		if r != t && procTruthy(r.Alive) {
+		if r != t && procTruthy(r.Alive) && (!expansion || r.Join == "" || procTruthy(r.Join)) {
 			p.Online++
 		}
 	}
 	if leaders != 1 {
+		p.failedCheck = "fe_leader"
 		return p, fmt.Errorf("需要唯一在线 Leader，当前 %d 个", leaders)
+	}
+	// A prospective voter must never contribute to the current majority.
+	p.onlineBefore = p.Online
+	if expansion && p.Online < p.Voters/2+1 {
+		p.failedCheck = "fe_quorum"
+		return p, fmt.Errorf("当前投票 FE 在线且有效 %d/%d，多数派要求 %d", p.Online, p.Voters, p.Voters/2+1)
 	}
 	p.After = p.Voters
 	if p.Role != "OBSERVER" {
@@ -194,11 +213,16 @@ func evaluateFEPolicy(rows []procVersionRow, n *store.SrNode, action string, sta
 	}
 	if !removal && (action == "remove_node" || action == "add_node") {
 		if p.Role != "OBSERVER" && (p.After < 1 || p.After%2 == 0) {
+			p.failedCheck = "fe_count"
 			return p, fmt.Errorf("投票 FE 将由 %d 变为 %d，须保持奇数。临时停机请使用「临时维护」", p.Voters, p.After)
 		}
 	}
 	if p.Online < p.Quorum {
 		return p, fmt.Errorf("操作后在线投票 FE %d 个，少于多数派 %d 个", p.Online, p.Quorum)
+	}
+	if expansion {
+		p.Journal = followerJournalSummary(rows, journal, journalErr)
+		return p, nil
 	}
 	for i := range rows {
 		r := &rows[i]

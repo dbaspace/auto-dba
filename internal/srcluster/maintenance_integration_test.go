@@ -23,6 +23,7 @@ type mockMaintenanceFE struct {
 	server.EmptyHandler
 	stopped   atomic.Bool
 	dropped   atomic.Bool
+	added     atomic.Bool
 	mutations atomic.Int32
 }
 
@@ -30,6 +31,9 @@ func (f *mockMaintenanceFE) HandleQuery(q string) (*mysql.Result, error) {
 	if !strings.HasPrefix(q, "SHOW PROC '/frontends'") {
 		f.mutations.Add(1)
 		if q == `ALTER SYSTEM DROP FOLLOWER "127.0.0.3:9010"` && f.dropped.CompareAndSwap(false, true) {
+			return &mysql.Result{}, nil
+		}
+		if q == `ALTER SYSTEM ADD FOLLOWER "127.0.0.4:9010"` && f.dropped.Load() && f.added.CompareAndSwap(false, true) {
 			return &mysql.Result{}, nil
 		}
 		return nil, fmt.Errorf("unexpected SQL %s", q)
@@ -41,8 +45,15 @@ func (f *mockMaintenanceFE) HandleQuery(q string) (*mysql.Result, error) {
 	}
 	if f.dropped.Load() {
 		rows = rows[:2]
+		rows[1][3] = "30" // retained follower is 71 behind
+		if f.added.Load() {
+			rows = append(rows, []interface{}{"127.0.0.4", "FOLLOWER", "true", "1", "9010", "false", "3.2.10-f61f51a"})
+		}
 	}
-	rs, err := mysql.BuildSimpleResultset([]string{"IP", "Role", "Alive", "ReplayedJournalId", "EditLogPort", "IsMaster", "Version"}, rows, false)
+	for i := range rows {
+		rows[i] = append(rows[i], "true")
+	}
+	rs, err := mysql.BuildSimpleResultset([]string{"IP", "Role", "Alive", "ReplayedJournalId", "EditLogPort", "IsMaster", "Version", "Join"}, rows, false)
 	return &mysql.Result{Resultset: rs}, err
 }
 
@@ -269,8 +280,31 @@ func TestSrMaintenanceRoundTrip(t *testing.T) {
 		if engine.checkUpgradeVoters(ctx, cl) == nil {
 			t.Fatal("dual voter upgrade allowed")
 		}
-		if p, err = engine.CheckFE(ctx, cl, n, "add_node"); err != nil || p.After != 3 {
-			t.Fatalf("2->3 expansion %+v %v", p, err)
+		target := *n
+		target.ID = uuid.NewString()
+		target.Host = "127.0.0.4"
+		target.Status = store.SrNodePending
+		checks := engine.PrecheckAddNode(ctx, cl.ID, AddNodeCheckInput{Node: &target, HostInstanceID: a.HostInstID, AssignedTo: "test"})
+		if item := checks.Get("fe_journal"); item == nil || item.Level != "warn" || checks.Failed("fe_count", "fe_leader", "fe_quorum", "fe_journal") != nil {
+			t.Fatalf("unexpected FE precheck %+v", checks)
+		}
+		for _, check := range []func(context.Context, *store.SrCluster, *store.SrNode, string) (FECheck, error){engine.PrecheckFE, engine.CheckFE} {
+			if p, err = check(ctx, cl, &target, "add_node"); err != nil || p.After != 3 || !strings.Contains(p.Journal, "71") {
+				t.Fatalf("2->3 expansion %+v %v", p, err)
+			}
+		}
+		add := &store.SrChange{Type: store.SrChangeAddFE}
+		for _, key := range []string{"agents_health", "precheck_all", "add_follower_" + target.ID, "verify_frontends"} {
+			step := &store.SrChangeStep{StepKey: key, NodeID: target.ID}
+			if err = engine.runCheckedStep(ctx, add, cl, map[string]*store.SrNode{target.ID: &target}, []store.SrNode{*retained, target}, step); err != nil {
+				t.Fatal(key, err)
+			}
+			if key == "verify_frontends" && !strings.Contains(step.LogText, "落后 100") {
+				t.Fatal(step.LogText)
+			}
+		}
+		if !fe.added.Load() || fe.mutations.Load() != 2 {
+			t.Fatal("expected only one DROP and one ADD")
 		}
 	})
 }

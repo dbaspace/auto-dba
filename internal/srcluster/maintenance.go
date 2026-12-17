@@ -181,12 +181,18 @@ func (e *Engine) runMaintenance(ctx context.Context, ch *store.SrChange, cl *sto
 }
 
 func (e *Engine) waitFE(ctx context.Context, cl *store.SrCluster, n *store.SrNode, stopped bool) error {
+	return e.waitForFEState(ctx, cl, func(rows []procVersionRow) error {
+		return verifyMaintenance(rows, n, stopped)
+	})
+}
+
+func (e *Engine) waitForFEState(ctx context.Context, cl *store.SrCluster, verify func([]procVersionRow) error) error {
 	ctx, cancel := context.WithTimeout(ctx, 3*time.Minute)
 	defer cancel()
 	for {
 		rows, err := e.feRows(ctx, cl)
 		if err == nil {
-			err = verifyMaintenance(rows, n, stopped)
+			err = verify(rows)
 		}
 		if err == nil {
 			return nil
@@ -240,6 +246,17 @@ func (e *Engine) runCheckedStep(ctx context.Context, ch *store.SrChange, cl *sto
 	}
 	if isTwoVoterChange(ch) {
 		return e.runTwoVoterStep(ctx, ch, cl, n, s)
+	}
+	if ch.Type == store.SrChangeAddFE && !e.Cfg.DryRun {
+		if n == nil || n.Component != "fe" {
+			return fmt.Errorf("扩容目标 FE 缺失")
+		}
+		if feRole(n) == "FOLLOWER" {
+			nodes = []store.SrNode{*n}
+			if s.StepKey == "verify_frontends" {
+				return e.waitAddedFollower(ctx, cl, n, s)
+			}
+		}
 	}
 	if n != nil && n.Component == "fe" && !e.Cfg.DryRun {
 		switch {

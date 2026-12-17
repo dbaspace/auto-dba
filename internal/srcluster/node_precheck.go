@@ -62,7 +62,10 @@ func (e *Engine) PrecheckAddNode(ctx context.Context, clusterID string, in AddNo
 
 	if !in.SkipAgentCalls {
 		if in.Node.Component == "fe" && f.Cluster != nil && f.Cluster.Status == store.SrClusterReady {
-			if p, err := e.CheckFE(ctx, f.Cluster, in.Node, "add_node"); err != nil {
+			p, err := e.CheckFE(ctx, f.Cluster, in.Node, "add_node")
+			if feRole(in.Node) == "FOLLOWER" {
+				reportFollowerChecks(res, p, err)
+			} else if err != nil {
 				res.Set("fe_count", false, err.Error())
 			} else {
 				res.Set("fe_count", true, fmt.Sprintf("实时投票成员 %d → %d，新增 %s", p.Voters, p.After, p.Role))

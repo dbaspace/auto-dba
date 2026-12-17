@@ -12,6 +12,7 @@ import (
 
 // procVersionRow SHOW PROC '/frontends' 或 '/backends' 中一行的主机、版本、角色（仅 FE）与存活状态。
 type procVersionRow struct {
+	Join     string
 	EditPort string
 	Host     string
 	Version  string
@@ -157,6 +158,7 @@ func queryProcRowsDB(ctx context.Context, db *sql.DB, path string, requireVersio
 			role = "LEADER"
 		}
 		out = append(out, procVersionRow{
+			Join:     cell(col("join")),
 			EditPort: cell(col("editlogport")),
 			Host:     host,
 			Version:  cell(verIdx),

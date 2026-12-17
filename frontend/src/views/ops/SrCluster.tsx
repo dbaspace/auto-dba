@@ -1,3 +1,4 @@
+import { sampleFollowerJournals, type JournalHistory } from './srFollowerJournal'
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   Alert, AutoComplete, Breadcrumb, Button, Card, Checkbox, Descriptions, Form, Input, InputNumber, Modal, Select, Space, Switch, Table, Tabs, Tag, Tooltip, Upload, message,
@@ -411,6 +412,7 @@ export default function SrClusterPage() {
   const [loading, setLoading] = useState(false)
   const [selected, setSelected] = useState<SrCluster | null>(null)
   const [nodes, setNodes] = useState<SrNode[]>([])
+  const [journalHistory, setJournalHistory] = useState<JournalHistory>({})
   const [nodeLive, setNodeLive] = useState<Record<string, SrNodeLive>>({})
   const [feHealth, setFEHealth] = useState<{ voters: number; online: number; quorum: number }>()
   const [nodeLiveErr, setNodeLiveErr] = useState('')
@@ -1151,10 +1153,13 @@ sha256sum StarRocks-3.2.10.${art.role}.tar.gz`}
       if (nodeLiveReq.current !== clusterId) return
       const failed = String(res.data?.message || '')
       if (failed) {
+        setJournalHistory({})
         setNodeLiveErr(failed)
       } else {
         setFEHealth(res.data?.data?.fe_health)
-        setNodeLive(res.data?.data?.nodes || {})
+        const live = res.data?.data?.nodes || {}
+        setNodeLive(live)
+        setJournalHistory(previous => sampleFollowerJournals(previous, live))
         setNodeLiveErr('')
         void reloadClusterDetail(clusterId)
       }
@@ -1165,6 +1170,7 @@ sha256sum StarRocks-3.2.10.${art.role}.tar.gz`}
       }
     } catch (e: any) {
       if (nodeLiveReq.current !== clusterId) return
+      setJournalHistory({})
       setNodeLiveErr(e?.response?.data?.message || e.message || '请求失败')
     } finally {
       if (nodeLiveReq.current === clusterId) setNodeLiveLoading(false)
@@ -1172,6 +1178,7 @@ sha256sum StarRocks-3.2.10.${art.role}.tar.gz`}
   }, [])
 
   useEffect(() => {
+    setJournalHistory({})
     setNodeLive({})
     setFEHealth(undefined)
     setNodeLiveErr('')
@@ -1974,7 +1981,12 @@ sha256sum StarRocks-3.2.10.${art.role}.tar.gz`}
                         title: <Tooltip title="已回放的元数据日志 ID（ReplayedJournalId）；Follower/Observer 明显小于 Leader 说明元数据回放落后">ReplayedJournalId</Tooltip>,
                         key: 'replayed_journal_id',
                         width: 150,
-                        render: (_: unknown, row: SrNode) => nodeLive[row.id]?.replayed_journal_id || '—',
+                        render: (_: unknown, row: SrNode) => <Space>
+                          {nodeLive[row.id]?.replayed_journal_id || '—'}
+                          {journalHistory[row.id]?.count >= 3 && <Tooltip title="多次刷新时 Leader 日志持续增加，该 Follower 回放位置未变化。请检查同步状态，不影响扩容。">
+                            <Tag color="warning">回放未推进</Tag>
+                          </Tooltip>}
+                        </Space>,
                       }
                       const heartbeatCol: ColumnType<SrNode> = {
                         title: 'LastHeartbeat',
