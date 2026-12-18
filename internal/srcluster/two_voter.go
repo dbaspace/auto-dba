@@ -12,7 +12,7 @@ import (
 )
 
 // TwoVoterPlan is calculated from SHOW PROC, never from the request body.
-// Bind approval to the exact voters, target service and observed build.
+// Bind approval to the exact voters, target service and service identity. Version is informational.
 type TwoVoterPlan struct {
 	Version   string    `json:"version"`
 	Remaining [2]string `json:"remaining"`
@@ -39,13 +39,15 @@ func twoVoterPlan(rows []procVersionRow, n *store.SrNode) (*TwoVoterPlan, []stri
 		if r.Role == "OBSERVER" {
 			continue
 		}
-		if !procTruthy(r.Alive) {
+		if !strings.EqualFold(r.Host, n.Host) && (!procTruthy(r.Alive) || (r.Join != "" && !procTruthy(r.Join))) {
 			warnings = append(warnings, "投票 FE "+r.Host+" 未在线")
 		}
 		if r.EditPort == "" {
 			warnings = append(warnings, "投票 FE "+r.Host+" 缺少 EditLogPort")
 		}
-		versions[r.Version] = true
+		if !strings.EqualFold(r.Host, n.Host) {
+			versions[r.Version] = true
+		}
 		if strings.EqualFold(r.Host, n.Host) {
 			if r.Role != "FOLLOWER" || r.EditPort != fmt.Sprint(n.EditPort) {
 				warnings = append(warnings, "目标角色或日志端口不匹配")
@@ -61,7 +63,7 @@ func twoVoterPlan(rows []procVersionRow, n *store.SrNode) (*TwoVoterPlan, []stri
 	sort.Strings(keep)
 	copy(plan.Remaining[:], keep)
 	if len(versions) != 1 || versions[""] || versions["-"] {
-		warnings = append(warnings, "三个投票 FE 的实际 Version 须明确且一致")
+		plan.Version = "保留节点版本不一致或未上报"
 	} else {
 		for version := range versions {
 			plan.Version = version
@@ -104,12 +106,11 @@ func (e *Engine) approvedTwoVoter(ctx context.Context, cl *store.SrCluster, n *s
 	if err != nil {
 		return nil, err
 	}
-	// A build unknown at submission must still be consistent at execution.
-	if p.TwoVoter != nil && a.Plan.Version == "" {
+	if p.TwoVoter != nil {
 		a.Plan.Version = p.TwoVoter.Version
 	}
 	if p.TwoVoter == nil || *p.TwoVoter != a.Plan {
-		return nil, fmt.Errorf("审批后成员、版本、Agent 或服务单元已变化，请重新申请")
+		return nil, fmt.Errorf("审批后成员、Agent 或服务单元已变化，请重新申请")
 	}
 	return p.TwoVoter, nil
 }
@@ -126,8 +127,8 @@ func verifyTwoVoters(rows []procVersionRow, n *store.SrNode, plan TwoVoterPlan) 
 		if r.Role == "OBSERVER" {
 			continue
 		}
-		if r.Version != plan.Version {
-			return fmt.Errorf("剩余 FE 版本变化")
+		if r.Join != "" && !procTruthy(r.Join) {
+			return fmt.Errorf("保留 FE %s 未加入", r.Host)
 		}
 		keep = append(keep, voterAddress(r))
 	}
@@ -205,10 +206,15 @@ func (e *Engine) runTwoVoterStep(ctx context.Context, ch *store.SrChange, cl *st
 		return fmt.Errorf("目标 FE 或 Agent 已变化，停止执行")
 	}
 	if s.StepKey == "drop_follower_"+n.ID {
+		if rows, x := e.feRows(ctx, cl); x == nil && verifyTwoVoters(rows, n, plan) == nil {
+			s.LogText = "已确认目标移除，跳过重复 DROP"
+			return nil
+		}
 		current, err := e.approvedTwoVoter(ctx, cl, n, ch.ID)
 		if err != nil {
 			return err
 		}
+		plan.Version = current.Version
 		if plan != *current {
 			return fmt.Errorf("专项审批记录已变化")
 		}
@@ -234,10 +240,21 @@ func (e *Engine) runTwoVoterStep(ctx context.Context, ch *store.SrChange, cl *st
 	}
 	switch s.StepKey {
 	case "stop_node_" + n.ID:
-		if err = e.checkMaintenanceAgent(n); err != nil {
-			return err
+		if n.SystemdUnit == "" {
+			return fmt.Errorf("成员已移除，未登记服务名，待人工确认")
 		}
-		return e.stepStopNode(ctx, n, s)
+		if err = e.checkMaintenanceAgent(n); err == nil {
+			info, x := e.inspectFE(ctx, cl, n)
+			if x == nil && (info.State == "inactive" || info.State == "failed") && info.PID == 0 {
+				s.LogText = "目标服务已停止，跳过 stop"
+				return nil
+			}
+			err = e.stepStopNode(ctx, n, s)
+			if err == nil {
+				return nil
+			}
+		}
+		return fmt.Errorf("成员已移除，目标服务待人工确认，请勿重复 DROP：%v", err)
 	case "verify_frontends", "finalize":
 		s.LogText = "剩余投票 FE 2/2 在线，多数派 2，容错数 0"
 		return nil

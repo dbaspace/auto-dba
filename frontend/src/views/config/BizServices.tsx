@@ -1,3 +1,4 @@
+import { useAppSelector } from '../../store'
 import LogicalDatabases from './LogicalDatabases'
 import React, { useEffect, useState } from 'react'
 import { Button, Drawer, Form, Input, Modal, Select, Space, Tag, Upload, message } from 'antd'
@@ -67,6 +68,8 @@ export default function BizServices() {
   const [syncForm] = Form.useForm()
   const [batchForm] = Form.useForm()
   const [selectedKeys, setSelectedKeys] = useState<string[]>([])
+  const session = useAppSelector(s => s.auth.user)
+  useEffect(() => setSelectedKeys([]), [session.id, session.current_tenant, session.impersonating])
   const [tenants, setTenants] = useState<Opt[]>([])
   const [grantOpen, setGrantOpen] = useState(false)
   const [revokeOpen, setRevokeOpen] = useState(false)
@@ -272,7 +275,7 @@ export default function BizServices() {
   return (
     <div>
       <Space style={{ marginBottom: 12 }} wrap>
-        <LogicalDatabases service/>
+        <LogicalDatabases service selected={selectedKeys} />
         <Select
           allowClear
           placeholder="状态"

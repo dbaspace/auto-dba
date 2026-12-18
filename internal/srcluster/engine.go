@@ -638,6 +638,12 @@ func (e *Engine) runChange(changeID string) {
 		err := e.runCheckedStep(ctx, ch, cl, nodeByID, nodes, &step)
 		if err != nil {
 			step.Status = store.SrStepFailed
+			if strings.HasPrefix(step.StepKey, "start_follower_") && !e.Cfg.DryRun {
+				if n := nodeByID[step.NodeID]; n != nil {
+					n.Status = store.SrNodeFailed
+					_ = e.Store.UpdateSrNode(n)
+				}
+			}
 			step.LogText = appendStepLine(step.LogText, time.Now(), "失败: "+err.Error())
 			step.EndedAt = time.Now().Format(time.RFC3339)
 			_ = e.Store.UpdateSrChangeStep(&step)
@@ -1068,7 +1074,9 @@ func (e *Engine) stepAddFollower(ctx context.Context, cl *store.SrCluster, n *st
 		return err
 	}
 	step.LogText = q
-	return nil
+	// Already in the voting group. Distinguish from a draft that has not been added yet.
+	n.Status = "joining"
+	return e.Store.UpdateSrNode(n)
 }
 
 func (e *Engine) stepInitBE(ctx context.Context, cl *store.SrCluster, n *store.SrNode, step *store.SrChangeStep) error {

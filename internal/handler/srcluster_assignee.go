@@ -8,7 +8,7 @@ import (
 )
 
 func srScaling(action string) bool {
-	return action == "add_node" || action == "remove_node" || action == "restore_node"
+	return action == "repair_jdk" || action == "add_node" || action == "remove_node" || action == "restore_node"
 }
 
 type srReviewer struct {

@@ -433,12 +433,14 @@ func (h *SrClusterHandler) GetClusterLive(c *gin.Context) {
 // ProbeLayout POST /sr-cluster/probe-layout — 登记前自动发现 FE/BE software_base 与 BE storage_root_path（不写库）。
 func (h *SrClusterHandler) ProbeLayout(c *gin.Context) {
 	var req struct {
-		FeHost      string   `json:"fe_host"`
-		FePassword  string   `json:"fe_password"`
-		FeUser      string   `json:"fe_user"`
-		FeQueryPort int      `json:"fe_query_port"`
-		Hosts       []string `json:"hosts"`
-		Domain      string   `json:"domain"`
+		Single      bool           `json:"single"`
+		FeHost      string         `json:"fe_host"`
+		FePassword  string         `json:"fe_password"`
+		FeUser      string         `json:"fe_user"`
+		FeQueryPort int            `json:"fe_query_port"`
+		Nodes       []store.SrNode `json:"nodes"`
+		Hosts       []string       `json:"hosts"`
+		Domain      string         `json:"domain"`
 	}
 	if err := c.ShouldBindJSON(&req); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"message": err.Error()})
@@ -451,23 +453,39 @@ func (h *SrClusterHandler) ProbeLayout(c *gin.Context) {
 	}
 	user := strings.TrimSpace(req.FeUser)
 	pass := req.FePassword
-	if strings.TrimSpace(pass) == "" {
-		u, p, lerr := lookupRegisterInstanceCred(h.Store, h.Secret, c, req.Domain)
-		if lerr != nil {
-			c.JSON(http.StatusBadRequest, gin.H{"message": lerr.Error()})
-			return
+	res := &srcluster.LayoutProbeResult{}
+	if !req.Single {
+		var lookupErr error
+		if strings.TrimSpace(pass) == "" {
+			user, pass, lookupErr = lookupRegisterInstanceCred(h.Store, h.Secret, c, req.Domain)
 		}
-		user, pass = u, p
-	}
-	res, err := h.eng().ProbeLayout(c.Request.Context(), host, user, pass, req.FeQueryPort, req.Hosts)
-	if err != nil {
-		port := req.FeQueryPort
-		if port <= 0 {
-			port = 9030
+		if lookupErr != nil {
+			res.Warnings = append(res.Warnings, "FE 凭据不可用，使用 Agent 只读探测")
+		} else {
+			layout, x := h.eng().ProbeLayout(c.Request.Context(), host, user, pass, req.FeQueryPort, req.Hosts)
+			if layout != nil {
+				res = layout
+			}
+			if x != nil {
+				res.Warnings = append(res.Warnings, x.Error())
+			}
 		}
-		c.JSON(http.StatusBadRequest, gin.H{"message": fmt.Sprintf("无法探测布局 %s:%d（%v）", host, port, err)})
-		return
 	}
+	if req.FeQueryPort <= 0 {
+		req.FeQueryPort = 9030
+	}
+	for i := range req.Nodes {
+		n := &req.Nodes[i]
+		n.Component = "fe"
+		n.SystemdUnit = ""
+		n.HostInstanceID = ""
+		if n.AgentID != "" {
+			if ag, x := h.Store.GetSrAgentInTenant(n.AgentID, effectiveListTenantID(h.Store, c)); x != nil || ag == nil {
+				n.AgentID = ""
+			}
+		}
+	}
+	h.eng().EnrichLayout(c.Request.Context(), &store.SrCluster{FeQueryPort: req.FeQueryPort}, req.Nodes, res)
 	c.JSON(http.StatusOK, gin.H{"data": res})
 }
 
@@ -480,7 +498,8 @@ func (h *SrClusterHandler) ProbeClusterLayout(c *gin.Context) {
 	}
 	apply := c.Query("apply") == "1" || c.Query("apply") == "true"
 	var body struct {
-		Apply bool `json:"apply"`
+		Selected map[string]string `json:"selected"`
+		Apply    bool              `json:"apply"`
 	}
 	_ = c.ShouldBindJSON(&body)
 	if body.Apply {
@@ -516,13 +535,20 @@ func (h *SrClusterHandler) ProbeClusterLayout(c *gin.Context) {
 		}
 	}
 	res, err := h.eng().ProbeLayout(c.Request.Context(), host, user, pass, cl.FeQueryPort, feHosts)
-	if err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"message": err.Error()})
-		return
+	if res == nil {
+		res = &srcluster.LayoutProbeResult{}
 	}
+	if err != nil {
+		res.Warnings = append(res.Warnings, err.Error())
+	}
+	h.eng().EnrichLayout(c.Request.Context(), cl, nodes, res)
 	if apply {
-		if err := h.eng().ApplyLayoutProbe(cl, nodes, res, middleware.Username(c)); err != nil {
-			c.JSON(http.StatusInternalServerError, gin.H{"message": err.Error()})
+		if len(body.Selected) == 0 {
+			c.JSON(400, gin.H{"message": "请先预览并选择路径"})
+			return
+		}
+		if x := h.eng().ApplySelectedPaths(c.Request.Context(), cl, nodes, res, body.Selected, middleware.UserID(c)); x != nil {
+			c.JSON(409, gin.H{"message": x.Error()})
 			return
 		}
 		cl, _ = h.Store.GetSrCluster(cl.ID)
@@ -561,6 +587,14 @@ func (h *SrClusterHandler) ProbeFERoles(c *gin.Context) {
 		user, pass = u, p
 	}
 	roles, err := h.eng().ProbeFERoles(c.Request.Context(), host, user, pass, req.FeQueryPort)
+	for _, other := range req.Hosts {
+		if err == nil {
+			break
+		}
+		if other != host {
+			roles, err = h.eng().ProbeFERoles(c.Request.Context(), other, user, pass, req.FeQueryPort)
+		}
+	}
 	if err != nil {
 		port := req.FeQueryPort
 		if port <= 0 {
@@ -578,6 +612,7 @@ func (h *SrClusterHandler) CreateCluster(c *gin.Context) {
 		FePassword          string         `json:"fe_password"`
 		Nodes               []store.SrNode `json:"nodes"`
 		InitNow             bool           `json:"init_now"`
+		RestoreID           string         `json:"restore_id"`
 		RegisterExisting    bool           `json:"register_existing"`
 		SourceMonitorTask   string         `json:"source_monitor_task"`
 		SourceMonitorDomain string         `json:"source_monitor_domain"`
@@ -641,17 +676,19 @@ func (h *SrClusterHandler) CreateCluster(c *gin.Context) {
 			n.Status = store.SrNodeReady
 		}
 	}
-	if err := store.ValidateOddFE(feCount); err != nil {
+	if err := store.ValidateOddFE(feCount); !req.RegisterExisting && err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"message": err.Error()})
 		return
 	}
-	if primaryCount != 1 {
+	if primaryCount != 1 && !req.RegisterExisting {
 		c.JSON(http.StatusBadRequest, gin.H{"message": "须且仅能指定 1 个首 FE（bootstrap，启动不带 --helper）"})
 		return
 	}
 
 	who := middleware.Username(c)
 	cl := req.SrCluster
+	cl.ID = ""
+	stampTenantID(c, func(tid string) { cl.TenantID = tid })
 	cl.CreatedBy, cl.UpdatedBy = who, who
 	if strings.TrimSpace(primaryHost) != "" && strings.TrimSpace(cl.FeHost) == "" {
 		cl.FeHost = primaryHost
@@ -683,9 +720,27 @@ func (h *SrClusterHandler) CreateCluster(c *gin.Context) {
 		}
 		cl.FePasswordEnc = enc
 	}
+	if cl.FeHTTPPort <= 0 {
+		cl.FeHTTPPort = 8030
+	}
+	if cl.FeQueryPort <= 0 {
+		cl.FeQueryPort = 9030
+	}
+	if cl.FeEditPort <= 0 {
+		cl.FeEditPort = 9010
+	}
+	if cl.BeHeartbeatPort <= 0 {
+		cl.BeHeartbeatPort = 9050
+	}
+	if cl.FeUser == "" {
+		cl.FeUser = "root"
+	}
 	var warnings []string
+	var identity string
 	if req.RegisterExisting {
-		diffs, err := h.eng().ProbeAndAlignFERoles(c.Request.Context(), &cl, req.Nodes)
+		var diffs []string
+		var err error
+		identity, diffs, err = h.eng().AlignRegistration(c.Request.Context(), &cl, req.Nodes)
 		if err != nil {
 			port := cl.FeQueryPort
 			if port <= 0 {
@@ -697,6 +752,15 @@ func (h *SrClusterHandler) CreateCluster(c *gin.Context) {
 			return
 		}
 		warnings = append(warnings, diffs...)
+		filtered := req.Nodes[:0]
+		for _, n := range req.Nodes {
+			if n.Component == "fe" && n.Status == "detached" {
+				warnings = append(warnings, n.Host+" 未登记，实际无此成员")
+				continue
+			}
+			filtered = append(filtered, n)
+		}
+		req.Nodes = filtered
 	}
 	if req.RegisterExisting {
 		cl.Source = store.SrSourceRegister
@@ -713,10 +777,16 @@ func (h *SrClusterHandler) CreateCluster(c *gin.Context) {
 	} else {
 		cl.Source = store.SrSourceDeploy
 	}
-	stampTenantID(c, func(tid string) { cl.TenantID = tid })
-	if err := h.Store.CreateSrCluster(&cl); err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"message": err.Error()})
-		return
+	if req.RegisterExisting {
+		match, x := h.Store.SrArchiveMatch(&cl, identity)
+		if x != nil {
+			c.JSON(500, gin.H{"message": x.Error()})
+			return
+		}
+		if match != "" && req.RestoreID == "" {
+			c.JSON(409, gin.H{"restore_id": match, "message": "发现同环境、同 ClusterId 的已注销集群，可恢复历史并按当前成员重新登记"})
+			return
+		}
 	}
 	for i := range req.Nodes {
 		n := req.Nodes[i]
@@ -743,10 +813,17 @@ func (h *SrClusterHandler) CreateCluster(c *gin.Context) {
 			n.SoftwarePath = strings.TrimRight(strings.TrimSpace(n.SoftwarePath), "/")
 			n.DataRoot = strings.TrimRight(strings.TrimSpace(n.DataRoot), "/")
 		}
-		if err := h.Store.CreateSrNode(&n); err != nil {
-			c.JSON(http.StatusInternalServerError, gin.H{"message": "节点写入失败: " + err.Error()})
-			return
+		if n.Component == "fe" && n.SoftwarePath != "" && !strings.HasSuffix(n.SoftwarePath, "/fe") {
+			n.SoftwarePath += "/fe"
 		}
+		req.Nodes[i] = n
+	}
+	if err := h.Store.SaveSrRegistration(&cl, req.Nodes, identity, req.RestoreID); err != nil {
+		c.JSON(409, gin.H{"message": err.Error()})
+		return
+	}
+	if req.RestoreID != "" {
+		_ = h.Store.AppendTenantAudit(cl.TenantID, middleware.UserID(c), "sr.restore", cl.ID)
 	}
 	cl.FePasswordSet = cl.FePasswordEnc != ""
 	out := gin.H{"cluster": cl, "nodes": req.Nodes}
@@ -857,15 +934,24 @@ func (h *SrClusterHandler) DeleteCluster(c *gin.Context) {
 		c.JSON(http.StatusNotFound, gin.H{"message": "集群不存在"})
 		return
 	}
+	unlock, ok, x := h.Store.TryAdvisoryLock(c.Request.Context(), "sr-fe:"+exist.ID)
+	if x != nil || !ok {
+		c.JSON(409, gin.H{"message": "集群变更中"})
+		return
+	}
+	defer unlock()
 	if m, x := h.Store.ActiveSrMaintenance(c.Param("id")); x != nil || m != nil {
 		c.JSON(409, gin.H{"message": "请先结束 FE 维护"})
 		return
 	}
-	// 仅删平台登记（集群/节点/变更/配置）；不停 FE/BE、不删 Node Agent、不删资源配置实例
-	if err := h.Store.DeleteSrCluster(exist.ID); err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"message": err.Error()})
+	ctx, cancel := context.WithTimeout(c.Request.Context(), 6*time.Second)
+	defer cancel()
+	key := h.eng().RegistrationIdentity(ctx, exist)
+	if err := h.Store.ArchiveSrRegistration(exist, key, middleware.Username(c)); err != nil {
+		c.JSON(409, gin.H{"message": err.Error()})
 		return
 	}
+	_ = h.Store.AppendTenantAudit(exist.TenantID, middleware.UserID(c), "sr.archive", exist.ID)
 	c.JSON(http.StatusOK, gin.H{"ok": true, "message": "已注销登记（未影响远程服务与 Agent）"})
 }
 
@@ -2036,4 +2122,55 @@ func (h *SrClusterHandler) RepairFEUnit(c *gin.Context) {
 		return
 	}
 	c.JSON(200, gin.H{"message": msg})
+}
+
+func (h *SrClusterHandler) FEMembers(c *gin.Context) {
+	cl, err := h.Store.GetSrClusterInTenant(c.Param("id"), effectiveListTenantID(h.Store, c))
+	if err != nil || cl == nil {
+		c.JSON(404, gin.H{"message": "集群不存在"})
+		return
+	}
+	if c.Request.Method == "GET" {
+		p, x := h.eng().PreviewFEMembers(c.Request.Context(), cl)
+		if x != nil {
+			c.JSON(409, gin.H{"message": x.Error()})
+			return
+		}
+		c.JSON(200, gin.H{"data": p})
+		return
+	}
+	admin, x := h.Store.UserIsPlatformAdmin(middleware.UserID(c))
+	if x != nil || !admin {
+		c.JSON(403, gin.H{"message": "仅管理员可清理登记"})
+		return
+	}
+	var req struct {
+		Key    string
+		Target store.SrNode
+	}
+	if c.ShouldBindJSON(&req) != nil || req.Key == "" {
+		c.JSON(400, gin.H{"message": "请先预览差异"})
+		return
+	}
+	warnings, x := h.eng().CleanMissingFE(c.Request.Context(), cl, req.Target, req.Key, middleware.Username(c))
+	if x != nil {
+		c.JSON(409, gin.H{"message": x.Error()})
+		return
+	}
+	_ = h.Store.AppendTenantAudit(cl.TenantID, middleware.UserID(c), "sr.fe.detach", cl.ID+" "+req.Target.ID+" "+req.Target.Host)
+	c.JSON(200, gin.H{"warning": strings.Join(warnings, "；")})
+}
+func (h *SrClusterHandler) CheckFEJDK(c *gin.Context) {
+	cl, err := h.Store.GetSrClusterInTenant(c.Param("id"), effectiveListTenantID(h.Store, c))
+	n, x := h.Store.GetSrNode(c.Param("nodeId"))
+	if err != nil || x != nil || cl == nil || n == nil || n.ClusterID != cl.ID || n.Component != "fe" {
+		c.JSON(404, gin.H{"message": "FE 不存在"})
+		return
+	}
+	report, x := h.eng().CheckInstalledJDK(c.Request.Context(), cl, n)
+	if x != nil {
+		c.JSON(409, gin.H{"message": x.Error()})
+		return
+	}
+	c.JSON(200, gin.H{"data": report})
 }

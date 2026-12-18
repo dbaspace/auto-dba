@@ -4,6 +4,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"github.com/google/uuid"
+	"time"
 )
 
 type LogicalDatabase struct {
@@ -93,5 +94,65 @@ func (d *DB) SaveLogicalDatabase(l LogicalDatabase, action, actor string, strict
 		}
 		data, _ := json.Marshal([]any{l, strict})
 		return d.addDDLEvent(tx, DDLEvent{TenantID: l.Tenant, Kind: "logical_" + action, Actor: actor, TestID: l.ID, Reason: "维护逻辑库及服务关联", Source: string(data)})
+	})
+}
+
+// ActiveServiceTenantIDs mirrors the tenant grants used by the DDL service picker.
+func (d *DB) ActiveServiceTenantIDs(service string) (map[string]bool, error) {
+	rows, err := d.Query(`SELECT DISTINCT g.to_tenant_id FROM tbl_tenant_grants g
+ JOIN tbl_biz_services s ON s.id=g.resource_id AND s.tenant_id=g.from_tenant_id
+ WHERE s.id=? AND s.status=? AND s.tenant_id<>'' AND g.resource_type=?
+ AND COALESCE(g.to_user_id,'')='' AND COALESCE(g.to_tenant_id,'')<>''
+ AND (g.expires_at IS NULL OR g.expires_at='' OR g.expires_at>?)`, service, BizServiceActive, ResourceTypeBizService, time.Now().UTC().Format(time.RFC3339))
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := map[string]bool{}
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		out[id] = true
+	}
+	return out, rows.Err()
+}
+
+// Update only the selected service. Concurrent edits to any selected group
+// roll back the full request, including its audit events.
+type LogicalServiceEdit struct {
+	ID       string `json:"id"`
+	Revision int    `json:"revision"`
+	Linked   bool   `json:"linked"`
+}
+
+func (d *DB) EditLogicalService(tenant, service, actor string, edits []LogicalServiceEdit) error {
+	return d.withTx(func(tx *sql.Tx) error {
+		for _, edit := range edits {
+			res, err := d.txExec(tx, "UPDATE tbl_logical_databases SET revision=revision+1 WHERE id=? AND tenant_id=? AND revision=?", edit.ID, tenant, edit.Revision)
+			if err != nil {
+				return err
+			}
+			if n, _ := res.RowsAffected(); n != 1 {
+				return ErrChangeConflict
+			}
+			q := "DELETE FROM tbl_biz_service_databases WHERE logical_id=? AND service_id=?"
+			if edit.Linked {
+				q = "INSERT INTO tbl_biz_service_databases(logical_id,service_id) VALUES(?,?)"
+			}
+			res, err = d.txExec(tx, q, edit.ID, service)
+			if err != nil {
+				return err
+			}
+			if n, _ := res.RowsAffected(); n != 1 {
+				return ErrChangeConflict
+			}
+			data, _ := json.Marshal(edit)
+			if err = d.addDDLEvent(tx, DDLEvent{TenantID: tenant, Kind: "logical_service", Actor: actor, TestID: edit.ID, Value: service, Reason: "维护服务关联库", Source: string(data)}); err != nil {
+				return err
+			}
+		}
+		return nil
 	})
 }

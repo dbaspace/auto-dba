@@ -596,8 +596,8 @@ ALTER SYSTEM DROP FOLLOWER "host:9010";
 [StarRocks 官方扩缩容文档](https://docs.starrocks.io/docs/administration/management/Scale_up_down/) 要求投票 FE 为奇数。平台将双投票成员视作高可用降级。两者必须同时在线，任意一个投票成员故障都可能导致服务不可用。Observer 无法补充投票数。
 
 1. 选择要下线的 Follower，摘除目标业务流量，填写原因，选择审批人，确认风险并输入集群名。普通下线接口不开放此例外。
-2. 平台自动读取 `SHOW PROC '/frontends'`。执行时三台投票 FE 的运行版本须明确且一致。安装包版本如 `3.2.10` 与运行版本如 `3.2.10-f61f51a` 无需逐字相等，无需另行登记演练记录。日志位置差异不阻止专项下线。
-3. 审批后自动复检，要求三个投票成员在线、剩余两票满足多数派、目标非首 FE 和平台入口、目标 Agent 正常且无冲突。集群锁内再次核对审批目标、运行版本和保留成员。
+2. 平台读取 `SHOW PROC '/frontends'`。目标 Follower 启动失败时允许 Join、Alive 为 false，Version 为空。运行版本和日志进度用于诊断，不要求三台日志追平或补录演练记录。
+3. 审批后在集群锁内复核目标、成员身份和保留两票。要求唯一在线 Leader、两名保留成员在线，目标不能是首 FE 或平台入口。目标服务无法确认停止时，工单提示人工核实。
 4. 只移除指定 Follower。确认目标已移出、保留两票均在线，才停止目标服务并同步登记。若停机失败，从原专项工单重新审批续跑，已成功的 DROP 不重复执行。
 5. 降级时禁止继续减少、停机、维护或重启投票 FE，禁止集群滚动升级。可启动离线成员，恢复多数派后从「扩容 FE」加入 Follower 并确认三个投票成员在线。修改配置时不要勾选重启投票成员。
 
@@ -879,17 +879,21 @@ update-alternatives --set javac /home/jdk-21.0.4/bin/javac
 | 入口 | 场景 | 结果 |
 |------|------|------|
 | **新建集群** | 从零装包 | `draft` → 可选提交 `cluster_init` → `ready` |
-| **登记已有集群** | 现场已在跑 | `register_existing=true`，`source=register`，集群与节点直接 `ready`，**不**提交 init |
+| **登记已有集群** | 现场已有集群 | `register_existing=true`，集群进入 `ready`，FE 按实际在线情况登记，不提交初始化 |
 
 登记数据来源：
 
-1. **手工**填写 FE/BE host、版本、路径；FE 密码优先从「配置中心 · FE 管理」按主机匹配（`POST /feadmin/resolve-credential`），亦可留空由服务端回退。登记时 **Node Agent 可暂空**，运维前再到 Node Agent Tab 补绑。登记前可 `POST /sr-cluster/probe-fe-roles` 探测实时角色，并可 `POST /sr-cluster/probe-layout` 自动发现 FE/BE `software_base` 与 BE `storage_root_path`（FE：`ADMIN SHOW FRONTEND CONFIG` 的 `internal_log_dir`；BE：`:HttpPort/varz`）。  
+1. 手工填写 FE/BE 主机、版本和路径。FE 密码可从 FE 管理匹配，Node Agent 可稍后绑定。通过「探测 FE 角色与目录」获取各节点信息。FE 软件目录由目标 Agent 核验，不能用 meta_dir 或 sys_log_dir 推算安装目录。BE 保留原有 varz 探测。
 2. **从监控目标导入**（推荐）：`GET /monitor-targets/preview?kind=starrocks-fe|starrocks-be`，预填 host / 环境 / version；导入后尝试自动填 FE 管理密码；Agent 有匹配则自动选中，无匹配可暂空。可点「探测 FE 角色与目录」对齐 LEADER/FOLLOWER 并回填路径。  
 3. **批量下发 Node Agent**：工作台「Node Agent」→ SSH 下发 → 选「从监控目标」，勾选任务下 FE/BE 主机（须已在实例管理登记为 host），`POST /sr-cluster/agents/deploy-batch` 批量下发。
 
-登记后维护：添加节点 / 加入 / 重启 / 下线 / 升级；`ready` 集群不再显示「集群初始化」。节点状态以 `SHOW PROC` **Alive** 为准。详情可「重新探测目录」（`POST .../probe-layout` + apply）修正路径。
+登记后可通过「重新探测目录」查看各节点差异，选择要更新的节点再确认。未核实的默认路径不代表现场安装位置。FE 的软件根目录填包含 fe 子目录的路径。
 
-**注销登记**：`DELETE /sr-cluster/clusters/:id` 仅删平台集群/节点/变更/配置草稿，**不停**远程 FE/BE、**不删** Node Agent 与资源配置实例；之后可再「登记已有」纳管。
+**注销登记**  先处理未结束的工单和变更。注销只归档平台记录，保留历史，不停远程服务。重新登记时可通过同租户、同环境和相同 ClusterId 匹配归档，确认后按当前成员恢复。旧版已物理删除的数据无法通过此功能找回。
+
+**人工移除后的处理**  在详情中点击「同步成员」，核对已脱离的 FE，确认「清理记录」。平台重新核实后只归档对应节点并同步监控，不下发 DROP 或启停命令。已有集群允许登记两个投票成员，页面提示无额外容错。新建仍校验奇数。
+
+**发布与 JDK 核对**  升级目标 Node Agent 以支持 `/v1/sr/fe/inspect`，配套发布服务端及前端。核对 systemd 启动路径、运行进程和实际 Java 主版本。3.2.10 的默认范围为 11–11，已有版本目录需自行确认上下限，11+ 仍允许 21。修改目录不会替换运行中的 Java。「修复 JDK」按工单审批切换目标主机默认 java 和 javac，可能影响同机应用，不重启 FE。
 
 **登记时的 FE 校验**：
 - 保存前先连接 FE，执行 `SHOW PROC '/frontends'`（只读）。表单填了 FE 密码就用表单的；留空则用资源配置中按主机匹配到的 StarRocks 实例的账号密码。

@@ -12,12 +12,14 @@ import (
 
 // procVersionRow SHOW PROC '/frontends' 或 '/backends' 中一行的主机、版本、角色（仅 FE）与存活状态。
 type procVersionRow struct {
-	Join     string
-	EditPort string
-	Host     string
-	Version  string
-	Role     string
-	Alive    string
+	ClusterID  string
+	MemberName string
+	Join       string
+	EditPort   string
+	Host       string
+	Version    string
+	Role       string
+	Alive      string
 	// HTTPPort BE 的 HttpPort（探测 /varz）；FE 也可能有，缺省 0
 	HTTPPort int
 	// 以下 FE 为 StartTime，BE 为 LastStartTime；LastHeartbeat 两边都有
@@ -158,7 +160,7 @@ func queryProcRowsDB(ctx context.Context, db *sql.DB, path string, requireVersio
 			role = "LEADER"
 		}
 		out = append(out, procVersionRow{
-			Join:     cell(col("join")),
+			ClusterID: cell(col("clusterid")), MemberName: cell(nameIdx), Join: cell(col("join")),
 			EditPort: cell(col("editlogport")),
 			Host:     host,
 			Version:  cell(verIdx),
@@ -185,6 +187,7 @@ func queryProcRowsDB(ctx context.Context, db *sql.DB, path string, requireVersio
 
 // NodeLive 节点在 StarRocks 中的实时状态；Role 仅 FE 有值（LEADER/FOLLOWER/OBSERVER）。
 type NodeLive struct {
+	Join    string `json:"join,omitempty"`
 	Role    string `json:"role,omitempty"`
 	Alive   string `json:"alive,omitempty"`
 	Version string `json:"version,omitempty"`
@@ -216,6 +219,7 @@ func mapNodeLive(nodes []store.SrNode, fe, be []procVersionRow) map[string]NodeL
 				live := NodeLive{Alive: r.Alive, Version: r.Version}
 				if n.Component == "fe" {
 					live.Role = r.Role
+					live.Join = r.Join
 					live.ReplayedJournalID = r.ReplayedJournalID
 					live.LastHeartbeat = r.LastHeartbeat
 					live.StartTime = r.StartTime

@@ -15,6 +15,7 @@ import (
 
 // LayoutProbeResult 登记/重探时自动发现的 FE/BE 软件根与 BE 数据目录。
 type LayoutProbeResult struct {
+	BEHosts        []string `json:"be_hosts,omitempty"`
 	FeSoftwareBase string   `json:"fe_software_base,omitempty"`
 	BeSoftwareBase string   `json:"be_software_base,omitempty"`
 	BeDataRoot     string   `json:"be_data_root,omitempty"` // 完整 storage_root_path
@@ -34,6 +35,8 @@ type LayoutProbeResult struct {
 
 // LayoutFENode 单台 FE 从本机 9030 读到的安装根。
 type LayoutFENode struct {
+	Source        string `json:"source"`
+	Verified      bool   `json:"verified"`
 	Host          string `json:"host,omitempty"`
 	QueryPort     int    `json:"query_port,omitempty"`
 	SoftwareBase  string `json:"software_base,omitempty"`
@@ -163,59 +166,6 @@ func inferRoleSoftwareBase(p, role string) (base string, anchored bool) {
 	return p, false
 }
 
-// chooseFeSoftwareBase 以 meta 推断为安装根。日志目录只在 meta 为空时补位。
-// 同深度且末段都是 dorisdb_base 时，有一条等于全局默认则采用默认。
-// 两条都不是默认、又没有 fe 目录锚点时返回 uncertain，调用方不要写入节点。
-func chooseFeSoftwareBase(fromMeta, fromLog string, metaAnchored, logAnchored bool) (chosen string, uncertain bool) {
-	fromMeta = strings.TrimRight(strings.TrimSpace(fromMeta), "/")
-	fromLog = strings.TrimRight(strings.TrimSpace(fromLog), "/")
-	if fromMeta == "" && fromLog == "" {
-		return "", false
-	}
-	if metaAnchored && fromMeta != "" && logAnchored && fromLog != "" && fromMeta != fromLog {
-		if p := preferDefaultDorisSibling(fromMeta, fromLog); p != "" {
-			return p, false
-		}
-		return fromMeta, false
-	}
-	if metaAnchored && fromMeta != "" {
-		return fromMeta, false
-	}
-	if logAnchored && fromLog != "" {
-		return fromLog, false
-	}
-	if fromMeta != "" && fromLog != "" && fromMeta != fromLog {
-		if p := preferDefaultDorisSibling(fromMeta, fromLog); p != "" {
-			return p, false
-		}
-		return "", true
-	}
-	if fromMeta != "" {
-		return fromMeta, false
-	}
-	return fromLog, false
-}
-
-// preferDefaultDorisSibling 两条都是同深度的 …/dorisdb_base 时，返回其中等于全局默认的那条。
-func preferDefaultDorisSibling(a, b string) string {
-	a = strings.TrimRight(strings.TrimSpace(a), "/")
-	b = strings.TrimRight(strings.TrimSpace(b), "/")
-	if a == "" || b == "" || a == b {
-		return ""
-	}
-	if softwareBasePathDepth(a) != softwareBasePathDepth(b) {
-		return ""
-	}
-	if lastPathSegment(a) != "dorisdb_base" || lastPathSegment(b) != "dorisdb_base" {
-		return ""
-	}
-	def := strings.TrimRight(store.DefaultSrSoftwareBase, "/")
-	if a == def || b == def {
-		return def
-	}
-	return ""
-}
-
 // ParseBEVarz 解析 BE /varz 文本，取出 sys_minidump_dir 与 storage_root_path。
 func ParseBEVarz(body string) (minidump, storage string) {
 	if m := reVarzMinidump.FindStringSubmatch(body); len(m) == 2 {
@@ -242,34 +192,14 @@ func isTruncatedDefaultPrefix(p string) bool {
 	return strings.HasPrefix(def, p)
 }
 
-// feSoftwareFromDirs 由一台 FE 的 meta_dir、sys_log_dir 得到安装根。
-// 截断或无法确定时 base 为空，warn 说明原因，调用方不要写入节点。
-func feSoftwareFromDirs(metaDir, logDir string) (base, warn string) {
-	metaDir = strings.TrimSpace(metaDir)
-	logDir = strings.TrimSpace(logDir)
-	fromLog, logAnchored := inferRoleSoftwareBase(logDir, "fe")
-	fromMeta, metaAnchored := inferRoleSoftwareBase(metaDir, "fe")
-	chosen, uncertain := chooseFeSoftwareBase(fromMeta, fromLog, metaAnchored, logAnchored)
-	chosen = strings.TrimRight(strings.TrimSpace(chosen), "/")
-	if uncertain || chosen == "" {
-		if metaDir == "" && logDir == "" {
-			return "", ""
-		}
-		return "", fmt.Sprintf(
-			"FE 软件安装根无法确定（meta_dir=%s，sys_log_dir=%s），未写入软件目录，避免升级替换错目录",
-			displayPath(metaDir), displayPath(logDir))
+// The metadata volume alone can never establish a software path.
+func feSoftwareFromDirs(metaDir, logDir string) (string, string) {
+	fromLog, ok := inferRoleSoftwareBase(logDir, "fe")
+	fromMeta, mok := inferRoleSoftwareBase(metaDir, "fe")
+	if !ok || fromLog == "" || fromLog == "/" || isTruncatedDefaultPrefix(fromLog) || mok && fromMeta != fromLog {
+		return "", fmt.Sprintf("目录未确认，meta_dir=%s，sys_log_dir=%s", displayPath(metaDir), displayPath(logDir))
 	}
-	if isTruncatedDefaultPrefix(chosen) {
-		return "", fmt.Sprintf(
-			"FE 软件目录 %s 是全局默认 %s 的截断，未写入（meta_dir=%s，sys_log_dir=%s）",
-			chosen, strings.TrimRight(store.DefaultSrSoftwareBase, "/"), displayPath(metaDir), displayPath(logDir))
-	}
-	if fromLog != "" && fromMeta != "" && strings.TrimRight(fromLog, "/") != strings.TrimRight(fromMeta, "/") {
-		return chosen, fmt.Sprintf(
-			"FE sys_log_dir 与 meta_dir 推断不一致：%s vs %s，软件目录采用 %s",
-			strings.TrimRight(fromLog, "/"), strings.TrimRight(fromMeta, "/"), displayPath(chosen))
-	}
-	return chosen, ""
+	return fromLog, ""
 }
 
 func normalizeFEHosts(primary string, hosts []string) []string {
@@ -486,6 +416,9 @@ func (e *Engine) ProbeLayout(ctx context.Context, feHost, user, pass string, que
 	failed := false
 	for i := range beRows {
 		r := &beRows[i]
+		if r.Host != "" {
+			out.BEHosts = append(out.BEHosts, r.Host)
+		}
 		if strings.TrimSpace(r.Host) == "" {
 			continue
 		}
@@ -502,13 +435,6 @@ func (e *Engine) ProbeLayout(ctx context.Context, feHost, user, pass string, que
 		out.BENodes = append(out.BENodes, layoutBENodeFromVarz(r.Host, port, body))
 	}
 	assignBEProbeSummary(out, failed)
-	if !isTruncatedDefaultPrefix(out.FeSoftwareBase) {
-		if aligned, did := alignFeSoftwareBaseWithBE(out.FeSoftwareBase, out.BeSoftwareBase); did && !isTruncatedDefaultPrefix(aligned) {
-			out.Warnings = append(out.Warnings, fmt.Sprintf(
-				"FE 探测过浅（%s），已与 BE 对齐为 %s", out.FeSoftwareBase, aligned))
-			out.FeSoftwareBase = aligned
-		}
-	}
 	return out, nil
 }
 
@@ -784,7 +710,7 @@ func (e *Engine) ApplyLayoutProbe(cl *store.SrCluster, nodes []store.SrNode, res
 		switch strings.ToLower(n.Component) {
 		case "fe":
 			fn := findLayoutFE(res.FENodes, n.Host)
-			if fn == nil || fn.ClearSoftware || isTruncatedDefaultPrefix(fn.SoftwareBase) {
+			if fn == nil || !fn.Verified || fn.ClearSoftware || isTruncatedDefaultPrefix(fn.SoftwareBase) {
 				break
 			}
 			if s := strings.TrimRight(strings.TrimSpace(fn.SoftwareBase), "/"); s != "" {

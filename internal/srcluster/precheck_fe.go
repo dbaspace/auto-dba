@@ -299,7 +299,23 @@ func (e *Engine) checkFE(ctx context.Context, cl *store.SrCluster, n *store.SrNo
 			return p, err
 		}
 	}
-	if action == store.SrMaintenanceEnter || action == "remove_node" {
+	if p.TwoVoter != nil {
+		// Membership removal must also work for an unreachable or uninstalled target.
+		if n.AgentID != "" {
+			if err = check(e.checkMaintenanceAgent(n)); err != nil {
+				return p, err
+			}
+		}
+		if n.SystemdUnit == "" || n.AgentID == "" {
+			p.Warnings = append(p.Warnings, "目标主机服务状态需人工确认")
+		}
+		if t, _ := feTarget(rows, &copyNode); t != nil && !procTruthy(t.Alive) {
+			p.Warnings = append(p.Warnings, "目标 Follower 离线，运行版本可缺失")
+		}
+		if strings.HasPrefix(p.TwoVoter.Version, "保留节点") {
+			p.Warnings = append(p.Warnings, p.TwoVoter.Version)
+		}
+	} else if action == store.SrMaintenanceEnter || action == "remove_node" {
 		if n.SystemdUnit == "" {
 			if err = check(fmt.Errorf("FE 未配置 systemd_unit")); err != nil {
 				return p, err

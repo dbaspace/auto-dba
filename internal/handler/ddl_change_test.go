@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http/httptest"
 	"os"
+	"slices"
 	"strings"
 	"testing"
 
@@ -68,6 +69,53 @@ func TestDDLChangePostgres(t *testing.T) {
 	service, unbound := makeService("primary"), makeService("other")
 	logical := store.LogicalDatabase{Tenant: ten.ID, Name: "orders", Engine: "mysql", Members: []string{a.ID, b.ID}, Services: []string{service}}
 	must(db.SaveLogicalDatabase(logical, "save", "u", false))
+	admin, err := db.GetUserByUsername("admin")
+	must(err)
+	if admin == nil {
+		t.Fatal("missing admin fixture")
+	}
+	callLogical := func(uid string, impersonate bool, query, body string, want int) string {
+		t.Helper()
+		w := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(w)
+		method := "GET"
+		if body != "" {
+			method = "POST"
+		}
+		c.Request = httptest.NewRequest(method, "/tickets/logical-databases?"+query, strings.NewReader(body))
+		c.Set(middleware.CtxUserID, uid)
+		c.Set(middleware.CtxUsername, "admin")
+		c.Set(middleware.CtxRole, "user")
+		c.Set(middleware.CtxTenantID, ten.ID)
+		c.Set(middleware.CtxImpersonate, impersonate)
+		h.LogicalDatabases(c)
+		if w.Code != want {
+			t.Fatalf("logical %s %s: %d %s", method, query, w.Code, w.Body.String())
+		}
+		return w.Body.String()
+	}
+	got := callLogical(admin.ID, true, "service="+service, "", 200)
+	if !strings.Contains(got, `"write":true`) || !strings.Contains(got, `"global":false`) || !strings.Contains(got, a.ID) {
+		t.Fatal(got)
+	}
+	callLogical(admin.ID, true, "tenant="+provider.ID, "", 403)
+	callLogical(admin.ID, true, "", `{"action":"policy","tenant":"`+provider.ID+`"}`, 403)
+	callLogical(admin.ID, true, "service=unknown", "", 400)
+	callLogical(uuid.NewString(), true, "access=1", "", 403)
+	callLogical(admin.ID, false, "tenant="+provider.ID, "", 200)
+	groups, err := db.LogicalDatabases(ten.ID)
+	must(err)
+	for _, link := range []bool{true, false} {
+		change, err := json.Marshal(gin.H{"tenant": ten.ID, "action": "service", "edits": []store.LogicalServiceEdit{{ID: groups[0].ID, Revision: groups[0].Revision, Linked: link}}})
+		must(err)
+		callLogical(admin.ID, true, "service="+unbound, string(change), 200)
+		callLogical(admin.ID, true, "service="+unbound, string(change), 409)
+		groups, err = db.LogicalDatabases(ten.ID)
+		must(err)
+		if slices.Contains(groups[0].Services, unbound) != link || !slices.Contains(groups[0].Services, service) {
+			t.Fatal(groups)
+		}
+	}
 	bindings, _, err := h.ddlBindings(ten.ID, ticketSubmitReq{InstanceID: a.InstanceID, DBName: a.DBName})
 	must(err)
 	if !boundServices(service, bindings) || boundServices(service+","+unbound, bindings) {

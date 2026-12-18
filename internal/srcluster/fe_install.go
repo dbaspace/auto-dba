@@ -61,6 +61,9 @@ func (e *Engine) RepairFEUnit(ctx context.Context, cl *store.SrCluster, n *store
 	if err = e.checkMaintenanceAgent(n); err != nil {
 		return "", err
 	}
+	if err = e.verifyHome(ctx, cl, n); err != nil {
+		return "", err
+	}
 	return e.feService(ctx, cl, n, "repair", "", "repair")
 }
 
@@ -72,6 +75,15 @@ func (e *Engine) FEJDKPlan(ctx context.Context, cl *store.SrCluster, n *store.Sr
 	if _, err := e.feService(ctx, cl, n, "check", "", "check"); err != nil {
 		return jdkDecision{}, 0, 0, err
 	}
+	if cl.ReleaseID == "" {
+		rel, x := e.Store.GetSrReleaseByVersion(cl.Version)
+		if x != nil || rel == nil {
+			return jdkDecision{}, 0, 0, fmt.Errorf("无法读取集群绑定的版本目录")
+		}
+	}
+	return e.javaPlan(ctx, cl, n)
+}
+func (e *Engine) javaPlan(ctx context.Context, cl *store.SrCluster, n *store.SrNode) (jdkDecision, int, int, error) {
 	rel, err := e.Store.GetSrRelease(cl.ReleaseID)
 	if err != nil {
 		return jdkDecision{}, 0, 0, err
@@ -83,7 +95,10 @@ func (e *Engine) FEJDKPlan(ctx context.Context, cl *store.SrCluster, n *store.Sr
 		}
 	}
 	if rel == nil {
-		return jdkDecision{}, 0, 0, fmt.Errorf("无法读取集群绑定的版本目录")
+		if cl.ReleaseID != "" || cl.Version == "" {
+			return jdkDecision{}, 0, 0, fmt.Errorf("无法读取集群绑定的版本目录")
+		}
+		rel = &store.SrRelease{Version: cl.Version}
 	}
 	min, max := releaseJDKRange(rel)
 	auth, err := e.agentAuth(n.AgentID)
@@ -272,6 +287,18 @@ func (e *Engine) startManagedFE(ctx context.Context, cl *store.SrCluster, n *sto
 	}
 	if _, err = e.feService(ctx, cl, n, "verify", "", s.ChangeID); err != nil {
 		return err
+	}
+	if action == "active" {
+		d, lo, hi, x := e.javaPlan(ctx, cl, n)
+		if x != nil {
+			return x
+		}
+		if d.Status != jdkOK {
+			return fmt.Errorf("%s", d.Message)
+		}
+		if x = e.validateRuntime(ctx, cl, n, lo, hi); x != nil {
+			return x
+		}
 	}
 	if _, err = e.Agent.SystemdCtrl(ctx, auth, SystemdCtrlReq{Action: "enable", Unit: unit, ChangeID: s.ChangeID, StepID: s.ID}); err != nil {
 		return err

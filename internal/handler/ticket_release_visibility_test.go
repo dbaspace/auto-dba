@@ -120,7 +120,26 @@ func TestBoardAudience(t *testing.T) {
 	if r = get(uid, "stranger", "member", "view=all"); len(r.Data) != 0 {
 		t.Fatal(r)
 	}
+	checkLogical := func(id, name string, read, write int) {
+		t.Helper()
+		for method, want := range map[string]int{"GET": read, "POST": write} {
+			w := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(w)
+			c.Set(middleware.CtxTenantID, a.ID)
+			c.Set(middleware.CtxUsername, name)
+			c.Set(middleware.CtxUserID, id)
+			c.Request = httptest.NewRequest(method, "/?tenant="+b.ID, nil)
+			h.LogicalDatabases(c)
+			if w.Code != want {
+				t.Fatalf("logical %s: got %d want %d", method, w.Code, want)
+			}
+		}
+	}
+	checkLogical(uid, user, 403, 403)
 	check := func(id, name, role string, restricted bool) {
+		if id == uid {
+			checkLogical(id, name, 200, 403)
+		}
 		r := get(id, name, role, "tenant="+b.ID)
 		if !r.Global || r.View != "all" || len(r.Data) != 1 || r.Data[0].TestTicketID != other.ID || r.Data[0].Writable || r.Data[0].CanCreate || r.Data[0].Restricted != restricted || restricted && r.Data[0].SQLSnippet != "" {
 			t.Fatal(r)

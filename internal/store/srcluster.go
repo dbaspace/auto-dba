@@ -388,6 +388,9 @@ func (d *DB) ensureSrClusterTables() error {
 			return err
 		}
 	}
+	if _, err := d.Exec("ALTER TABLE tbl_sr_clusters ADD COLUMN IF NOT EXISTS sr_identity TEXT NOT NULL DEFAULT ''"); err != nil {
+		return err
+	}
 	_, _ = d.Exec(`ALTER TABLE tbl_sr_clusters ADD COLUMN IF NOT EXISTS release_id TEXT NOT NULL DEFAULT ''`)
 	_, _ = d.Exec(`ALTER TABLE tbl_sr_clusters ADD COLUMN IF NOT EXISTS be_software_base TEXT NOT NULL DEFAULT ''`)
 	_, _ = d.Exec(`ALTER TABLE tbl_sr_clusters ADD COLUMN IF NOT EXISTS source TEXT NOT NULL DEFAULT ''`)
@@ -629,6 +632,22 @@ func (d *DB) ListSrAgentDeploys(hostInstanceID string, limit int) ([]SrAgentDepl
 // --- Clusters ---
 
 func (d *DB) CreateSrCluster(c *SrCluster) error {
+	tx, err := d.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	tenant := c.TenantID
+	if err = d.insertSrCluster(tx, c, tenant); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+func (d *DB) insertSrCluster(tx *sql.Tx, c *SrCluster, tenant string) error {
+	if tenant == "" {
+		return fmt.Errorf("tenant_id 必填")
+	}
+
 	if c.ID == "" {
 		c.ID = uuid.NewString()
 	}
@@ -658,26 +677,29 @@ func (d *DB) CreateSrCluster(c *SrCluster) error {
 	}
 	now := nowSR()
 	c.CreatedAt, c.UpdatedAt = now, now
-	_, err := d.Exec(`INSERT INTO tbl_sr_clusters
+	_, err := d.txExec(tx, `INSERT INTO tbl_sr_clusters
 		(id,name,environment,version,release_id,software_base,be_software_base,data_root,fe_http_port,fe_edit_port,fe_query_port,be_heartbeat_port,
-		 fe_host,fe_user,fe_password_enc,source,status,remark,created_by,updated_by,created_at,updated_at)
-		VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		 fe_host,fe_user,fe_password_enc,source,status,remark,created_by,updated_by,created_at,updated_at,tenant_id)
+		VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 		c.ID, c.Name, c.Environment, c.Version, c.ReleaseID, c.SoftwareBase, c.BeSoftwareBase, c.DataRoot,
 		c.FeHTTPPort, c.FeEditPort, c.FeQueryPort, c.BeHeartbeatPort,
 		c.FeHost, c.FeUser, c.FePasswordEnc, c.Source, c.Status, c.Remark,
-		c.CreatedBy, c.UpdatedBy, c.CreatedAt, c.UpdatedAt)
+		c.CreatedBy, c.UpdatedBy, c.CreatedAt, c.UpdatedAt, tenant)
 	if err != nil {
 		return err
 	}
-	return d.AssignTenantID("tbl_sr_clusters", c.ID, c.TenantID)
+	return nil
 }
 
 func (d *DB) UpdateSrCluster(c *SrCluster) error {
+	return updateSrCluster(c, func(q string, args ...any) (sql.Result, error) { return d.Exec(q+" AND status<>'archived'", args...) })
+}
+func updateSrCluster(c *SrCluster, exec func(string, ...any) (sql.Result, error)) error {
 	c.UpdatedAt = nowSR()
 	if c.Source != SrSourceRegister && c.Source != SrSourceDeploy {
 		c.Source = SrSourceDeploy
 	}
-	_, err := d.Exec(`UPDATE tbl_sr_clusters SET name=?, environment=?, version=?, release_id=?, software_base=?, be_software_base=?, data_root=?,
+	_, err := exec(`UPDATE tbl_sr_clusters SET name=?, environment=?, version=?, release_id=?, software_base=?, be_software_base=?, data_root=?,
 		fe_http_port=?, fe_edit_port=?, fe_query_port=?, be_heartbeat_port=?, fe_host=?, fe_user=?, fe_password_enc=?,
 		source=?, status=?, remark=?, updated_by=?, updated_at=? WHERE id=?`,
 		c.Name, c.Environment, c.Version, c.ReleaseID, c.SoftwareBase, c.BeSoftwareBase, c.DataRoot,
@@ -739,7 +761,7 @@ func scanSrCluster(sc interface{ Scan(dest ...any) error }) (*SrCluster, error) 
 }
 
 func (d *DB) GetSrCluster(id string) (*SrCluster, error) {
-	row := d.QueryRow(`SELECT `+srClusterSelectCols+` FROM tbl_sr_clusters WHERE id=?`, id)
+	row := d.QueryRow(`SELECT `+srClusterSelectCols+` FROM tbl_sr_clusters WHERE status<>'archived' AND id=?`, id)
 	c, err := scanSrCluster(row)
 	if err == sql.ErrNoRows {
 		return nil, nil
@@ -752,7 +774,7 @@ func (d *DB) ListSrClusters(env string) ([]SrCluster, error) {
 }
 
 func (d *DB) ListSrClustersInTenant(tenantID, env string) ([]SrCluster, error) {
-	q := `SELECT ` + srClusterSelectCols + ` FROM tbl_sr_clusters WHERE 1=1`
+	q := `SELECT ` + srClusterSelectCols + ` FROM tbl_sr_clusters WHERE status<>'archived'`
 	args := []any{}
 	if tid := strings.TrimSpace(tenantID); tid != "" {
 		q += ` AND COALESCE(tenant_id,'')=?`
@@ -782,6 +804,25 @@ func (d *DB) ListSrClustersInTenant(tenantID, env string) ([]SrCluster, error) {
 // --- Nodes ---
 
 func (d *DB) CreateSrNode(n *SrNode) error {
+	tx, err := d.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	var tenant string
+	if err = tx.QueryRow(d.rewrite("SELECT tenant_id FROM tbl_sr_clusters WHERE id=? AND status<>'archived' FOR UPDATE"), n.ClusterID).Scan(&tenant); err != nil {
+		return err
+	}
+	if err = d.insertSrNode(tx, n, tenant); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+func (d *DB) insertSrNode(tx *sql.Tx, n *SrNode, tenant string) error {
+	if tenant == "" {
+		return fmt.Errorf("tenant_id 必填")
+	}
+
 	if n.ID == "" {
 		n.ID = uuid.NewString()
 	}
@@ -794,25 +835,28 @@ func (d *DB) CreateSrNode(n *SrNode) error {
 	if n.IsPrimaryFE {
 		prim = 1
 	}
-	_, err := d.Exec(`INSERT INTO tbl_sr_nodes
+	_, err := d.txExec(tx, `INSERT INTO tbl_sr_nodes
 		(id,cluster_id,component,fe_role,host,http_port,edit_port,heartbeat_port,software_path,data_root,systemd_unit,
-		 host_instance_id,agent_id,is_primary_fe,status,remark,created_at,updated_at)
-		VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		 host_instance_id,agent_id,is_primary_fe,status,remark,created_at,updated_at,tenant_id)
+		VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 		n.ID, n.ClusterID, n.Component, n.FeRole, n.Host, n.HTTPPort, n.EditPort, n.HeartbeatPort,
-		n.SoftwarePath, n.DataRoot, n.SystemdUnit, n.HostInstanceID, n.AgentID, prim, n.Status, n.Remark, n.CreatedAt, n.UpdatedAt)
+		n.SoftwarePath, n.DataRoot, n.SystemdUnit, n.HostInstanceID, n.AgentID, prim, n.Status, n.Remark, n.CreatedAt, n.UpdatedAt, tenant)
 	if err != nil {
 		return err
 	}
-	return d.inheritTenantFromParent("tbl_sr_nodes", n.ID, "tbl_sr_clusters", n.ClusterID)
+	return nil
 }
 
 func (d *DB) UpdateSrNode(n *SrNode) error {
+	return updateSrNode(n, func(q string, args ...any) (sql.Result, error) { return d.Exec(q+" AND status<>'archived'", args...) })
+}
+func updateSrNode(n *SrNode, exec func(string, ...any) (sql.Result, error)) error {
 	n.UpdatedAt = nowSR()
 	prim := 0
 	if n.IsPrimaryFE {
 		prim = 1
 	}
-	_, err := d.Exec(`UPDATE tbl_sr_nodes SET component=?, fe_role=?, host=?, http_port=?, edit_port=?, heartbeat_port=?,
+	_, err := exec(`UPDATE tbl_sr_nodes SET component=?, fe_role=?, host=?, http_port=?, edit_port=?, heartbeat_port=?,
 		software_path=?, data_root=?, systemd_unit=?, host_instance_id=?, agent_id=?, is_primary_fe=?, status=?, remark=?, updated_at=? WHERE id=?`,
 		n.Component, n.FeRole, n.Host, n.HTTPPort, n.EditPort, n.HeartbeatPort,
 		n.SoftwarePath, n.DataRoot, n.SystemdUnit, n.HostInstanceID, n.AgentID, prim, n.Status, n.Remark, n.UpdatedAt, n.ID)
@@ -839,7 +883,7 @@ func scanSrNode(sc interface{ Scan(dest ...any) error }) (*SrNode, error) {
 
 func (d *DB) GetSrNode(id string) (*SrNode, error) {
 	row := d.QueryRow(`SELECT id,cluster_id,component,fe_role,host,http_port,edit_port,heartbeat_port,software_path,data_root,systemd_unit,
-		host_instance_id,agent_id,is_primary_fe,status,remark,created_at,updated_at FROM tbl_sr_nodes WHERE id=?`, id)
+		host_instance_id,agent_id,is_primary_fe,status,remark,created_at,updated_at FROM tbl_sr_nodes WHERE status<>'archived' AND id=?`, id)
 	n, err := scanSrNode(row)
 	if err == sql.ErrNoRows {
 		return nil, nil
@@ -924,7 +968,7 @@ func hostRefWhere(hostInstID string, addrs []string) (string, []any) {
 func (d *DB) listSrNodesWhere(where string, args ...any) ([]SrNode, error) {
 	rows, err := d.Query(`SELECT id,cluster_id,component,fe_role,host,http_port,edit_port,heartbeat_port,software_path,data_root,systemd_unit,
 		host_instance_id,agent_id,is_primary_fe,status,remark,created_at,updated_at
-		FROM tbl_sr_nodes WHERE `+where+` ORDER BY is_primary_fe DESC, component, host`, args...)
+		FROM tbl_sr_nodes WHERE status<>'archived' AND (`+where+`) ORDER BY is_primary_fe DESC, component, host`, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -951,13 +995,14 @@ func (d *DB) CreateSrChange(ch *SrChange) error {
 	}
 	now := nowSR()
 	ch.CreatedAt, ch.UpdatedAt = now, now
-	_, err := d.Exec(`INSERT INTO tbl_sr_changes (id,cluster_id,type,status,payload_json,log_text,created_by,created_at,updated_at)
-		VALUES (?,?,?,?,?,?,?,?,?)`,
-		ch.ID, ch.ClusterID, ch.Type, ch.Status, ch.PayloadJSON, ch.LogText, ch.CreatedBy, ch.CreatedAt, ch.UpdatedAt)
-	if err != nil {
+	return d.withTx(func(tx *sql.Tx) error {
+		var tenant string
+		if err := tx.QueryRow(d.rewrite("SELECT tenant_id FROM tbl_sr_clusters WHERE id=? AND status<>'archived' FOR UPDATE"), ch.ClusterID).Scan(&tenant); err != nil {
+			return err
+		}
+		_, err := d.txExec(tx, "INSERT INTO tbl_sr_changes (id,cluster_id,type,status,payload_json,log_text,created_by,created_at,updated_at,tenant_id) VALUES (?,?,?,?,?,?,?,?,?,?)", ch.ID, ch.ClusterID, ch.Type, ch.Status, ch.PayloadJSON, ch.LogText, ch.CreatedBy, ch.CreatedAt, ch.UpdatedAt, tenant)
 		return err
-	}
-	return d.inheritTenantFromParent("tbl_sr_changes", ch.ID, "tbl_sr_clusters", ch.ClusterID)
+	})
 }
 
 func (d *DB) UpdateSrChangeStatus(id, status, logAppend string) error {

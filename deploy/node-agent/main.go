@@ -52,6 +52,7 @@ func main() {
 	mux.HandleFunc("/v1/sr/artifact/install", withAuth(handleArtifactInstall))
 	mux.HandleFunc("/v1/sr/systemd/install", withAuth(handleSystemdInstall))
 	mux.HandleFunc("/v1/sr/fe/service", withAuth(handleFEService))
+	mux.HandleFunc("/v1/sr/fe/inspect", withAuth(handleFEInspect))
 	mux.HandleFunc("/v1/sr/systemd/ctrl", withAuth(handleSystemdCtrl))
 	mux.HandleFunc("/v1/sr/exec", withAuth(handleExec))
 	mux.HandleFunc("/v1/sr/diag", withAuth(handleDiag))

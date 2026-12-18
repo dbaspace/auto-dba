@@ -111,28 +111,11 @@ func TestResolveStorageRoot(t *testing.T) {
 	}
 }
 
-func TestChooseFeSoftwareBasePrefersMetaAndDefault(t *testing.T) {
-	meta, metaOK := inferRoleSoftwareBase("/home/dorisdb_base/fe/meta", "fe")
-	logBase, logOK := inferRoleSoftwareBase("/resto/dorisdb_base/fe/log", "fe")
-	got, uncertain := chooseFeSoftwareBase(meta, logBase, metaOK, logOK)
-	if uncertain || got != "/home/dorisdb_base" {
-		t.Fatalf("got=%q uncertain=%v metaOK=%v logOK=%v", got, uncertain, metaOK, logOK)
-	}
-	got, uncertain = chooseFeSoftwareBase("/resto/dorisdb_base", "/home/dorisdb_base", true, true)
-	if uncertain || got != "/home/dorisdb_base" {
-		t.Fatalf("sibling default got=%q uncertain=%v", got, uncertain)
-	}
-	got, uncertain = chooseFeSoftwareBase("/data1/dorisdb_base", "", true, false)
-	if uncertain || got != "/data1/dorisdb_base" {
-		t.Fatalf("single custom got=%q uncertain=%v", got, uncertain)
-	}
-	got, uncertain = chooseFeSoftwareBase("/opt/a", "/opt/b", false, false)
-	if !uncertain || got != "" {
-		t.Fatalf("uncertain got=%q uncertain=%v", got, uncertain)
-	}
-	got, uncertain = chooseFeSoftwareBase("/opt/fe-root", "/data1/dorisdb_base", true, true)
-	if uncertain || got != "/opt/fe-root" {
-		t.Fatalf("meta wins got=%q uncertain=%v", got, uncertain)
+func TestFEDataVolumeNeverSelected(t *testing.T) {
+	for _, log := range []string{"", "/home/dorisdb_base/fe/log", "/logs"} {
+		if got, warn := feSoftwareFromDirs("/data/dorisdb/fe/meta", log); got != "" || warn == "" {
+			t.Fatalf("unsafe software path %s %s", got, warn)
+		}
 	}
 }
 

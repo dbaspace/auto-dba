@@ -665,6 +665,18 @@ func keysOf(m map[string]bool) []string {
 }
 
 func (e *Engine) stepUpgradeNode(ctx context.Context, cl *store.SrCluster, n *store.SrNode, step *store.SrChangeStep) error {
+	if err := e.verifyHome(ctx, cl, n); err != nil {
+		return err
+	}
+	if n.Component == "fe" && !e.Cfg.DryRun {
+		d, _, _, x := e.javaPlan(ctx, cl, n)
+		if x != nil {
+			return x
+		}
+		if d.Status != jdkOK {
+			return fmt.Errorf("停机前 JDK 核验失败 %s", d.Message)
+		}
+	}
 	auth, err := e.agentAuth(n.AgentID)
 	if err != nil {
 		return err

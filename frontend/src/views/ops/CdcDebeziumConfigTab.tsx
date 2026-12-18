@@ -13,12 +13,8 @@ import {
 } from './cdc'
 import './CdcDebeziumConfigTab.css'
 
-interface ConfigRow {
-  id: string
-  key: string
-  value: string
-  isNew: boolean
-}
+import CdcConfigImportModal from './CdcConfigImportModal'
+import { configChanged, mergeConfig, validateKeys, type ConfigRow } from './cdcConfigImport'
 
 let configRowSeq = 0
 function nextConfigRowId() {
@@ -150,7 +146,7 @@ function configToRows(cfg: Record<string, any>): ConfigRow[] {
     .map(([key, value]) => ({ id: nextConfigRowId(), key, value: String(value ?? ''), isNew: false }))
 }
 function rowsToConfig(list: ConfigRow[]): Record<string, any> {
-  const out: Record<string, any> = {}
+  const out: Record<string, any> = Object.create(null)
   for (const r of list || []) {
     const k = String(r.key || '').trim()
     if (k) out[k] = r.value ?? ''
@@ -164,6 +160,7 @@ function isLong(row: ConfigRow) {
 export default function CdcDebeziumConfigTab({ taskId, extra, pending = false, onUpdated, onReinit, active = true }: Props) {
   const [loading, setLoading] = useState(false)
   const [saving, setSaving] = useState(false)
+  const [importOpen, setImportOpen] = useState(false)
   const [editing, setEditing] = useState(false)
   const [detail, setDetail] = useState<any>({})
   const [rows, setRows] = useState<ConfigRow[]>([])
@@ -205,7 +202,7 @@ export default function CdcDebeziumConfigTab({ taskId, extra, pending = false, o
       (r) => String(r.key).toLowerCase().includes(q) || String(r.value).toLowerCase().includes(q),
     )
   }, [rows, keyword])
-  const prettyJSON = useMemo(() => JSON.stringify(rowsToConfig(rows), null, 2), [rows])
+  const prettyJSON = useMemo(() => JSON.stringify(rowsToConfig(rows), (key, value) => isSensitiveConfigKey(key) ? '********' : value, 2), [rows])
   const diffLines = useMemo(
     () => buildSideBySideLines(diffCurrentJson, diffHistoricalJson),
     [diffCurrentJson, diffHistoricalJson],
@@ -297,6 +294,16 @@ export default function CdcDebeziumConfigTab({ taskId, extra, pending = false, o
   }
 
   async function save() {
+    try {
+      validateKeys(rows)
+    } catch (e) {
+      message.error((e as Error).message)
+      return
+    }
+    if (!configChanged(rows, detail.config || {})) {
+      message.info('配置无变化，无需保存')
+      return
+    }
     setSaving(true)
     try {
       const { data } = await api.put(`/cdc-sync/tasks/${taskId}/connector`, { config: rowsToConfig(rows) })
@@ -401,7 +408,7 @@ export default function CdcDebeziumConfigTab({ taskId, extra, pending = false, o
           <EditableConfigCell
             rowId={row.id}
             value={row.value}
-            variant={isLong(row) ? 'textarea' : isSensitiveConfigKey(row.key) ? 'password' : 'input'}
+            variant={isSensitiveConfigKey(row.key) ? 'password' : isLong(row) ? 'textarea' : 'input'}
             onCommit={commitValue}
           />
         ) : (
@@ -422,9 +429,12 @@ export default function CdcDebeziumConfigTab({ taskId, extra, pending = false, o
     {
       title: '操作',
       key: 'op',
-      width: editing ? 150 : 90,
+      width: editing ? 200 : 90,
       render: (_: any, row: ConfigRow) => (
         <Space size={0}>
+          {editing && !Object.prototype.hasOwnProperty.call(detail.config || {}, row.key.trim()) && <Tag color="green">新增</Tag>}
+          {editing && Object.prototype.hasOwnProperty.call(detail.config || {}, row.key.trim()) &&
+            detail.config[row.key.trim()] !== row.value && <Tag color="orange">修改</Tag>}
           <Button type="link" size="small" onClick={() => void copyKey(row)}>
             复制 key
           </Button>
@@ -537,7 +547,8 @@ export default function CdcDebeziumConfigTab({ taskId, extra, pending = false, o
             </Button>
           ) : (
             <>
-              <Button size="small" onClick={cancelEdit}>
+              <Button size="small" disabled={saving} onClick={() => setImportOpen(true)}>批量添加配置</Button>
+              <Button size="small" disabled={saving} onClick={cancelEdit}>
                 取消
               </Button>
               <Button size="small" type="primary" loading={saving} onClick={save}>
@@ -569,11 +580,24 @@ export default function CdcDebeziumConfigTab({ taskId, extra, pending = false, o
         locale={{ emptyText: '暂无配置' }}
       />
       {editing && (
-        <div className="dbz-add">
+        <Space className="dbz-add">
           <Button size="small" onClick={addRow}>
             新增配置项
           </Button>
-        </div>
+          <Button size="small" disabled={saving} onClick={() => setImportOpen(true)}>批量添加配置</Button>
+        </Space>
+      )}
+      {editing && importOpen && (
+        <CdcConfigImportModal
+          rows={rows}
+          onCancel={() => setImportOpen(false)}
+          onMerge={changes => {
+            setRows(mergeConfig(rows, changes, nextConfigRowId))
+            setKeyword('')
+            setImportOpen(false)
+            message.success('已合并到编辑表格，请保存后生效')
+          }}
+        />
       )}
 
       <Drawer title="配置版本历史" width={960} open={historyOpen} onClose={() => setHistoryOpen(false)} destroyOnClose>

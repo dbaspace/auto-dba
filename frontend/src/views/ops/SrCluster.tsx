@@ -1,3 +1,4 @@
+import { roleDirectory, feDisplayState, type DirectoryProbe } from './srRegistration'
 import { sampleFollowerJournals, type JournalHistory } from './srFollowerJournal'
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
@@ -46,6 +47,7 @@ type SrNode = {
   software_path?: string; data_root?: string
 }
 type SrNodeLive = {
+  join?: string
   role?: string; alive?: string; version?: string; decommissioned?: boolean; tablet_num?: string
   replayed_journal_id?: string; last_heartbeat?: string; start_time?: string
   cpu_cores?: string; total_capacity?: string; avail_capacity?: string; data_used?: string; used_pct?: string
@@ -139,6 +141,7 @@ type SrRelease = {
 
 /** 与后端 srcluster.DefaultJDKRange 一致：2.x 8–11；3.0–3.4 11–17；3.5+ 17+。 */
 function defaultJdkRange(version?: string): { jdk_min: string; jdk_max: string } | null {
+  if (/^v?3\.2\.10(?:-|$)/.test(version?.trim() || '')) return { jdk_min: '11', jdk_max: '11' }
   const m = /(\d+)\.(\d+)/.exec(String(version || ''))
   if (!m) return null
   const major = Number(m[1])
@@ -151,6 +154,7 @@ function defaultJdkRange(version?: string): { jdk_min: string; jdk_max: string }
 function jdkRangeLabel(min?: string, max?: string): string {
   const lo = String(min || '').trim()
   const hi = String(max || '').trim()
+  if (lo && lo === hi) return '仅 JDK ' + lo
   if (lo && hi) return `${lo} – ${hi}`
   if (lo) return `${lo}+`
   if (hi) return `≤ ${hi}`
@@ -428,6 +432,8 @@ export default function SrClusterPage() {
   const [clusterModal, setClusterModal] = useState(false)
   const [clusterModalMode, setClusterModalMode] = useState<'create' | 'register'>('create')
   const [feProbeBusy, setFeProbeBusy] = useState(false)
+  const [feDirs,setFEDirs] = useState<Record<string, DirectoryProbe>>({})
+  const [fixedJdk,setFixedJdk] = useState(false)
   const [feProbedRoles, setFeProbedRoles] = useState<Record<string, string>>({})
   const [fePreview, setFePreview] = useState<MonitorPreview[]>([])
   const [bePreview, setBePreview] = useState<MonitorPreview[]>([])
@@ -625,7 +631,7 @@ export default function SrClusterPage() {
   const openTicketDraft = (draft: NonNullable<typeof ticketDraft>, targetNodes: SrNode[]) => {
     ticketForm.resetFields()
     setTicketDraft(draft)
-    if (['add_node', 'remove_node', 'restore_node'].includes(draft.action)) void loadScaleApprovers()
+    if (['add_node', 'remove_node', 'restore_node', 'repair_jdk'].includes(draft.action)) void loadScaleApprovers()
     else void loadTicketApprovers(targetNodes, ticketForm)
   }
 
@@ -734,11 +740,11 @@ export default function SrClusterPage() {
       width: 520,
       content: (
         <div>
-          <p style={{ marginBottom: 8 }}>将删除本页集群/节点拓扑、变更单与配置草稿。</p>
+          <p style={{ marginBottom: 8 }}>将归档集群及节点登记，保留变更历史和配置草稿。</p>
           <p style={{ marginBottom: 8, color: '#389e0d' }}>
             不会停止远程 FE/BE、不会删除 Node Agent、不会删除资源配置中的 StarRocks 实例与监控目标。
           </p>
-          <p style={{ marginBottom: 0, color: '#666' }}>注销后可用「登记已有集群」按主机重新登记。</p>
+          <p style={{ marginBottom: 0, color: '#666' }}>重新登记时可按同租户、环境和已核实的 ClusterId 恢复历史。</p>
         </div>
       ),
       okText: '确认注销',
@@ -755,17 +761,56 @@ export default function SrClusterPage() {
     })
   }
 
+  const syncMembers = async (cluster:SrCluster, target?:SrNode) => {
+    const url='/sr-cluster/clusters/'+cluster.id+'/fe-members'
+    try {
+      const {data}=await api.get(url)
+      const {members,extra,missing,key}=data.data
+      const absent:SrNode[]=(missing||[]).filter((n:SrNode)=>!target||n.id===target.id)
+      const modal=Modal.info({title:'同步 FE 成员 · '+cluster.name,width:680,content:<>
+        <p>实时成员</p>{members.map((s:string)=><div key={s}>{s}</div>)}
+        {!!extra?.length && <Alert type="warning" message={'尚未登记 '+extra.join('、')+'，请先核对地址'} />}
+        {!absent.length && <p>没有待清理的 FE</p>}
+        {absent.map(n=><div key={n.id}>{n.host} · 已脱离集群
+          {isAdmin && <Button type="link" danger disabled={!!extra?.length||n.is_primary_fe} onClick={()=>Modal.confirm({
+            title:'确认清理 '+n.host+' 的平台登记？',content:'重新核实成员后仅归档该节点登记并同步监控，不执行 DROP，不启停服务。',okText:'清理登记',
+            onOk:async()=>{const r=await api.post(url,{key,target:n});modal.destroy()
+              if(r.data.warning)message.warning(r.data.warning);else message.success('已清理登记')
+              await reloadClusterDetail(cluster.id);void loadNodeLive(cluster.id)}
+          })}>清理记录</Button>}
+        </div>)}</>})
+    } catch(e:any){message.error(e?.response?.data?.message||'无法核实成员')}
+  }
+
   const reprobeClusterLayout = useCallback(async (cluster: SrCluster) => {
     try {
-      const res = await api.post(`/sr-cluster/clusters/${cluster.id}/probe-layout`, { apply: true })
-      const d = res.data?.data || {}
-      const layout = d.layout || {}
-      if (d.cluster) setSelected(d.cluster)
-      if (d.nodes) setNodes(d.nodes)
-      message.success(`已更新路径：FE=${layout.fe_software_base || d.cluster?.software_base || '—'} BE=${layout.be_software_base || d.cluster?.be_software_base || '—'}`)
-      const warns: string[] = layout.warnings || []
-      if (warns.length) message.warning(warns.join('；'), 8)
-      await loadClusters()
+      const url = '/sr-cluster/clusters/' + cluster.id + '/probe-layout'
+      const {data} = await api.post(url, {apply:false})
+      const {layout,nodes:original} = data.data
+      const choices:Record<string,string>={}
+      const rows = (original as SrNode[]).map(n=>{
+        const fe=n.component==='fe'
+        const hit:DirectoryProbe|undefined=(fe?layout.fe_nodes:layout.be_nodes)?.find((x:DirectoryProbe)=>hostsEqualEndpoint(x.host,n.host))
+        const before=(n.software_path||'')+'|'+(n.data_root||'')
+        const after=(roleDirectory(hit?.software_base,fe?'fe':'be') || n.software_path || '')+'|'+(hit?.data_root || n.data_root || '')
+        const change=before+' → '+after
+        const enabled=hit && (!fe||hit.verified) && before!==after
+        return <div key={n.id} style={{marginBottom:10}}>
+          <Checkbox disabled={!enabled} onChange={ev=>{if(ev.target.checked)choices[n.id]=change;else delete choices[n.id]}}>
+            {n.host} · {n.component.toUpperCase()} · {hit?.source || (hit?'varz':'未探测')} {hit?.verified && '已验证'}
+            <div>{before.replace(/\|$/, '') || '继承默认'} → {after.replace(/\|$/, '') || '未验证'}</div>
+          </Checkbox>
+        </div>
+      })
+      Modal.confirm({title:'选择要更新的平台路径',width:780,okText:'更新所选节点',content:<div style={{maxHeight:'55vh',overflow:'auto'}}>
+        {layout.warnings?.length>0 && <Alert type="warning" message={layout.warnings.join('；')} />}{rows}</div>,
+        onOk:async()=>{
+          if (!Object.keys(choices).length){message.warning('请选择已核实的差异');throw new Error('未选择节点')}
+          const result=await api.post(url,{apply:true,selected:choices})
+          setNodes(result.data.data.nodes)
+          message.success('已更新所选节点的目录登记，远程服务未改动')
+          await loadClusters()
+        }})
     } catch (e: any) {
       message.error(e?.response?.data?.message || e.message || '探测失败')
     }
@@ -822,10 +867,10 @@ export default function SrClusterPage() {
     return ''
   }, [clusterForm, monitorDomain, monitorTask])
 
-  const probeRegisterLayout = useCallback(async (hosts: string[], password: string) => {
-    const feNodesNow: { host?: string; is_primary_fe?: boolean }[] = clusterForm.getFieldValue('fe_nodes') || []
+  const probeRegisterLayout = useCallback(async (hosts: string[], password: string, single=false, alignBE=false) => {
+    const feNodesNow: { host?: string; agent_id?: string; is_primary_fe?: boolean; software_base?: string }[] = clusterForm.getFieldValue('fe_nodes') || []
     const primary = feNodesNow.find((n) => n.is_primary_fe)
-    const feHost = endpointHost(primary?.host || '') || String(primary?.host || '').trim() || hosts[0]
+    const feHost = hosts.length === 1 ? hosts[0] : endpointHost(primary?.host || '') || String(primary?.host || '').trim() || hosts[0]
     if (!feHost) return
     try {
       const { data } = await api.post('/sr-cluster/probe-layout', {
@@ -834,21 +879,36 @@ export default function SrClusterPage() {
         fe_user: clusterForm.getFieldValue('fe_user') || 'root',
         fe_query_port: 9030,
         hosts,
+        single, nodes: feNodesNow.filter(n => hosts.includes(n.host || '')).map(n => ({host:n.host,agent_id:n.agent_id,software_path:roleDirectory(n.software_base,'fe')})),
         domain: monitorDomain || undefined,
       })
       const layout = data?.data || {}
       const feNodes: Record<string, unknown>[] = clusterForm.getFieldValue('fe_nodes') || []
-      const beNodes: Record<string, unknown>[] = clusterForm.getFieldValue('be_nodes') || []
-      const probedFE: { host?: string; software_base?: string; clear_software?: boolean }[] = layout.fe_nodes || []
-      if (probedFE.length) {
-        clusterForm.setFieldValue('fe_nodes', feNodes.map((n) => {
-          const hit = probedFE.find((b) => hostsEqualEndpoint(b.host, String(n.host || '')))
-          if (!hit) return n
-          if (hit.clear_software) return { ...n, software_base: '' }
-          const soft = layoutOverride(hit.software_base, layoutDefaults.fe_software_base)
-          if (soft === undefined) return n
-          return { ...n, software_base: soft }
-        }))
+      let beNodes: Record<string, unknown>[] = clusterForm.getFieldValue('be_nodes') || []
+      const probedFE: DirectoryProbe[] = layout.fe_nodes || []
+      const updates:Record<string,DirectoryProbe> = {}
+      clusterForm.setFieldValue('fe_nodes', feNodes.map(n => {
+        const host=String(n.host || '')
+        const hit=probedFE.find(f => hostsEqualEndpoint(f.host,host))
+        if (!hit) return n
+        if (n.software_base && feDirs[host]?.source?.startsWith('手动') && !single) return n
+        updates[host]=hit
+        if (!hit.software_base) {
+          updates[host]={...hit,source:(hit.source || '未探测')+(n.software_base?'，保留原值':'，全局默认')}
+        }
+        return {...n, software_base:hit.software_base || n.software_base || layoutDefaults.fe_software_base}
+      }))
+      setFEDirs(prev=>({...prev,...updates}))
+      if(single) return
+      if(alignBE && layout.be_hosts?.length){
+        const actual:string[]=layout.be_hosts
+        const extra=actual.filter(h=>!beNodes.some(n=>hostsEqualEndpoint(h,String(n.host||''))))
+        const absent=beNodes.filter(n=>n.host&&!actual.some(h=>hostsEqualEndpoint(h,String(n.host))))
+        if(extra.length||absent.length){
+          message.warning('BE 已按实时成员对齐，补充 '+ (extra.join('、')||'无')+'，排除 '+(absent.map(n=>n.host).join('、')||'无'),10)
+          beNodes=actual.map(host=>beNodes.find(n=>hostsEqualEndpoint(host,String(n.host||'')))||{host,agent_id:matchAgentForHost(agents,host)?.id})
+          clusterForm.setFieldValue('be_nodes',beNodes)
+        }
       }
       const probedBE: { host?: string; software_base?: string; data_root?: string; sys_minidump_dir?: string }[] = layout.be_nodes || []
       if (probedBE.length) {
@@ -867,7 +927,7 @@ export default function SrClusterPage() {
         || (probedBE.length === 1 ? probedBE[0].sys_minidump_dir : '')
       const dumpText = dump || (probedBE.length > 1 ? '各 BE 不同，已按主机填写' : '—')
       message.success(
-        `已回填。采样 FE ${layout.sample_fe_host || feHost}，meta_dir=${layout.fe_meta_dir || '—'}，sys_log_dir=${layout.fe_internal_log_dir || '—'}，sys_minidump_dir=${dumpText}。FE 与全局默认相同的目录已留空，BE 软件目录按各台探测结果填写`,
+        `已回填。采样 FE ${layout.sample_fe_host || feHost}，meta_dir=${layout.fe_meta_dir || '—'}，sys_log_dir=${layout.fe_internal_log_dir || '—'}，sys_minidump_dir=${dumpText}。请核对每台 FE 的目录来源及验证状态`,
         8,
       )
       const warns: string[] = layout.warnings || []
@@ -875,7 +935,7 @@ export default function SrClusterPage() {
     } catch (e: any) {
       message.warning(e?.response?.data?.message || e.message || '目录探测失败（可手填）')
     }
-  }, [clusterForm, monitorDomain, layoutDefaults])
+  }, [clusterForm, monitorDomain, layoutDefaults, agents,feDirs])
 
   const probeRegisterFERoles = useCallback(async () => {
     const feNodes: { host?: string }[] = clusterForm.getFieldValue('fe_nodes') || []
@@ -891,7 +951,7 @@ export default function SrClusterPage() {
     setFeProbeBusy(true)
     try {
       const { data } = await api.post('/sr-cluster/probe-fe-roles', {
-        fe_host: hosts[0],
+        fe_host: hosts[0], hosts,
         fe_password: password,
         fe_user: clusterForm.getFieldValue('fe_user') || 'root',
         fe_query_port: 9030,
@@ -904,9 +964,15 @@ export default function SrClusterPage() {
         if (h && r.role) map[h] = String(r.role).toUpperCase()
       }
       setFeProbedRoles(map)
-      const next = feNodes.map((n, i) => {
+      const actual = roles.filter(r => r.host && r.role && map[r.host])
+      if (!actual.length) throw new Error('未返回有效 FE 拓扑，保留当前登记')
+      const removed = hosts.filter(h => !map[h])
+      const added = actual.filter(r => !hosts.includes(r.host!))
+      if (removed.length || added.length) message.warning('实际拓扑差异，未导入 ' + (removed.join('、') || '无') + '，补充 ' + (added.map(r => r.host).join('、') || '无'), 10)
+      const next = actual.map((r, i) => {
+        const n = feNodes.find(n => hostsEqualEndpoint(r.host, n.host || '')) || {host:r.host,agent_id:matchAgentForHost(agents,r.host!)?.id}
         const h = endpointHost(n.host || '') || String(n.host || '').trim()
-        const role = map[h] || ''
+        const role = r.role?.toUpperCase() || map[h] || ''
         const isLeader = role === 'LEADER'
         return {
           ...n,
@@ -927,13 +993,13 @@ export default function SrClusterPage() {
       clusterForm.setFieldsValue({ fe_nodes: next })
       const leader = roles.find((r) => String(r.role).toUpperCase() === 'LEADER')
       message.success(leader ? `已探测：Leader=${leader.host}` : `已探测 ${roles.length} 个 FE 角色`)
-      await probeRegisterLayout(hosts, password)
+      await probeRegisterLayout(next.map(n => n.host || ''), password,false,true)
     } catch (e: any) {
       message.error(e?.response?.data?.message || e.message || '探测失败')
     } finally {
       setFeProbeBusy(false)
     }
-  }, [clusterForm, monitorDomain, resolveFePasswordFromAdmin, probeRegisterLayout])
+  }, [clusterForm, monitorDomain, resolveFePasswordFromAdmin, probeRegisterLayout, agents])
   const loadHosts = useCallback(async () => {
     try {
       const res = await api.get('/instances', { params: { db_type: 'host' } })
@@ -1493,6 +1559,7 @@ sha256sum StarRocks-3.2.10.${art.role}.tar.gz`}
     setClusterModalMode(mode)
     clusterForm.resetFields()
     setFeProbedRoles({})
+    setFEDirs({})
     clusterForm.setFieldsValue({
       fe_user: 'root',
       init_now: false,
@@ -1692,7 +1759,7 @@ sha256sum StarRocks-3.2.10.${art.role}.tar.gz`}
     else parts.push('Agent 可暂空，登记后到配置中心 → Agent管理 → Node Agent 批量下发再补绑')
     message.success(parts.join('；'))
     void resolveFePasswordFromAdmin({ silent: true }).then((pwd) => {
-      if (pwd) message.info('已从实例管理自动填入密码', 3)
+      if (pwd) message.info('已从实例管理自动填入密码，点击「探测 FE 角色与目录」核对实际成员', 4)
     })
   }
 
@@ -1860,7 +1927,7 @@ sha256sum StarRocks-3.2.10.${art.role}.tar.gz`}
                         <Tooltip title="登记/关联「资源配置 → 实例管理」中的 StarRocks 实例，并同步「配置中心 → 监控目标注册」">
                           <Button loading={registrySyncing} onClick={() => { void syncRegistry(selected.id) }}>同步到配置中心</Button>
                         </Tooltip>
-                        <Tooltip title="从 FE CONFIG / BE /varz 重新发现并写回 FE/BE software_base 与数据目录">
+                        <Tooltip title="预览 FE、BE 路径差异，仅写入勾选的节点">
                           <Button onClick={() => { void reprobeClusterLayout(selected) }}>重新探测目录</Button>
                         </Tooltip>
                         <Button danger onClick={() => { void unregisterCluster(selected) }}>注销登记</Button>
@@ -2071,6 +2138,10 @@ sha256sum StarRocks-3.2.10.${art.role}.tar.gz`}
                         width: 170,
                         render: (s: string, row: SrNode) => {
                           const live = nodeLive[row.id]
+                          if (row.component==='fe') {
+                            const state=feDisplayState(s,live,!!feHealth?.voters&&!nodeLiveErr)
+                            return <Tag color={state==='运行中'?'success':state==='离线'?'error':state==='已脱离集群'?'default':'warning'}>{state}</Tag>
+                          }
                           if (live?.decommissioned || s === 'decommissioning') {
                             const tablets = live?.tablet_num
                             return (
@@ -2115,7 +2186,9 @@ sha256sum StarRocks-3.2.10.${art.role}.tar.gz`}
                             const live = nodeLive[row.id]
                             const fe = row.component === 'fe'
                             const leader = fe && live?.role === 'LEADER'
-                            const protectedVoter = fe && feHealth?.voters === 2 && live?.role !== 'OBSERVER'
+                            const state=feDisplayState(row.status,live,!!feHealth?.voters && !nodeLiveErr)
+                            if(fe && state==='已脱离集群') return <Button type="link" onClick={()=>void syncMembers(selected,row)}>核对并清理记录</Button>
+                            const protectedVoter = fe && feHealth?.voters === 2 && (live?.role==='LEADER'||live?.role==='FOLLOWER')
                             const runningFE = fe && (live?.alive === 'true' || nodeProcessRunning(row.status, live?.alive))
                             if (fe && maintenance) {
                               if (maintenance.node_id !== row.id) {
@@ -2159,7 +2232,7 @@ sha256sum StarRocks-3.2.10.${art.role}.tar.gz`}
                             }
                             return (
                             <Space wrap size="small" onClick={(e) => e.stopPropagation()}>
-                              {(row.status === 'pending' || row.status === 'failed') && (
+                              {(!fe || !live) && (row.status === 'pending' || row.status === 'failed') && (
                                 <Button size="small" type="link" onClick={() => {
                                   if (!selected) return
                                   openTicketDraft({
@@ -2174,6 +2247,14 @@ sha256sum StarRocks-3.2.10.${art.role}.tar.gz`}
                                   加入
                                 </Button>
                               )}
+                              {fe && row.agent_id && <>
+                                <Button type="link" size="small" onClick={async()=>{
+                                  try{const r=await api.get('/sr-cluster/clusters/'+selected.id+'/nodes/'+row.id+'/jdk')
+                                    Modal.info({title:'JDK 检查 · '+row.host,content:r.data.data})}
+                                  catch(e:any){message.error(e?.response?.data?.message||'检查失败')}
+                                }}>检查 JDK</Button>
+                                <Button type="link" size="small" onClick={()=>openTicketDraft({action:'repair_jdk',title:'修复 FE 主机 JDK',clusterId:selected.id,payload:{node_id:row.id},summary:row.host+' · 审批后将按版本目录切换系统默认 Java 和 javac，可能影响同机服务。不会重启 FE。'},[row])}>修复 JDK</Button>
+                              </>}
                               {fe && isAdmin && row.systemd_unit && <Button type="link" size="small" onClick={() => {
                                 if (!selected) return
                                 Modal.confirm({
@@ -2186,7 +2267,7 @@ sha256sum StarRocks-3.2.10.${art.role}.tar.gz`}
                                   },
                                 })
                               }}>修复服务</Button>}
-                              {runningFE && <Button size="small" type="link" disabled={leader || protectedVoter} onClick={() => void openFE(row, 'maintenance_enter')}>临时维护</Button>}
+                              {runningFE && <Button size="small" type="link" title={protectedVoter?'仅剩两个投票 FE，请先扩容':leader?'请先转移 Leader':undefined} disabled={leader || protectedVoter} onClick={() => void openFE(row, 'maintenance_enter')}>临时维护</Button>}
                               {!(runningFE && productionFE) && (
                               <Button
                                 size="small"
@@ -2212,10 +2293,10 @@ sha256sum StarRocks-3.2.10.${art.role}.tar.gz`}
                                   }
                                 }}
                               >
-                                {nodeProcessRunning(row.status, nodeLive[row.id]?.alive) ? '停止' : '启动'}
+                                {nodeProcessRunning(row.status, nodeLive[row.id]?.alive) ? '停止' : state==='未成功加入' ? '重试启动' : '启动'}
                               </Button>
                               )}
-                              <Button size="small" type="link" disabled={protectedVoter} onClick={async () => {
+                              <Button size="small" type="link" title={protectedVoter?'仅剩两个投票 FE，请先扩容':undefined} disabled={protectedVoter} onClick={async () => {
                                 try {
                                   const res = await api.post(`/sr-cluster/clusters/${selected.id}/nodes/${row.id}/restart`)
                                   afterChange(res.data?.data?.change_id)
@@ -2226,7 +2307,7 @@ sha256sum StarRocks-3.2.10.${art.role}.tar.gz`}
                               >
                                 重启
                               </Button>
-                              <Button size="small" type="link" danger disabled={leader || protectedVoter} onClick={() => {
+                              <Button size="small" type="link" danger title={protectedVoter?'仅剩两个投票 FE，请先扩容':leader?'请先转移 Leader':undefined} disabled={leader || protectedVoter} onClick={() => {
                                 if (!selected) return
                                 if (fe) { void openFE(row, 'remove_node'); return }
                                 openTicketDraft({
@@ -2257,6 +2338,8 @@ sha256sum StarRocks-3.2.10.${art.role}.tar.gz`}
                         <>
                           <div style={{ marginTop: 16, marginBottom: 8, display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
                             {groupTitle('Frontend（FE）', feNodes.length)}
+                            {feHealth && !nodeLiveErr && <span>实时匹配 {feNodes.filter(n=>nodeLive[n.id]).length} · 待核对 {feNodes.filter(n=>!nodeLive[n.id] && n.status!=='pending').length}</span>}
+                            <Button size="small" onClick={()=>void syncMembers(selected)}>同步成员</Button>
                             <Button size="small" loading={nodeLiveLoading} onClick={() => { void loadNodeLive(selected.id) }}>
                               刷新
                             </Button>
@@ -2622,7 +2705,7 @@ sha256sum StarRocks-3.2.10.${art.role}.tar.gz`}
                 </Card>
                 <Card
                   title="版本目录"
-                  extra={<Button type="primary" onClick={() => { setEditingRelease(null); releaseForm.resetFields(); releaseJdkTouched.current = false; setReleaseModal(true) }}>登记版本</Button>}
+                  extra={<Button type="primary" onClick={() => { setEditingRelease(null); setFixedJdk(false); releaseForm.resetFields(); releaseJdkTouched.current = false; setReleaseModal(true) }}>登记版本</Button>}
                 >
                   <Alert
                     type="info"
@@ -2724,6 +2807,7 @@ sha256sum StarRocks-3.2.10.${art.role}.tar.gz`}
                           <Space wrap>
                             <Button size="small" onClick={() => {
                               setEditingRelease(r)
+                              setFixedJdk(!!r.jdk_min && r.jdk_min === r.jdk_max)
                               releaseJdkTouched.current = true
                               releaseForm.resetFields()
                               const major = (v?: string) => v === '1.8' ? '8' : v || ''
@@ -2852,10 +2936,8 @@ sha256sum StarRocks-3.2.10.${art.role}.tar.gz`}
         width={1100}
         onOk={async () => {
           const v = await clusterForm.validateFields()
-          const rolePath = (base: unknown, role: 'fe' | 'be') => {
-            const b = String(base || '').trim().replace(/\/+$/, '')
-            return b ? `${b}/${role}` : undefined
-          }
+          const registering = clusterModalMode === 'register'
+          const rolePath = roleDirectory
           const feNodes = (v.fe_nodes || []).map((n: any) => ({
             component: 'fe',
             host: n.host,
@@ -2876,15 +2958,14 @@ sha256sum StarRocks-3.2.10.${art.role}.tar.gz`}
             message.error('至少配置 1 个 FE')
             return
           }
-          if (feNodes.filter((n: any) => n.is_primary_fe).length !== 1) {
+          if (!registering && feNodes.filter((n: any) => n.is_primary_fe).length !== 1) {
             message.error('须且仅指定 1 个首 FE（bootstrap，不带 --helper）')
             return
           }
-          if (feNodes.filter((n: SrNode) => n.fe_role !== 'observer').length % 2 === 0) {
+          if (!registering && feNodes.filter((n: SrNode) => n.fe_role !== 'observer').length % 2 === 0) {
             message.error('投票 FE 数须为奇数')
             return
           }
-          const registering = clusterModalMode === 'register'
           if (registering) {
             if (!String(v.version || '').trim() && !v.release_id) {
               message.error('请填写版本（可从监控 tag version 导入），或选择已登记的制品版本')
@@ -2898,8 +2979,8 @@ sha256sum StarRocks-3.2.10.${art.role}.tar.gz`}
             const matched = v.release_id
               ? releases.find((r) => r.id === v.release_id)
               : releases.find((r) => r.enabled !== false && r.version === String(v.version || '').trim())
-            const res = await api.post('/sr-cluster/clusters', {
-              name: v.name,
+            const save = (restore_id?: string) => api.post('/sr-cluster/clusters', {
+              restore_id, name: v.name,
               environment: v.environment,
               version: String(v.version || matched?.version || '').trim(),
               release_id: matched?.id || v.release_id || undefined,
@@ -2910,9 +2991,16 @@ sha256sum StarRocks-3.2.10.${art.role}.tar.gz`}
               source_monitor_task: registering ? monitorTask : undefined,
               source_monitor_domain: registering ? monitorDomain : undefined,
             })
+            const res = await save().catch(async err => {
+              const info=err?.response?.data
+              if (!info?.restore_id) throw err
+              const ok=await new Promise<boolean>(resolve=>Modal.confirm({title:'恢复已注销登记',content:info.message,okText:'恢复登记',onOk:()=>resolve(true),onCancel:()=>resolve(false)}))
+              return ok ? save(info.restore_id) : null
+            })
+            if (!res) return
             message.success(
               registering
-                ? '已登记为 ready，可直接维护'
+                ? '已登记，节点状态以实时探测为准'
                 : (res.data?.data?.change_id ? '已创建并提交初始化' : '已创建'),
             )
             if (res.data?.warning) message.warning(res.data.warning, 8)
@@ -2942,7 +3030,7 @@ sha256sum StarRocks-3.2.10.${art.role}.tar.gz`}
                 {' '}
                 <Link to="/config/monitor-targets">监控目标注册</Link>
                 {' '}
-                的 StarRocks FE/BE 导入 host；每节点仍须绑定 Node Agent。路径/密码须与现场一致。
+                的 StarRocks FE/BE 导入 host；Node Agent 可稍后绑定。登记按实际成员数量保存，不安装、不初始化、不启停服务。路径/密码须与现场一致。
               </>
             )}
           />
@@ -3103,7 +3191,7 @@ sha256sum StarRocks-3.2.10.${art.role}.tar.gz`}
                 </Button>
               </Space>
               <div className="muted" style={{ marginTop: 4 }}>
-                目录探测逐台连接 FE（:9030），读取该台的 meta_dir / sys_log_dir，并按每台 BE 的 :8040/varz 回填。FE 与全局默认相同的目录留空，BE 软件目录显示该台探测结果。软件目录会作为后续升级替换 bin/lib 的路径。
+                逐台核对 systemd、进程和安装文件。SQL 提供辅助信息。请核对未验证的目录，升级前会再次检查。
               </div>
             </div>
           ) : null}
@@ -3144,18 +3232,23 @@ sha256sum StarRocks-3.2.10.${art.role}.tar.gz`}
           ) : null}
 
           <div style={{ fontWeight: 600, marginBottom: 8 }}>
-            FE 节点（投票成员须奇数；填 Host 自动匹配已有 Agent
+            FE 节点（{clusterModalMode === 'register' ? '按实际成员登记' : '投票成员须奇数'}；填 Host 自动匹配已有 Agent
             {clusterModalMode === 'register' ? '，可暂空' : ''}
             ）
             <span style={{ marginLeft: 8, fontWeight: 400, color: '#888' }}>
               软件目录留空使用全局 {layoutDefaults.fe_software_base}，填写只覆盖该节点
             </span>
           </div>
+          {clusterModalMode === 'register' && <Form.Item noStyle shouldUpdate>{() => {
+            const count=(clusterForm.getFieldValue('fe_nodes') || []).filter((n:any)=>n?.host && n.fe_role!=='observer').length
+            return count>0 && count%2===0 ? <Alert type="warning" showIcon style={{marginBottom:12}} message={count===2?'2 个投票 FE 均须在线，容错数为 0。可登记，建议后续扩容至 3 个。':'投票 FE 为偶数，可按实际拓扑登记。'} /> : null
+          }}</Form.Item>}
           <Form.List name="fe_nodes">
             {(fields, { add, remove }) => (
               <>
                 {fields.map((field) => {
                   const hostVal = clusterForm.getFieldValue(['fe_nodes', field.name, 'host'])
+                  const dir = feDirs[hostVal]
                   const probed = feProbedRoles[endpointHost(hostVal || '') || String(hostVal || '').trim()]
                   return (
                   <Space key={field.key} align="start" style={{ display: 'flex', marginBottom: 8 }} wrap>
@@ -3195,8 +3288,14 @@ sha256sum StarRocks-3.2.10.${art.role}.tar.gz`}
                       />
                     </Form.Item>
                     <Form.Item {...field} name={[field.name, 'software_base']} style={{ width: 220, marginBottom: 0 }}>
-                      <Input placeholder={`软件目录，留空 ${layoutDefaults.fe_software_base}`} />
+                      <Input placeholder={layoutDefaults.fe_software_base} onChange={() => setFEDirs(prev=>({...prev,[hostVal]:{host:hostVal,source:'手动指定，未验证'}}))} />
                     </Form.Item>
+                    {clusterModalMode === 'register' && <>
+                      <Tooltip title={dir ? 'meta_dir ' + (dir.meta_dir || '—') + ' · sys_log_dir ' + (dir.sys_log_dir || '—') : '尚未探测'}>
+                        <Tag color={dir?.verified ? 'green':'orange'}>{dir?.source || '未探测'}{dir?.verified ? ' · 已验证' : ''}</Tag>
+                      </Tooltip>
+                      <Button size="small" disabled={!hostVal} onClick={() => void probeRegisterLayout([hostVal],'',true)}>探测此 FE</Button>
+                    </>}
                     {fields.length > 1 && <MinusCircleOutlined onClick={() => remove(field.name)} />}
                   </Space>
                   )
@@ -3379,6 +3478,7 @@ sha256sum StarRocks-3.2.10.${art.role}.tar.gz`}
 
       <Modal title={editingRelease ? '编辑版本' : '登记版本'} open={releaseModal} forceRender onOk={async () => {
         const v = await releaseForm.validateFields()
+        if (fixedJdk) v.jdk_max = v.jdk_min
         if (editingRelease) await api.patch('/sr-cluster/releases/' + editingRelease.id, v)
         else await api.post('/sr-cluster/releases', v)
         message.success(editingRelease ? '已保存版本' : '已登记'); setReleaseModal(false); await loadReleases()
@@ -3393,7 +3493,7 @@ sha256sum StarRocks-3.2.10.${art.role}.tar.gz`}
               releaseJdkTouched.current = true
             } else if ('version' in changed && !releaseJdkTouched.current) {
               const def = defaultJdkRange(changed.version)
-              if (def) releaseForm.setFieldsValue(def)
+              if (def) { releaseForm.setFieldsValue(def); setFixedJdk(def.jdk_min === def.jdk_max) }
             }
           }}
         >
@@ -3409,12 +3509,12 @@ sha256sum StarRocks-3.2.10.${art.role}.tar.gz`}
             <Form.Item name="jdk_min" label="JDK 最低" style={{ flex: 1 }} rules={[{ pattern: /^(?:1\.8|\d*)$/, message: '填主版本号，如 11' }]}>
               <Input placeholder="11" />
             </Form.Item>
-            <Form.Item name="jdk_max" label="JDK 最高" style={{ flex: 1 }} rules={[{ pattern: /^(?:1\.8|\d*)$/, message: '填主版本号，如 17；留空不限' }]}>
+            <Form.Item hidden={fixedJdk} name="jdk_max" label="JDK 最高" style={{ flex: 1 }} rules={[{ pattern: /^(?:1\.8|\d*)$/, message: '填主版本号，如 17；留空不限' }]}>
               <Input placeholder="留空不限" />
             </Form.Item>
           </div>
           <div style={{ marginTop: -12, marginBottom: 16, fontSize: 12, color: '#888' }}>
-            按版本号自动填写：2.x 8–11；3.0–3.4 11–17；3.5+ 17+，可手改。修改仅更新目录。FE 初装、扩容及集群升级按范围选择本机 JDK，必要时从 OSS 安装并切换系统默认 Java。
+            3.2.10 默认仅 JDK 11。{!fixedJdk && <strong>最高版本留空时无上限，可能选用 JDK 21 或更高版本。</strong>}修改仅更新目录。FE 初装、扩容及集群升级按范围选择本机 JDK，必要时从 OSS 安装并切换系统默认 Java。
           </div>
           {editingRelease && <Form.Item name="enabled" label="启用" valuePropName="checked"><Switch /></Form.Item>}
           <Form.Item name="remark" label="备注"><Input /></Form.Item>
@@ -3617,7 +3717,7 @@ sha256sum StarRocks-3.2.10.${art.role}.tar.gz`}
           try {
             const payload = { ...ticketDraft.payload }
             if (riskPlan) Object.assign(payload, {
-              confirmed_cluster: v.confirmed_cluster, confirmed_version: riskPlan.version,
+              confirmed_cluster: v.confirmed_cluster,
               risk_confirmed: v.risk_confirmed, traffic_confirmed: v.traffic_confirmed,
             })
             if (ticketDraft.action === 'maintenance_enter') Object.assign(payload, { minutes: v.minutes, confirmed: v.confirmed })
@@ -3652,7 +3752,7 @@ sha256sum StarRocks-3.2.10.${art.role}.tar.gz`}
               message="永久移除 Follower 后，单节点故障容忍能力将从 1 降至 0"
               description={`剩余成员 ${riskPlan.remaining.join('、')}。FE 运行版本 ${riskPlan.version || "待核实"}。任一投票 FE 离线都可能导致集群不可用。`} />
             {!!feCheck.data?.warnings?.length && <Alert type="warning" showIcon style={{ marginBottom: 12 }}
-              message="可提交审批，执行前需解决以下问题"
+              message="状态提示，执行前将复核成员身份和多数派"
               description={feCheck.data.warnings.map((w, i) => <div key={i}>{w}</div>)} />}
             <Form.Item name="traffic_confirmed" valuePropName="checked" rules={[{ validator: (_, v) => v ? Promise.resolve() : Promise.reject(new Error('请先摘除流量')) }]}>
               <Checkbox>已完成目标节点业务流量摘除</Checkbox>
@@ -3681,7 +3781,7 @@ sha256sum StarRocks-3.2.10.${art.role}.tar.gz`}
               <Checkbox>强制 DROP（force_drop）</Checkbox>
             </Form.Item>
           )}
-          {['add_node', 'remove_node', 'restore_node'].includes(ticketDraft?.action || '') ? scaleApproverField : ticketApproverField}
+          {['add_node', 'remove_node', 'restore_node', 'repair_jdk'].includes(ticketDraft?.action || '') ? scaleApproverField : ticketApproverField}
           <Form.Item name="description" label="事由" rules={[{ required: !!riskPlan || ticketDraft?.action === 'maintenance_enter', whitespace: true }]}><Input.TextArea rows={2} /></Form.Item>
         </Form>
       </Modal>

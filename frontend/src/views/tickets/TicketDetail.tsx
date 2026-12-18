@@ -803,7 +803,7 @@ export default function TicketDetail() {
         fields.push(
           { key: 'risk', label: '高风险专项审批', kind: 'pre', value: '永久缩容 3 → 2，投票 FE 容错数 1 → 0。任一投票节点离线均可能导致集群不可用。' },
           { key: 'retained', label: '保留投票成员', value: approval.plan.remaining?.join('、') },
-          { key: 'version', label: '提交时 FE 运行版本', value: approval.plan.version || '待核实' },
+          { key: 'version', label: '保留 FE 运行版本', value: approval.plan.version || '待核实' },
           { key: 'confirmed', label: '申请人确认', value: [approval.confirmed_cluster, approval.traffic_confirmed && '已摘除流量', approval.risk_confirmed && '已确认风险'].filter(Boolean).join(' · ') },
         )
       }
@@ -1360,7 +1360,7 @@ export default function TicketDetail() {
         setApproverOptions(names.filter((name) => !excluded.has(String(name).toLowerCase())).map((name) => ({ value: name, label: name })))
         return
       }
-      const scale = item.issue_type === 'sr_cluster' && ['add_node', 'remove_node', 'restore_node'].includes(JSON.parse(item.sql_content || '{}').action)
+      const scale = item.issue_type === 'sr_cluster' && ['add_node', 'remove_node', 'restore_node', 'repair_jdk'].includes(JSON.parse(item.sql_content || '{}').action)
       const res = scale ? await api.get('/sr-cluster/approvers')
         : item.issue_type === 'dql' && (dqlPhase === 'dba' || dqlPhase === 'security')
         ? await api.get('/config/dql-approvers')

@@ -8,7 +8,7 @@ import (
 
 func TestSrTwoVoterInput(t *testing.T) {
 	p := &srcluster.TwoVoterPlan{Version: "v"}
-	input := map[string]any{"risk_confirmed": true, "traffic_confirmed": true, "confirmed_cluster": "prod", "confirmed_version": "v"}
+	input := map[string]any{"risk_confirmed": true, "traffic_confirmed": true, "confirmed_cluster": "prod"}
 	for key, value := range input {
 		delete(input, key)
 		if _, err := twoVoterInput(input, "cause", "prod", p); err == nil {

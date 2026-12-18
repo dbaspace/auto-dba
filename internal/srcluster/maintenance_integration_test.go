@@ -21,6 +21,7 @@ import (
 
 type mockMaintenanceFE struct {
 	server.EmptyHandler
+	fault     atomic.Bool
 	stopped   atomic.Bool
 	dropped   atomic.Bool
 	added     atomic.Bool
@@ -52,13 +53,16 @@ func (f *mockMaintenanceFE) HandleQuery(q string) (*mysql.Result, error) {
 		}
 	}
 	for i := range rows {
-		rows[i] = append(rows[i], "true")
+		rows[i] = append(rows[i], "true", "1958856103")
 	}
 	if f.added.Load() {
 		rows[2][2] = fmt.Sprint(f.joined.Load())
 		rows[2][7] = fmt.Sprint(f.joined.Load())
 	}
-	rs, err := mysql.BuildSimpleResultset([]string{"IP", "Role", "Alive", "ReplayedJournalId", "EditLogPort", "IsMaster", "Version", "Join"}, rows, false)
+	if f.fault.Load() && !f.dropped.Load() {
+		rows[2][2], rows[2][3], rows[2][6], rows[2][7] = "false", "0", nil, "false"
+	}
+	rs, err := mysql.BuildSimpleResultset([]string{"IP", "Role", "Alive", "ReplayedJournalId", "EditLogPort", "IsMaster", "Version", "Join", "ClusterId"}, rows, false)
 	return &mysql.Result{Resultset: rs}, err
 }
 
@@ -99,6 +103,12 @@ func TestSrMaintenanceRoundTrip(t *testing.T) {
 	var stops atomic.Int32
 	var failStart, failStop atomic.Bool
 	agent := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/sr/fe/inspect" {
+			var req map[string]string
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			fmt.Fprintf(w, "{\"home\":%q,\"verified\":true,\"major\":11,\"pid\":15,\"state\":\"active\"}", req["home"])
+			return
+		}
 		if r.URL.Path == "/v1/sr/fe/service" {
 			var req map[string]string
 			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
@@ -268,6 +278,7 @@ func TestSrMaintenanceRoundTrip(t *testing.T) {
 			t.Fatal(err)
 		}
 		defer db.DeleteSrNode(retained.ID)
+		fe.fault.Store(true)
 		p, err := engine.PrecheckFE(ctx, cl, n, "remove_node")
 		if err != nil || p.TwoVoter == nil {
 			t.Fatalf("precheck %+v %v", p, err)
@@ -299,6 +310,18 @@ func TestSrMaintenanceRoundTrip(t *testing.T) {
 		if wait(id) != store.SrChangeFailed || fe.mutations.Load() != 1 || stops.Load() != 1 {
 			t.Fatal("expected partial failure after DROP")
 		}
+		leader := &store.SrNode{Host: "127.0.0.1", EditPort: 9010, ClusterID: cl.ID, Component: "fe", IsPrimaryFE: true, Status: "ready"}
+		if err = db.CreateSrNode(leader); err != nil {
+			t.Fatal(err)
+		}
+		defer db.DeleteSrNode(leader.ID)
+		diff, x := engine.PreviewFEMembers(ctx, cl)
+		if x != nil || len(diff.Missing) != 1 || diff.Missing[0].ID != n.ID {
+			t.Fatalf("preview %+v %v", diff, x)
+		}
+		if _, x = engine.CleanMissingFE(ctx, cl, *n, diff.Key, "test"); x == nil {
+			t.Fatal("cleaned a target with active issue")
+		}
 		failStop.Store(false)
 		if err = engine.RetryChange(id); err != nil {
 			t.Fatal(err)
@@ -311,6 +334,43 @@ func TestSrMaintenanceRoundTrip(t *testing.T) {
 		}
 		if node, x := db.GetSrNode(retained.ID); x != nil || node == nil || node.Status != store.SrNodeReady || node.AgentID != other.ID {
 			t.Fatalf("retained FE changed %+v %v", node, x)
+		}
+		if err = db.UpdateIssueStatus(issue.ID, store.StatusExecuted, ""); err != nil {
+			t.Fatal(err)
+		}
+		shadow := *n
+		shadow.ID = ""
+		shadow.Status = store.SrNodeFailed
+		if err = db.CreateSrNode(&shadow); err != nil {
+			t.Fatal(err)
+		}
+		before := fe.mutations.Load()
+		pending := shadow
+		pending.ID = ""
+		pending.Host = "127.0.0.9"
+		pending.Status = store.SrNodePending
+		if err = db.CreateSrNode(&pending); err != nil {
+			t.Fatal(err)
+		}
+		defer db.DeleteSrNode(pending.ID)
+		snapshot, x := engine.PreviewFEMembers(ctx, cl)
+		if x != nil || len(snapshot.Missing) != 1 || snapshot.Missing[0].ID != shadow.ID {
+			t.Fatal(snapshot, x)
+		}
+		if _, x = engine.CleanMissingFE(ctx, cl, shadow, "stale", "test"); x == nil {
+			t.Fatal("stale preview")
+		}
+		if _, x = engine.CleanMissingFE(ctx, cl, shadow, snapshot.Key, "test"); x != nil {
+			t.Fatal(x)
+		}
+		if got, x := db.GetSrNode(shadow.ID); x != nil || got != nil || fe.mutations.Load() != before || stops.Load() != 2 {
+			t.Fatal("cleanup mutated production state", got, x)
+		}
+		current := []store.SrNode{*leader, *retained, shadow}
+		cp := *cl
+		identity, _, x := engine.AlignRegistration(ctx, &cp, current)
+		if x != nil || identity != "1958856103" || !current[0].IsPrimaryFE || current[2].Status != "detached" {
+			t.Fatal(current, x)
 		}
 		for _, key := range []string{"restart_node_a", "rollback_node_a"} {
 			voter := &store.SrNode{Host: "127.0.0.2", Component: "fe"}

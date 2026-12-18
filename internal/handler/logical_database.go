@@ -9,14 +9,108 @@ import (
 	"strings"
 )
 
+type logicalScope struct {
+	platform bool
+	Tenant   string `json:"tenant"`
+	Write    bool   `json:"write"`
+	Global   bool   `json:"global"`
+}
+
+// Resolve the authenticated session first. Impersonation is always scoped to
+// the working tenant, including for platform administrators.
+func (h *TicketHandler) logicalAccess(c *gin.Context) (logicalScope, bool) {
+	uid, tid := middleware.UserID(c), middleware.TenantID(c)
+	scope := logicalScope{Tenant: tid}
+	fail := func(code int, msg string) (logicalScope, bool) {
+		c.JSON(code, gin.H{"message": msg})
+		return logicalScope{}, false
+	}
+	if uid == "" {
+		return fail(403, "无法识别当前用户")
+	}
+	platform, err := h.Store.UserIsPlatformAdmin(uid)
+	if err != nil {
+		return fail(500, "查询平台管理权限失败")
+	}
+	impersonating := middleware.IsImpersonating(c)
+	if impersonating && !platform {
+		return fail(403, "无效的租户模式会话")
+	}
+	scope.Global = !impersonating && (platform || h.canViewPlatformWorkbench(c))
+	target := strings.TrimSpace(c.Query("tenant"))
+	if target != "" && target != tid {
+		if !scope.Global {
+			return fail(403, "不能跨租户访问逻辑库")
+		}
+		scope.Tenant = target
+	}
+	if scope.Tenant == "" {
+		return fail(400, "请先选择工作租户")
+	}
+	scope.platform = platform
+	scope.Write = platform
+	if !platform && scope.Tenant == tid {
+		scope.Write, err = h.Store.UserIsTenantAdmin(uid, tid)
+		if err != nil {
+			return fail(500, "查询租户管理权限失败")
+		}
+	}
+	if !scope.Global && !scope.Write {
+		return fail(403, "当前账号没有逻辑库查看权限")
+	}
+	if c.Request.Method != "GET" && !scope.Write {
+		return fail(403, "当前账号仅可查看该租户的逻辑库")
+	}
+	return scope, true
+}
+
 func (h *TicketHandler) LogicalDatabases(c *gin.Context) {
-	tid := middleware.TenantID(c)
-	admin, _ := h.Store.UserIsTenantAdmin(middleware.UserID(c), tid)
-	if tid == "" || auditScope(h.Store, c) || (!admin && !h.canManageRelease(c)) {
-		c.JSON(403, gin.H{"message": "请在目标租户使用管理员账号维护逻辑库"})
+	scope, ok := h.logicalAccess(c)
+	if !ok {
 		return
 	}
+	tid := scope.Tenant
 	fail := func() { c.JSON(500, gin.H{"message": "读取逻辑库配置失败"}) }
+	if c.Query("access") == "1" && c.Request.Method == "GET" {
+		c.JSON(200, scope)
+		return
+	}
+	tenant, err := h.Store.GetTenant(tid)
+	if err != nil {
+		fail()
+		return
+	}
+	if tenant == nil || tenant.Status != store.TenantStatusActive {
+		c.JSON(403, gin.H{"message": "目标租户不可用"})
+		return
+	}
+	var options []gin.H
+	if c.Request.Method == "GET" && scope.Global {
+		tenants, err := h.Store.ListTenants()
+		if err != nil {
+			fail()
+			return
+		}
+		service := c.Query("service")
+		authorized := map[string]bool{}
+		if service != "" {
+			authorized, err = h.Store.ActiveServiceTenantIDs(service)
+			if err != nil {
+				fail()
+				return
+			}
+		}
+		for _, t := range tenants {
+			if t.Status == store.TenantStatusActive && (service == "" || authorized[t.ID]) {
+				options = append(options, gin.H{"value": t.ID, "label": t.Name})
+			}
+		}
+		if service != "" && !authorized[tid] && c.Query("tenant") == "" && len(options) > 0 {
+			tid = options[0]["value"].(string)
+			scope.Tenant = tid
+			scope.Write = scope.platform
+		}
+	}
 	databases, err := h.Store.ReleaseDatabases(tid)
 	if err != nil {
 		fail()
@@ -42,6 +136,10 @@ func (h *TicketHandler) LogicalDatabases(c *gin.Context) {
 		fail()
 		return
 	}
+	if id := c.Query("service"); id != "" && !slices.ContainsFunc(services, func(s store.BizService) bool { return s.ID == id }) {
+		c.JSON(400, gin.H{"message": "所选服务未授权给目标租户或已停用，请先核对服务授权"})
+		return
+	}
 	if c.Request.Method == "GET" {
 		logical, err := h.Store.LogicalDatabases(tid)
 		if err != nil {
@@ -53,22 +151,51 @@ func (h *TicketHandler) LogicalDatabases(c *gin.Context) {
 			fail()
 			return
 		}
-		c.JSON(200, gin.H{"data": logical, "targets": targets, "services": services, "strict": strict})
+		c.JSON(200, gin.H{"data": logical, "targets": targets, "services": services, "strict": strict, "scope": scope, "tenants": options})
 		return
 	}
 	var req struct {
 		store.LogicalDatabase
-		Action string `json:"action"`
-		Strict bool   `json:"strict"`
+		Action string                     `json:"action"`
+		Strict bool                       `json:"strict"`
+		Edits  []store.LogicalServiceEdit `json:"edits"`
 	}
 	if c.ShouldBindJSON(&req) != nil {
 		c.JSON(400, gin.H{"message": "参数错误"})
 		return
 	}
 	l := req.LogicalDatabase
+	if l.Tenant != "" && l.Tenant != tid {
+		c.JSON(403, gin.H{"message": "提交租户与工作租户不一致"})
+		return
+	}
 	l.Tenant = tid
+	if l.ID != "" {
+		groups, err := h.Store.LogicalDatabases(tid)
+		if err != nil {
+			fail()
+			return
+		}
+		if !slices.ContainsFunc(groups, func(g store.LogicalDatabase) bool { return g.ID == l.ID }) {
+			c.JSON(403, gin.H{"message": "逻辑库不属于目标租户"})
+			return
+		}
+	}
 	l.Name = strings.TrimSpace(l.Name)
 	switch req.Action {
+	case "service":
+		id := c.Query("service")
+		if id == "" || len(req.Edits) == 0 {
+			c.JSON(400, gin.H{"message": "请选择服务和逻辑库"})
+			return
+		}
+		slices.SortFunc(req.Edits, func(a, b store.LogicalServiceEdit) int { return strings.Compare(a.ID, b.ID) })
+		if err := h.Store.EditLogicalService(tid, id, middleware.Username(c), req.Edits); err != nil {
+			c.JSON(409, gin.H{"message": "逻辑库已变化或不属于当前租户，请刷新后重试"})
+			return
+		}
+		c.JSON(200, gin.H{"ok": true})
+		return
 	case "policy":
 		l = store.LogicalDatabase{Tenant: tid}
 	case "delete":

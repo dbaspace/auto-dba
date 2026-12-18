@@ -93,6 +93,9 @@ func (e *Engine) ApplyConfToNode(ctx context.Context, cl *store.SrCluster, n *st
 }
 
 func (e *Engine) stepPutConf(ctx context.Context, cl *store.SrCluster, n *store.SrNode, step *store.SrChangeStep) error {
+	if err := e.verifyHome(ctx, cl, n); err != nil {
+		return err
+	}
 	msg, err := e.ApplyConfToNode(ctx, cl, n, step.ChangeID, step.ID)
 	if err != nil {
 		return err

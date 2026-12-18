@@ -24,11 +24,8 @@ func TestTwoVoterPolicy(t *testing.T) {
 		t.Fatal(err)
 	}
 	for name, edit := range map[string]func([]procVersionRow){
-		"offline target":  func(r []procVersionRow) { r[2].Alive = "false" },
-		"leader":          func(r []procVersionRow) { r[0].Role, r[2].Role = "FOLLOWER", "LEADER" },
-		"mixed versions":  func(r []procVersionRow) { r[2].Version = "wrong" },
-		"unknown version": func(r []procVersionRow) { r[1].Version = "" },
-		"offline voter":   func(r []procVersionRow) { r[0].Alive = "false" },
+		"leader":        func(r []procVersionRow) { r[0].Role, r[2].Role = "FOLLOWER", "LEADER" },
+		"offline voter": func(r []procVersionRow) { r[0].Alive = "false" },
 	} {
 		t.Run(name, func(t *testing.T) {
 			rows := append([]procVersionRow{}, voters...)
@@ -64,9 +61,9 @@ func TestTwoVoterSubmission(t *testing.T) {
 	}{
 		{"lag", func(r []procVersionRow) { r[1].ReplayedJournalID = "1" }, true, true},
 		{"unknown journals", func(r []procVersionRow) { r[0].ReplayedJournalID = ""; r[1].ReplayedJournalID = "-" }, true, true},
-		{"offline target", func(r []procVersionRow) { r[2].Alive = "false" }, true, false},
+		{"offline target", func(r []procVersionRow) { r[2].Alive = "false"; r[2].Join = "false"; r[2].Version = "" }, true, true},
 		{"offline retained", func(r []procVersionRow) { r[1].Alive = "false" }, true, false},
-		{"unknown version", func(r []procVersionRow) { r[2].Version = "" }, true, false},
+		{"unknown version", func(r []procVersionRow) { r[2].Version = ""; r[1].Version = "different" }, true, true},
 		{"offline leader", func(r []procVersionRow) { r[0].Alive = "false" }, false, false},
 		{"two leaders", func(r []procVersionRow) { r[1].Role = "LEADER" }, false, false},
 		{"target leader", func(r []procVersionRow) { r[0].Role, r[2].Role = "FOLLOWER", "LEADER" }, false, false},

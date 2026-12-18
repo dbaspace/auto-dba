@@ -280,6 +280,22 @@ func (e *Engine) runCheckedStep(ctx context.Context, ch *store.SrChange, cl *sto
 	}
 	if n != nil && n.Component == "fe" && !e.Cfg.DryRun {
 		switch {
+		case ch.Type == store.SrChangeStartNode && strings.HasPrefix(s.StepKey, "start_node_") && !n.IsPrimaryFE:
+			rows, x := e.feRows(ctx, cl)
+			if x == nil {
+				t, x := feTarget(rows, n)
+				if x != nil {
+					return x
+				}
+				if t == nil {
+					return fmt.Errorf("目标已脱离集群，请先核对成员")
+				}
+				if t.Join != "" && !procTruthy(t.Join) {
+					return e.startManagedFE(ctx, cl, n, s, false)
+				}
+			} else if n.Status == store.SrNodePending || n.Status == "joining" || n.Status == store.SrNodeFailed {
+				return x
+			}
 		case strings.HasPrefix(s.StepKey, "restart_node_") || ch.Type == store.SrChangeStopNode && strings.HasPrefix(s.StepKey, "stop_node_"):
 			prod := e.ProductionFE(cl)
 			if ch.Type == store.SrChangeStopNode && prod {

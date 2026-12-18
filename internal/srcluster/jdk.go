@@ -25,6 +25,9 @@ var (
 // DefaultJDKRange 按 StarRocks 版本号给出默认 JDK 范围（max=0 表示不限上限）：
 // 2.x → 8–11；3.0–3.4 → 11–17；3.5+ → 17+。
 func DefaultJDKRange(version string) (min, max int) {
+	if strings.SplitN(strings.TrimPrefix(strings.TrimSpace(version), "v"), "-", 2)[0] == "3.2.10" {
+		return 11, 11
+	}
 	m := srVersionRe.FindStringSubmatch(version)
 	if m == nil {
 		return 11, 0
@@ -113,6 +116,8 @@ func jdkInRange(major, min, max int) bool {
 // JDKRangeText 11–17 / 17+。
 func JDKRangeText(min, max int) string {
 	switch {
+	case min > 0 && min == max:
+		return fmt.Sprintf("仅 JDK %d", min)
 	case min > 0 && max > 0:
 		return fmt.Sprintf("%d–%d", min, max)
 	case min > 0:
@@ -384,6 +389,11 @@ func (e *Engine) stepJDKPrepare(ctx context.Context, cl *store.SrCluster, nodes 
 	rel, err := e.Store.GetSrRelease(rid)
 	if err != nil || rel == nil {
 		return fmt.Errorf("目标版本不存在（release_id=%s）", rid)
+	}
+	for i := range nodes {
+		if err := e.verifyHome(ctx, cl, &nodes[i]); err != nil {
+			return err
+		}
 	}
 	min, max := releaseJDKRange(rel)
 	results := e.evalClusterJDK(ctx, cl, nodes, rel)

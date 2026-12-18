@@ -267,6 +267,7 @@ export default function Databases() {
   const [assignRows, setAssignRows] = useState<DatabaseRow[]>([])
   const [assignTid, setAssignTid] = useState('')
   const [assigning, setAssigning] = useState(false)
+  const [logicalAccess, setLogicalAccess] = useState(false)
   const [selectedKeys, setSelectedKeys] = useState<React.Key[]>([])
   const { hasUrn } = usePermission()
   const canEdit = hasUrn(Perm.databases.edit)
@@ -451,7 +452,7 @@ export default function Databases() {
   useEffect(() => {
     setPage(1)
     setSelectedKeys([])
-  }, [activeType, dbNameQ, approverQ, domainFilter, envFilter, tenantFilter])
+  }, [currentTenantId, impersonating, activeType, dbNameQ, approverQ, domainFilter, envFilter, tenantFilter])
 
   useEffect(() => {
     void loadTemplates(currentTenantId)
@@ -1293,7 +1294,8 @@ export default function Databases() {
   return (
     <div className="ops-page">
       <div className="ops-filters db-filters">
-        {canEdit && <LogicalDatabases/>}
+        <LogicalDatabases selected={selectedKeys.map(String)} onAccess={setLogicalAccess}
+          tenantForSelection={() => resolveSelectedRows()?.map(rowTenantId)} />
         <div className="filter-item filter-item-fixed">
           <span className="label">环境：</span>
           <Select
@@ -1510,7 +1512,7 @@ export default function Databases() {
           scroll={{ y: 'calc(100% - 47px)' }}
           style={{ height: '100%' }}
           rowSelection={
-            impersonating || canEdit || canDelete
+            impersonating || canEdit || canDelete || logicalAccess
               ? {
                   selectedRowKeys: selectedKeys,
                   preserveSelectedRowKeys: true,

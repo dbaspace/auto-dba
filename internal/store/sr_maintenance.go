@@ -115,5 +115,5 @@ func (d *DB) ClaimSrNotice(m SrMaintenance, now int64) (bool, error) {
 
 // SetSrPowerStatus does not overwrite roles or addresses updated by live probes.
 func (d *DB) SetSrPowerStatus(id, status string) error {
-	return maintenanceUpdated(d.Exec("UPDATE tbl_sr_nodes SET status=?,updated_at=? WHERE id=? AND component='fe'", status, nowSR(), id))
+	return maintenanceUpdated(d.Exec("UPDATE tbl_sr_nodes SET status=?,updated_at=? WHERE id=? AND component='fe' AND status<>'archived'", status, nowSR(), id))
 }

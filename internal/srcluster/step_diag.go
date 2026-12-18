@@ -174,11 +174,28 @@ func (e *Engine) clusterOf(n *store.SrNode) *store.SrCluster {
 
 // startUnitWithDiag reset-failed（忽略错误，旧 Agent 不支持）→ start；失败时附诊断信息。
 func (e *Engine) startUnitWithDiag(ctx context.Context, auth AgentAuth, cl *store.SrCluster, n *store.SrNode, unit, action string, step *store.SrChangeStep) (*JobResp, error) {
+	lo, hi := 0, 0
+	if n != nil && cl != nil && n.Component == "fe" && !e.Cfg.DryRun && (cl.Version != "" || cl.ReleaseID != "") && !strings.HasPrefix(step.StepKey, "rollback_node_") {
+		if err := e.verifyHome(ctx, cl, n); err != nil {
+			return nil, err
+		}
+		d, min, max, err := e.javaPlan(ctx, cl, n)
+		if err != nil {
+			return nil, err
+		}
+		if d.Status != jdkOK {
+			return nil, fmt.Errorf("启动前请修复 JDK：%s", d.Message)
+		}
+		lo, hi = min, max
+	}
 	if action == "" {
 		action = "start"
 	}
 	_, _ = e.Agent.SystemdCtrl(ctx, auth, SystemdCtrlReq{Action: "reset-failed", Unit: unit, ChangeID: step.ChangeID, StepID: step.ID, DryRun: e.Cfg.DryRun})
 	resp, err := e.Agent.SystemdCtrl(ctx, auth, SystemdCtrlReq{Action: action, Unit: unit, ChangeID: step.ChangeID, StepID: step.ID, DryRun: e.Cfg.DryRun})
+	if err == nil && lo > 0 {
+		err = e.validateRuntime(ctx, cl, n, lo, hi)
+	}
 	if err == nil {
 		return resp, nil
 	}

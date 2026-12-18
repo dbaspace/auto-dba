@@ -1810,6 +1810,7 @@ export default function CdcDetail() {
       {(tab === 'debezium' || debeziumSeen) && task.id && (
         <Card size="small" className="cdc-card wide" style={{ display: tab === 'debezium' ? undefined : 'none' }}>
           <CdcDebeziumConfigTab
+            key={task.id}
             taskId={task.id}
             extra={extra}
             pending={pending}

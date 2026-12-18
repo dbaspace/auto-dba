@@ -39,7 +39,7 @@ type SrClusterTicketPayload struct {
 
 func validSrClusterTicketAction(a string) bool {
 	switch strings.ToLower(strings.TrimSpace(a)) {
-	case "add_node", "cluster_reinit", "upgrade", "remove_node", "restore_node", store.SrMaintenanceEnter:
+	case "repair_jdk", "add_node", "cluster_reinit", "upgrade", "remove_node", "restore_node", store.SrMaintenanceEnter:
 		return true
 	default:
 		return false
@@ -48,6 +48,8 @@ func validSrClusterTicketAction(a string) bool {
 
 func srClusterActionLabel(a string) string {
 	switch strings.ToLower(strings.TrimSpace(a)) {
+	case "repair_jdk":
+		return "修复 FE 主机 JDK"
 	case "add_node":
 		return "添加/加入节点"
 	case "cluster_reinit":
@@ -104,6 +106,22 @@ func (h *SrClusterHandler) CreateTicket(c *gin.Context) {
 	}
 
 	switch action {
+	case "repair_jdk":
+		id, _ := body["node_id"].(string)
+		n, x := h.Store.GetSrNode(id)
+		if x != nil || n == nil || n.ClusterID != cl.ID || n.Component != "fe" {
+			c.JSON(400, gin.H{"message": "目标 FE 不存在"})
+			return
+		}
+		plan, x := h.eng().JDKRepairPlan(c.Request.Context(), cl, n)
+		if x != nil {
+			c.JSON(409, gin.H{"message": x.Error()})
+			return
+		}
+		tp.Node = n
+		tp.Host = n.Host
+		tp.NodeID = id
+		tp.JDKPlan = plan + "。会切换目标主机系统 Java 和 javac，影响同机服务，不重启 FE。"
 	case "add_node":
 		var added *store.SrNode
 		nodeID, _ := body["node_id"].(string)
@@ -205,6 +223,16 @@ func (h *SrClusterHandler) CreateTicket(c *gin.Context) {
 				issue.TenantID = tid
 			}
 		})
+		unlock, ok, lockErr := h.Store.TryAdvisoryLock(c.Request.Context(), "sr-fe:"+cl.ID)
+		if lockErr != nil || !ok {
+			c.JSON(409, gin.H{"message": "集群正在变更，请稍后提交"})
+			return
+		}
+		defer unlock()
+		if live, x := h.Store.GetSrCluster(cl.ID); x != nil || live == nil {
+			c.JSON(409, gin.H{"message": "登记已变化，请刷新"})
+			return
+		}
 		if err := h.Store.CreateIssue(issue); err != nil {
 			c.JSON(http.StatusInternalServerError, gin.H{"message": err.Error()})
 			return
@@ -448,6 +476,21 @@ func (h *SrClusterHandler) ExecuteSrClusterTicket(ctx context.Context, it *store
 	}
 
 	switch strings.ToLower(strings.TrimSpace(tp.Action)) {
+	case "repair_jdk":
+		cl, x := h.Store.GetSrClusterInTenant(tp.ClusterID, it.TenantID)
+		if x != nil || cl == nil || tp.Node == nil || tp.Node.ID != tp.NodeID || tp.Host != tp.Node.Host || it.Status != store.StatusRunning || it.DBName != cl.ID || it.TenantID != cl.TenantID {
+			res.Success = false
+			res.Message = "JDK 修复工单或目标无效"
+			return res, nil
+		}
+		msg, x := eng.RepairJDK(ctx, cl, tp.Node, strings.TrimSuffix(tp.JDKPlan, "。会切换目标主机系统 Java 和 javac，影响同机服务，不重启 FE。"))
+		if x != nil {
+			res.Success = false
+			msg = x.Error()
+		}
+		res.Message = msg
+		_ = h.Store.AppendTenantAudit(cl.TenantID, it.Submitter, "sr.jdk.repair", it.ID+" "+tp.Host+" "+msg)
+		return res, nil
 	case "add_node":
 		nodeID := strings.TrimSpace(tp.NodeID)
 		if nodeID == "" {
@@ -531,8 +574,8 @@ func persistTicketProgress(st *store.DB, issueID string, res *ticketexec.Result,
 }
 
 func twoVoterInput(body map[string]any, reason, name string, plan *srcluster.TwoVoterPlan) (*srcluster.TwoVoterApproval, error) {
-	if strings.TrimSpace(reason) == "" || body["risk_confirmed"] != true || body["traffic_confirmed"] != true || body["confirmed_cluster"] != name || body["confirmed_version"] != plan.Version {
-		return nil, fmt.Errorf("3 → 2 为高风险永久缩容，请重新核对实际版本、集群名称、流量和故障风险，并填写原因")
+	if strings.TrimSpace(reason) == "" || body["risk_confirmed"] != true || body["traffic_confirmed"] != true || body["confirmed_cluster"] != name {
+		return nil, fmt.Errorf("3 → 2 为高风险永久缩容，请重新核对集群名称、流量和故障风险，并填写原因")
 	}
 	return &srcluster.TwoVoterApproval{Plan: *plan, RiskConfirmed: true, TrafficConfirmed: true, ClusterName: name}, nil
 }
