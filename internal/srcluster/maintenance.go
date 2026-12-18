@@ -251,10 +251,30 @@ func (e *Engine) runCheckedStep(ctx context.Context, ch *store.SrChange, cl *sto
 		if n == nil || n.Component != "fe" {
 			return fmt.Errorf("扩容目标 FE 缺失")
 		}
+		if strings.HasPrefix(s.StepKey, "prepare_fe_") {
+			if _, err := e.CheckFE(ctx, cl, n, "add_node"); err != nil {
+				return err
+			}
+		}
+		nodes = []store.SrNode{*n}
 		if feRole(n) == "FOLLOWER" {
-			nodes = []store.SrNode{*n}
 			if s.StepKey == "verify_frontends" {
 				return e.waitAddedFollower(ctx, cl, n, s)
+			}
+		}
+	}
+	// Pending changes created before managed FE units have no preparation step.
+	if n != nil && (s.StepKey == "bootstrap_fe_primary" || strings.HasPrefix(s.StepKey, "start_follower_")) {
+		prepared := false
+		for _, st := range ch.Steps {
+			if st.StepKey == "prepare_fe_"+n.ID {
+				prepared = true
+				break
+			}
+		}
+		if !prepared {
+			if err := e.stepPrepareFE(ctx, cl, n, s); err != nil {
+				return err
 			}
 		}
 	}

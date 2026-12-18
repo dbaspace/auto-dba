@@ -394,12 +394,14 @@ func buildInitSteps(nodes []store.SrNode, primary *store.SrNode) []store.SrChang
 	}
 	add("agents_health", "探活全部 Node Agent", "")
 	add("precheck_all", "分角色预检", "")
+	add("prepare_fe_"+primary.ID, "准备首 FE 软件、JDK 和服务", primary.ID)
 	add("bootstrap_fe_primary", "首 FE 装机与启动", primary.ID)
 	add("wait_fe_ready", "等待首 FE:9030 就绪", primary.ID)
 	for _, n := range nodes {
 		if n.Component != "fe" || n.ID == primary.ID {
 			continue
 		}
+		add("prepare_fe_"+n.ID, "准备 FE 软件、JDK 和服务 "+n.Host, n.ID)
 		add("add_follower_"+n.ID, "ADD "+feRole(&n)+" "+n.Host, n.ID)
 		add("start_follower_"+n.ID, "从 FE --helper 启动", n.ID)
 	}
@@ -593,6 +595,23 @@ func (e *Engine) runChange(changeID string) {
 		fail(fmt.Errorf("专项下线步骤不完整"))
 		return
 	}
+	if changeUpdatesClusterLifecycle(ch.Type) && !e.Cfg.DryRun {
+		// Check all FE agents before a reinitialization can stop any service.
+		for i := range nodes {
+			n := &nodes[i]
+			if n.Component != "fe" {
+				continue
+			}
+			if err := e.checkMaintenanceAgent(n); err != nil {
+				fail(err)
+				return
+			}
+			if _, err := e.feService(ctx, cl, n, "check", "", ch.ID); err != nil {
+				fail(err)
+				return
+			}
+		}
+	}
 	if err := e.guardDisruptiveFE(ctx, cl, ch, nodeByID); err != nil {
 		fail(err)
 		return
@@ -673,12 +692,14 @@ func (e *Engine) execStep(ctx context.Context, cl *store.SrCluster, nodeByID map
 		return e.stepPrecheckAll(ctx, cl, nodes, step)
 	case key == "jdk_prepare":
 		return e.stepJDKPrepare(ctx, cl, nodes, step)
+	case strings.HasPrefix(key, "prepare_fe_"):
+		return e.stepPrepareFE(ctx, cl, nodeByID[step.NodeID], step)
 	case key == "bootstrap_fe_primary":
 		n := nodeByID[step.NodeID]
 		if n == nil {
 			return fmt.Errorf("首 FE 节点缺失")
 		}
-		return e.stepBootstrapFE(ctx, cl, n, step)
+		return e.startManagedFE(ctx, cl, n, step, true)
 	case key == "wait_fe_ready":
 		return e.stepWaitFEReady(ctx, cl, step)
 	case strings.HasPrefix(key, "add_follower_"):
@@ -692,7 +713,7 @@ func (e *Engine) execStep(ctx context.Context, cl *store.SrCluster, nodeByID map
 		if n == nil {
 			return fmt.Errorf("节点缺失")
 		}
-		return e.stepStartFollower(ctx, cl, n, step)
+		return e.startManagedFE(ctx, cl, n, step, false)
 	case key == "verify_frontends":
 		return e.stepShowProc(ctx, cl, "/frontends", upgradeTargetVersion(e.Store, step.ChangeID), step)
 	case strings.HasPrefix(key, "init_be_"):
@@ -845,7 +866,7 @@ func (e *Engine) stepPrecheckAll(ctx context.Context, cl *store.SrCluster, nodes
 		if err != nil {
 			return err
 		}
-		req := PrecheckReq{Role: n.Component, ChangeID: step.ChangeID, StepID: step.ID,
+		req := PrecheckReq{ManagedJDK: n.Component == "fe", Role: n.Component, ChangeID: step.ChangeID, StepID: step.ID,
 			HTTPPort: n.HTTPPort, QueryPort: cl.FeQueryPort, EditPort: n.EditPort, HBPort: n.HeartbeatPort}
 		if n.Component == "fe" && req.HTTPPort <= 0 {
 			req.HTTPPort = cl.FeHTTPPort
@@ -939,70 +960,6 @@ func (e *Engine) installRoleArtifactWithOpts(ctx context.Context, cl *store.SrCl
 	}
 	if resp != nil && resp.Message != "" {
 		step.LogText = resp.Message
-	}
-	return nil
-}
-
-func (e *Engine) stepBootstrapFE(ctx context.Context, cl *store.SrCluster, n *store.SrNode, step *store.SrChangeStep) error {
-	auth, err := e.agentAuth(n.AgentID)
-	if err != nil {
-		return err
-	}
-	soft := n.SoftwarePath
-	if soft == "" {
-		soft = softwareBaseForRole(e.Store, cl, "fe") + "/fe"
-	}
-	unit := n.SystemdUnit
-	if unit == "" {
-		unit = fmt.Sprintf("fe-%d", cl.FeQueryPort)
-	}
-	if _, err := e.Agent.EnsureFS(ctx, auth, EnsureFSReq{Paths: []string{filepath.Dir(soft)}, ChangeID: step.ChangeID, StepID: step.ID}); err != nil {
-		return err
-	}
-	if err := e.installRoleArtifact(ctx, cl, auth, "fe", soft, step); err != nil {
-		return err
-	}
-	n.SoftwarePath = soft
-	if confLog, err := e.ApplyConfToNode(ctx, cl, n, step.ChangeID, step.ID); err != nil {
-		return fmt.Errorf("写入 fe.conf: %w", err)
-	} else if confLog != "" {
-		step.LogText = confLog
-	}
-	unitBody := fmt.Sprintf(`[Unit]
-Description=StarRocks FE %d
-After=network.target
-
-[Service]
-Type=forking
-ExecStart=%s/bin/start_fe.sh --daemon
-ExecStop=%s/bin/stop_fe.sh
-Restart=on-failure
-LimitNOFILE=65535
-
-[Install]
-WantedBy=multi-user.target
-`, cl.FeQueryPort, soft, soft)
-	if _, err := e.Agent.SystemdInstall(ctx, auth, map[string]any{
-		"unit": unit, "content": unitBody, "change_id": step.ChangeID, "step_id": step.ID, "dry_run": e.Cfg.DryRun,
-	}); err != nil {
-		return err
-	}
-	if _, err := e.Agent.SystemdCtrl(ctx, auth, SystemdCtrlReq{Action: "enable", Unit: unit, ChangeID: step.ChangeID, StepID: step.ID, DryRun: e.Cfg.DryRun}); err != nil {
-		return err
-	}
-	n.SoftwarePath = soft
-	if _, err := e.startUnitWithDiag(ctx, auth, cl, n, unit, "start", step); err != nil {
-		return err
-	}
-	n.Status = store.SrNodeReady
-	n.SystemdUnit = unit
-	_ = e.Store.UpdateSrNode(n)
-	if strings.TrimSpace(cl.FeHost) == "" {
-		cl.FeHost = n.Host
-		_ = e.Store.UpdateSrCluster(cl)
-	}
-	if step.LogText == "" {
-		step.LogText = "bootstrap fe ok unit=" + unit
 	}
 	return nil
 }
@@ -1111,62 +1068,6 @@ func (e *Engine) stepAddFollower(ctx context.Context, cl *store.SrCluster, n *st
 		return err
 	}
 	step.LogText = q
-	return nil
-}
-
-func (e *Engine) stepStartFollower(ctx context.Context, cl *store.SrCluster, n *store.SrNode, step *store.SrChangeStep) error {
-	auth, err := e.agentAuth(n.AgentID)
-	if err != nil {
-		return err
-	}
-	soft := n.SoftwarePath
-	if soft == "" {
-		soft = softwareBaseForRole(e.Store, cl, "fe") + "/fe"
-	}
-	helperHost := cl.FeHost
-	helperPort := cl.FeEditPort
-	cmd := soft + "/bin/start_fe.sh"
-	args := []string{"--helper", fmt.Sprintf("%s:%d", helperHost, helperPort), "--daemon"}
-	if _, err := e.Agent.EnsureFS(ctx, auth, EnsureFSReq{Paths: []string{filepath.Dir(soft)}, ChangeID: step.ChangeID, StepID: step.ID}); err != nil {
-		return err
-	}
-	if err := e.installRoleArtifact(ctx, cl, auth, "fe", soft, step); err != nil {
-		return err
-	}
-	n.SoftwarePath = soft
-	if confLog, err := e.ApplyConfToNode(ctx, cl, n, step.ChangeID, step.ID); err != nil {
-		return fmt.Errorf("写入 fe.conf: %w", err)
-	} else if confLog != "" {
-		step.LogText = confLog
-	}
-	if _, err := e.Agent.Exec(ctx, auth, ExecReq{Command: cmd, Args: args, ChangeID: step.ChangeID, StepID: step.ID, DryRun: e.Cfg.DryRun}); err != nil {
-		return err
-	}
-	unit := n.SystemdUnit
-	if unit == "" {
-		unit = fmt.Sprintf("fe-%d", cl.FeQueryPort)
-	}
-	unitBody := fmt.Sprintf(`[Unit]
-Description=StarRocks FE follower
-After=network.target
-[Service]
-Type=forking
-ExecStart=%s/bin/start_fe.sh --helper %s:%d --daemon
-Restart=on-failure
-[Install]
-WantedBy=multi-user.target
-`, soft, helperHost, helperPort)
-	if _, err := e.Agent.SystemdInstall(ctx, auth, map[string]any{"unit": unit, "content": unitBody, "dry_run": e.Cfg.DryRun}); err != nil {
-		return err
-	}
-	if _, err := e.Agent.SystemdCtrl(ctx, auth, SystemdCtrlReq{Action: "enable", Unit: unit, DryRun: e.Cfg.DryRun}); err != nil {
-		return err
-	}
-	n.Status = store.SrNodeReady
-	n.SoftwarePath = soft
-	n.SystemdUnit = unit
-	_ = e.Store.UpdateSrNode(n)
-	step.LogText = fmt.Sprintf("helper %s:%d", helperHost, helperPort)
 	return nil
 }
 

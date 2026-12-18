@@ -113,6 +113,7 @@ const ITEM_LABEL: Record<string, string> = {
   agent_online: 'Agent 在线',
   duplicate: '重复节点',
   role_rule: '角色规则',
+  fe_jdk: 'FE 启动 JDK',
   fe_count: 'FE 数量',
   fe_topology: 'FE 成员检查',
   fe_leader: 'Leader 状态',

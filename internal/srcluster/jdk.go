@@ -43,6 +43,9 @@ func DefaultJDKRange(version string) (min, max int) {
 
 func parseJDKField(name, v string) (int, error) {
 	v = strings.TrimSpace(v)
+	if v == "1.8" {
+		return 8, nil
+	}
 	if v == "" {
 		return 0, nil
 	}
@@ -443,11 +446,14 @@ func (e *Engine) stepJDKPrepare(ctx context.Context, cl *store.SrCluster, nodes 
 }
 
 func (e *Engine) installNodeJDK(ctx context.Context, agentID string, d jdkDecision) (string, error) {
+	return e.installJDK(ctx, agentID, d, JavaInstallReq{})
+}
+func (e *Engine) installJDK(ctx context.Context, agentID string, d jdkDecision, req JavaInstallReq) (string, error) {
 	auth, err := e.agentAuth(agentID)
 	if err != nil {
 		return "", err
 	}
-	req := JavaInstallReq{JavaHome: d.JavaHome, Priority: JDKInstallPriority, DryRun: e.Cfg.DryRun}
+	req.JavaHome, req.Priority, req.DryRun = d.JavaHome, JDKInstallPriority, e.Cfg.DryRun
 	if req.JavaHome == "" {
 		if d.Pkg == nil {
 			return "", fmt.Errorf("没有可用的 JDK 包")

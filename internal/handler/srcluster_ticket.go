@@ -20,6 +20,7 @@ import (
 
 // SrClusterTicketPayload 存于 Issue.SQLContent。
 type SrClusterTicketPayload struct {
+	JDKPlan      string                      `json:"jdk_plan,omitempty"`
 	Approval     *srcluster.TwoVoterApproval `json:"two_voter_approval,omitempty"`
 	Host         string                      `json:"host,omitempty"`
 	Environment  string                      `json:"environment,omitempty"`
@@ -104,6 +105,7 @@ func (h *SrClusterHandler) CreateTicket(c *gin.Context) {
 
 	switch action {
 	case "add_node":
+		var added *store.SrNode
 		nodeID, _ := body["node_id"].(string)
 		nodeID = strings.TrimSpace(nodeID)
 		if nodeID != "" {
@@ -118,6 +120,7 @@ func (h *SrClusterHandler) CreateTicket(c *gin.Context) {
 					return
 				}
 			}
+			added = n
 			tp.NodeID = nodeID
 		} else {
 			n, softBase, err := parseSrAddNodePayload(cl, body)
@@ -142,8 +145,17 @@ func (h *SrClusterHandler) CreateTicket(c *gin.Context) {
 					return
 				}
 			}
+			added = nodeWithGlobalPaths(h.Store, cl, n)
 			tp.Node = n
 			tp.SoftwareBase = softBase
+		}
+		if added != nil && added.Component == "fe" && !h.eng().Cfg.DryRun {
+			d, _, _, x := h.eng().FEJDKPlan(c.Request.Context(), cl, added)
+			if x != nil {
+				c.JSON(400, gin.H{"message": x.Error()})
+				return
+			}
+			tp.JDKPlan = d.Message + "。执行时复检，必要时会切换目标主机系统默认 java 和 javac，可能影响同机服务。"
 		}
 	case "upgrade":
 		rid, _ := body["release_id"].(string)
@@ -268,7 +280,13 @@ func (h *SrClusterHandler) CreateTicket(c *gin.Context) {
 		// no extra fields
 	}
 
-	assigned, aerr := resolveTenantAssignee(h.Store, middleware.TenantID(c), req.AssignedTo)
+	var assigned string
+	var aerr error
+	if srScaling(action) {
+		assigned, aerr = h.scalingAssignee(req.AssignedTo)
+	} else {
+		assigned, aerr = resolveTenantAssignee(h.Store, middleware.TenantID(c), req.AssignedTo)
+	}
 	if aerr != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"message": aerr.Error()})
 		return
@@ -294,6 +312,9 @@ func (h *SrClusterHandler) CreateTicket(c *gin.Context) {
 			issue.TenantID = tid
 		}
 	})
+	if srScaling(action) {
+		issue.TenantID = cl.TenantID
+	}
 	if err := h.Store.CreateIssue(issue); err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"message": err.Error()})
 		return

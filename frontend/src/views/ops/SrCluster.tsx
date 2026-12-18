@@ -8,7 +8,7 @@ import type { ColumnType } from 'antd/es/table'
 import { Link, useNavigate, useSearchParams } from 'react-router-dom'
 import api from '../../api/request'
 import Auth from '../../components/Auth'
-import { Perm } from '../../hooks/usePermission'
+import { Perm, usePermission } from '../../hooks/usePermission'
 import { useAppSelector } from '../../store'
 import {
   NodePrecheckPanel, agentMatchesHost, agentMismatchMessage, hostAddrs, hostPrimaryAddr, resolveNodeHostInstanceId, useHostApprovers,
@@ -133,6 +133,7 @@ type SrReleaseArtifact = {
 }
 type SrRelease = {
   id: string; version: string; channel?: string; jdk_min?: string; jdk_max?: string; enabled?: boolean
+  remark?: string
   artifacts?: SrReleaseArtifact[]
 }
 
@@ -391,6 +392,7 @@ function changeFailureHint(raw: string): FailureHint {
 
 export default function SrClusterPage() {
   const navigate = useNavigate()
+  const { isAdmin } = usePermission()
   const authUser = useAppSelector((s) => s.auth.user)
   const impersonating = Boolean((authUser as { impersonating?: boolean })?.impersonating)
   const currentTenant = (authUser as { current_tenant?: { id?: string; name?: string; code?: string } })?.current_tenant
@@ -435,7 +437,24 @@ export default function SrClusterPage() {
   const [nodePrecheck, setNodePrecheck] = useState<NodePrecheckResult | null>(null)
   const [nodePrecheckBusy, setNodePrecheckBusy] = useState(false)
   const [nodeSubmitBusy, setNodeSubmitBusy] = useState(false)
-  const nodeApprovers = useHostApprovers()
+  const [scaleOptions, setScaleOptions] = useState<{value: string; label: string}[]>([])
+  const [scaleLoading, setScaleLoading] = useState(false)
+  const scaleRequest = useRef(0)
+  const loadScaleApprovers = async () => {
+    const seq = ++scaleRequest.current
+    setScaleOptions([])
+    setScaleLoading(true)
+    try {
+      const {data} = await api.get('/sr-cluster/approvers')
+      if (seq === scaleRequest.current) setScaleOptions((data.data || []).map((a: {username: string; source: string}) => ({
+        value: a.username, label: a.username + ' · ' + a.source,
+      })))
+    } catch {
+      if (seq === scaleRequest.current) message.error('扩缩容审批人加载失败，请重新打开申请')
+    } finally {
+      if (seq === scaleRequest.current) setScaleLoading(false)
+    }
+  }
   const ticketApprovers = useHostApprovers()
   const [layoutDefaults, setLayoutDefaults] = useState({
     fe_software_base: '/home/dorisdb_base',
@@ -443,6 +462,7 @@ export default function SrClusterPage() {
     be_data_root: '/data',
   })
   const [hosts, setHosts] = useState<HostInst[]>([])
+  const [editingRelease, setEditingRelease] = useState<SrRelease | null>(null)
   const [releaseModal, setReleaseModal] = useState(false)
   const [artifactModal, setArtifactModal] = useState<SrRelease | null>(null)
   const [syncBusyId, setSyncBusyId] = useState('')
@@ -579,6 +599,12 @@ export default function SrClusterPage() {
     void runUpgradePrecheck(selected.id, rid)
   }
 
+  const scaleApproverField = (
+    <Form.Item name="assigned_to" label="审批人" rules={[{ required: true, message: '请选择审批人' }]}
+      extra={scaleLoading ? '正在加载审批人…' : scaleOptions.length ? '可选择 admin、全局审核白名单或 DBA 租户成员' : '暂无可用的扩缩容审批人'}>
+      <Select showSearch allowClear optionFilterProp="label" placeholder="选择审批人" loading={scaleLoading} options={scaleOptions} />
+    </Form.Item>
+  )
   const ticketApproverField = (
     <Form.Item
       name="assigned_to"
@@ -599,7 +625,8 @@ export default function SrClusterPage() {
   const openTicketDraft = (draft: NonNullable<typeof ticketDraft>, targetNodes: SrNode[]) => {
     ticketForm.resetFields()
     setTicketDraft(draft)
-    void loadTicketApprovers(targetNodes, ticketForm)
+    if (['add_node', 'remove_node', 'restore_node'].includes(draft.action)) void loadScaleApprovers()
+    else void loadTicketApprovers(targetNodes, ticketForm)
   }
 
   const openAddNode = (component: 'fe' | 'be') => {
@@ -612,7 +639,7 @@ export default function SrClusterPage() {
       data_root: selected?.data_root || undefined,
     })
     setNodePrecheck(null)
-    void nodeApprovers.load(undefined)
+    void loadScaleApprovers()
     void loadHosts()
     setNodeModal(true)
   }
@@ -1546,12 +1573,7 @@ sha256sum StarRocks-3.2.10.${art.role}.tar.gz`}
     nodeForm.setFieldsValue({
       host: hostPrimaryAddr(inst),
       agent_id: matched.length === 1 ? matched[0].id : undefined,
-      assigned_to: undefined,
     })
-    const list = await nodeApprovers.load(hostId)
-    if (nodeForm.getFieldValue('host_instance_id') === hostId && list.length > 0) {
-      nodeForm.setFieldsValue({ assigned_to: list[0] })
-    }
   }
 
   const buildAddNodePayload = (v: Record<string, any>): Record<string, unknown> => {
@@ -2136,7 +2158,7 @@ sha256sum StarRocks-3.2.10.${art.role}.tar.gz`}
                               )
                             }
                             return (
-                            <Space size="small" onClick={(e) => e.stopPropagation()}>
+                            <Space wrap size="small" onClick={(e) => e.stopPropagation()}>
                               {(row.status === 'pending' || row.status === 'failed') && (
                                 <Button size="small" type="link" onClick={() => {
                                   if (!selected) return
@@ -2152,6 +2174,18 @@ sha256sum StarRocks-3.2.10.${art.role}.tar.gz`}
                                   加入
                                 </Button>
                               )}
+                              {fe && isAdmin && row.systemd_unit && <Button type="link" size="small" onClick={() => {
+                                if (!selected) return
+                                Modal.confirm({
+                                  title: '修复单节点 FE 服务文件',
+                                  content: selected.name + ' · ' + row.host + ' · ' + row.systemd_unit + '。仅备份并更新平台旧模板，重新加载 systemd，不重启进程。自定义模板不会覆盖。',
+                                  okText: '确认修复',
+                                  onOk: async () => {
+                                    const { data } = await api.post('/sr-cluster/clusters/' + selected.id + '/nodes/' + row.id + '/repair-fe-unit', { host: row.host, unit: row.systemd_unit })
+                                    message.success(data.message)
+                                  },
+                                })
+                              }}>修复服务</Button>}
                               {runningFE && <Button size="small" type="link" disabled={leader || protectedVoter} onClick={() => void openFE(row, 'maintenance_enter')}>临时维护</Button>}
                               {!(runningFE && productionFE) && (
                               <Button
@@ -2588,7 +2622,7 @@ sha256sum StarRocks-3.2.10.${art.role}.tar.gz`}
                 </Card>
                 <Card
                   title="版本目录"
-                  extra={<Button type="primary" onClick={() => { releaseForm.resetFields(); releaseJdkTouched.current = false; setReleaseModal(true) }}>登记版本</Button>}
+                  extra={<Button type="primary" onClick={() => { setEditingRelease(null); releaseForm.resetFields(); releaseJdkTouched.current = false; setReleaseModal(true) }}>登记版本</Button>}
                 >
                   <Alert
                     type="info"
@@ -2688,6 +2722,14 @@ sha256sum StarRocks-3.2.10.${art.role}.tar.gz`}
                         title: '操作',
                         render: (_: unknown, r: SrRelease) => (
                           <Space wrap>
+                            <Button size="small" onClick={() => {
+                              setEditingRelease(r)
+                              releaseJdkTouched.current = true
+                              releaseForm.resetFields()
+                              const major = (v?: string) => v === '1.8' ? '8' : v || ''
+                              releaseForm.setFieldsValue({ version: r.version, channel: r.channel, enabled: r.enabled, remark: r.remark || '', jdk_min: major(r.jdk_min), jdk_max: major(r.jdk_max) })
+                              setReleaseModal(true)
+                            }}>编辑</Button>
                             <Button size="small" loading={syncBusyId === r.id} onClick={() => { void syncReleaseFromOSS(r) }}>
                               从 OSS 同步
                             </Button>
@@ -3329,33 +3371,18 @@ sha256sum StarRocks-3.2.10.${art.role}.tar.gz`}
               </>
             )}
           </Form.Item>
-          <Form.Item
-            name="assigned_to"
-            label="审批人"
-            rules={[{ required: true, message: '请选择审批人' }]}
-            extra={nodeHostInst && !nodeApprovers.loading && nodeApprovers.approvers.length === 0
-              ? '该主机未配置审批人，请在实例管理为主机配置审批人'
-              : '按所选主机的审批人配置加载'}
-          >
-            <Select
-              showSearch
-              allowClear
-              loading={nodeApprovers.loading}
-              disabled={!nodeHostInst}
-              placeholder={nodeHostInst ? '选择审批人' : '请先选择主机'}
-              options={nodeApprovers.approvers.map((a) => ({ value: a, label: a }))}
-            />
-          </Form.Item>
+          {scaleApproverField}
           <Form.Item name="description" label="事由"><Input.TextArea rows={2} /></Form.Item>
         </Form>
         <NodePrecheckPanel result={nodePrecheck} busy={nodePrecheckBusy} />
       </Modal>
 
-      <Modal title="登记版本" open={releaseModal} onOk={async () => {
+      <Modal title={editingRelease ? '编辑版本' : '登记版本'} open={releaseModal} forceRender onOk={async () => {
         const v = await releaseForm.validateFields()
-        await api.post('/sr-cluster/releases', v)
-        message.success('已登记'); setReleaseModal(false); loadReleases()
-      }} onCancel={() => setReleaseModal(false)} destroyOnClose
+        if (editingRelease) await api.patch('/sr-cluster/releases/' + editingRelease.id, v)
+        else await api.post('/sr-cluster/releases', v)
+        message.success(editingRelease ? '已保存版本' : '已登记'); setReleaseModal(false); await loadReleases()
+      }} onCancel={() => setReleaseModal(false)}
       >
         <Form
           form={releaseForm}
@@ -3370,7 +3397,7 @@ sha256sum StarRocks-3.2.10.${art.role}.tar.gz`}
             }
           }}
         >
-          <Form.Item name="version" label="版本号" rules={[{ required: true }]}><Input placeholder="3.2.8" /></Form.Item>
+          <Form.Item name="version" label="版本号" rules={[{ required: true }]}><Input disabled={!!editingRelease?.artifacts?.length} placeholder="3.2.8" /></Form.Item>
           <Form.Item
             name="channel"
             label="发行通道"
@@ -3379,16 +3406,17 @@ sha256sum StarRocks-3.2.10.${art.role}.tar.gz`}
             <Select options={[...SR_CHANNEL_OPTIONS]} />
           </Form.Item>
           <div style={{ display: 'flex', gap: 8 }}>
-            <Form.Item name="jdk_min" label="JDK 最低" style={{ flex: 1 }} rules={[{ pattern: /^\d*$/, message: '填主版本号，如 11' }]}>
+            <Form.Item name="jdk_min" label="JDK 最低" style={{ flex: 1 }} rules={[{ pattern: /^(?:1\.8|\d*)$/, message: '填主版本号，如 11' }]}>
               <Input placeholder="11" />
             </Form.Item>
-            <Form.Item name="jdk_max" label="JDK 最高" style={{ flex: 1 }} rules={[{ pattern: /^\d*$/, message: '填主版本号，如 17；留空不限' }]}>
+            <Form.Item name="jdk_max" label="JDK 最高" style={{ flex: 1 }} rules={[{ pattern: /^(?:1\.8|\d*)$/, message: '填主版本号，如 17；留空不限' }]}>
               <Input placeholder="留空不限" />
             </Form.Item>
           </div>
           <div style={{ marginTop: -12, marginBottom: 16, fontSize: 12, color: '#888' }}>
-            按版本号自动填写：2.x 8–11；3.0–3.4 11–17；3.5+ 17+，可手改。升级时节点 JDK 不满足会从 OSS 安装 jdk-11 / jdk-21。
+            按版本号自动填写：2.x 8–11；3.0–3.4 11–17；3.5+ 17+，可手改。修改仅更新目录。FE 初装、扩容及集群升级按范围选择本机 JDK，必要时从 OSS 安装并切换系统默认 Java。
           </div>
+          {editingRelease && <Form.Item name="enabled" label="启用" valuePropName="checked"><Switch /></Form.Item>}
           <Form.Item name="remark" label="备注"><Input /></Form.Item>
         </Form>
       </Modal>
@@ -3653,7 +3681,7 @@ sha256sum StarRocks-3.2.10.${art.role}.tar.gz`}
               <Checkbox>强制 DROP（force_drop）</Checkbox>
             </Form.Item>
           )}
-          {ticketApproverField}
+          {['add_node', 'remove_node', 'restore_node'].includes(ticketDraft?.action || '') ? scaleApproverField : ticketApproverField}
           <Form.Item name="description" label="事由" rules={[{ required: !!riskPlan || ticketDraft?.action === 'maintenance_enter', whitespace: true }]}><Input.TextArea rows={2} /></Form.Item>
         </Form>
       </Modal>

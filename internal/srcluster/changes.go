@@ -282,13 +282,18 @@ func (e *Engine) StartAddNode(clusterID, nodeID, operator string) (string, error
 		return "", err
 	}
 	seq := 0
+	var stepErr error
 	add := func(key, title string) {
+		if stepErr != nil {
+			return
+		}
 		seq++
-		_ = e.Store.CreateSrChangeStep(&store.SrChangeStep{ChangeID: ch.ID, Seq: seq, StepKey: key, Title: title, NodeID: nodeID})
+		stepErr = e.Store.CreateSrChangeStep(&store.SrChangeStep{ChangeID: ch.ID, Seq: seq, StepKey: key, Title: title, NodeID: nodeID})
 	}
 	add("agents_health", "探活 Agent")
 	add("precheck_all", "预检")
 	if n.Component == "fe" {
+		add("prepare_fe_"+n.ID, "准备 FE 软件、JDK 和服务")
 		add("add_follower_"+n.ID, "ADD "+feRole(n))
 		add("start_follower_"+n.ID, "--helper 启动")
 		add("verify_frontends", "SHOW PROC frontends")
@@ -298,6 +303,10 @@ func (e *Engine) StartAddNode(clusterID, nodeID, operator string) (string, error
 		add("verify_backends", "SHOW PROC backends")
 	}
 	add("finalize", "完成")
+	if stepErr != nil {
+		_ = e.Store.UpdateSrChangeStatus(ch.ID, store.SrChangeFailed, stepErr.Error())
+		return "", stepErr
+	}
 	// precheck_all 需要全集群节点列表里至少含本节点 — runChange 会 ListSrNodes，OK
 	go e.runChange(ch.ID)
 	return ch.ID, nil

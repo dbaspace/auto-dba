@@ -24,6 +24,7 @@ type mockMaintenanceFE struct {
 	stopped   atomic.Bool
 	dropped   atomic.Bool
 	added     atomic.Bool
+	joined    atomic.Bool
 	mutations atomic.Int32
 }
 
@@ -52,6 +53,10 @@ func (f *mockMaintenanceFE) HandleQuery(q string) (*mysql.Result, error) {
 	}
 	for i := range rows {
 		rows[i] = append(rows[i], "true")
+	}
+	if f.added.Load() {
+		rows[2][2] = fmt.Sprint(f.joined.Load())
+		rows[2][7] = fmt.Sprint(f.joined.Load())
 	}
 	rs, err := mysql.BuildSimpleResultset([]string{"IP", "Role", "Alive", "ReplayedJournalId", "EditLogPort", "IsMaster", "Version", "Join"}, rows, false)
 	return &mysql.Result{Resultset: rs}, err
@@ -90,9 +95,41 @@ func TestSrMaintenanceRoundTrip(t *testing.T) {
 			}()
 		}
 	}()
+	var cleaned, armed, enabled atomic.Int32
 	var stops atomic.Int32
 	var failStart, failStop atomic.Bool
 	agent := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/sr/fe/service" {
+			var req map[string]string
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				t.Error(err)
+			}
+			switch req["action"] {
+			case "arm":
+				if req["helper"] != "127.0.0.1:9010" {
+					t.Error(req)
+				}
+				armed.Add(1)
+				fmt.Fprint(w, `{"ok":true,"message":"start"}`)
+				return
+			case "clean":
+				cleaned.Add(1)
+			case "verify":
+				if cleaned.Load() == 0 {
+					t.Error("verified before cleanup")
+				}
+			case "check":
+			default:
+				t.Error(req)
+			}
+		}
+		if r.URL.Path == "/v1/sr/java/check" {
+			fmt.Fprint(w, `{"ok":true,"major":11,"version":"11","system_checked":true,"system_major":11,"compiler_ok":true}`)
+			return
+		}
+		if r.URL.Path == "/v1/sr/java/install" || r.URL.Path == "/v1/sr/exec" {
+			t.Error("unexpected mutation", r.URL.Path)
+		}
 		if r.URL.Path == "/v1/sr/systemd/ctrl" {
 			var req SystemdCtrlReq
 			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
@@ -115,6 +152,11 @@ func TestSrMaintenanceRoundTrip(t *testing.T) {
 					return
 				}
 				fe.stopped.Store(false)
+				if fe.added.Load() {
+					fe.joined.Store(true)
+				}
+			case "enable":
+				enabled.Add(1)
 			case "reset-failed", "status":
 			default:
 				t.Errorf("unexpected action %s", req.Action)
@@ -284,6 +326,15 @@ func TestSrMaintenanceRoundTrip(t *testing.T) {
 		target.ID = uuid.NewString()
 		target.Host = "127.0.0.4"
 		target.Status = store.SrNodePending
+		rel := store.SrRelease{Version: "3.2.10-" + uuid.NewString(), JDKMin: "1.8", Enabled: true}
+		if err = db.CreateSrRelease(&rel); err != nil {
+			t.Fatal(err)
+		}
+		defer db.DeleteSrRelease(rel.ID)
+		cl.ReleaseID = rel.ID
+		if err = db.UpdateSrCluster(cl); err != nil {
+			t.Fatal(err)
+		}
 		checks := engine.PrecheckAddNode(ctx, cl.ID, AddNodeCheckInput{Node: &target, HostInstanceID: a.HostInstID, AssignedTo: "test"})
 		if item := checks.Get("fe_journal"); item == nil || item.Level != "warn" || checks.Failed("fe_count", "fe_leader", "fe_quorum", "fe_journal") != nil {
 			t.Fatalf("unexpected FE precheck %+v", checks)
@@ -293,8 +344,15 @@ func TestSrMaintenanceRoundTrip(t *testing.T) {
 				t.Fatalf("2->3 expansion %+v %v", p, err)
 			}
 		}
-		add := &store.SrChange{Type: store.SrChangeAddFE}
-		for _, key := range []string{"agents_health", "precheck_all", "add_follower_" + target.ID, "verify_frontends"} {
+		if item := checks.Get("fe_jdk"); item == nil || !item.OK {
+			t.Fatal(checks)
+		}
+		if err = db.CreateSrNode(&target); err != nil {
+			t.Fatal(err)
+		}
+		defer db.DeleteSrNode(target.ID)
+		add := &store.SrChange{Type: store.SrChangeAddFE, Steps: []store.SrChangeStep{{StepKey: "prepare_fe_" + target.ID}}}
+		for _, key := range []string{"agents_health", "precheck_all", "add_follower_" + target.ID, "start_follower_" + target.ID, "verify_frontends"} {
 			step := &store.SrChangeStep{StepKey: key, NodeID: target.ID}
 			if err = engine.runCheckedStep(ctx, add, cl, map[string]*store.SrNode{target.ID: &target}, []store.SrNode{*retained, target}, step); err != nil {
 				t.Fatal(key, err)
@@ -302,6 +360,9 @@ func TestSrMaintenanceRoundTrip(t *testing.T) {
 			if key == "verify_frontends" && !strings.Contains(step.LogText, "落后 100") {
 				t.Fatal(step.LogText)
 			}
+		}
+		if armed.Load() != 1 || cleaned.Load() != 1 || enabled.Load() != 1 || target.Status != store.SrNodeReady {
+			t.Fatal("FE not started via managed service")
 		}
 		if !fe.added.Load() || fe.mutations.Load() != 2 {
 			t.Fatal("expected only one DROP and one ADD")

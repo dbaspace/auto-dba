@@ -85,3 +85,43 @@ func TestReadConfJavaHome(t *testing.T) {
 		t.Fatalf("bin=%s source=%s conf=%s", bin, source, conf)
 	}
 }
+
+func TestManagedCompilerAlternatives(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("PATH", dir)
+	t.Setenv("TRACE", filepath.Join(dir, "trace"))
+	if err := os.Mkdir(filepath.Join(dir, "bin"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	for name, script := range map[string]string{
+		"update-alternatives": `echo "$*" >> "$TRACE"`,
+		"bin/java":            "exit 0",
+		"bin/javac":           "echo javac 1.8.0_392 >&2",
+	} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte("#!/bin/sh\n"+script+"\n"), 0755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if compilerMajor(filepath.Join(dir, "bin/javac")) != 8 {
+		t.Fatal("legacy javac")
+	}
+	registered := map[string]bool{}
+	if _, err := switchAlternatives(dir, 1200, registered); err != nil {
+		t.Fatal(err)
+	}
+	got, err := os.ReadFile(os.Getenv("TRACE"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := ""
+	for _, name := range []string{"java", "javac"} {
+		if !registered[name] {
+			t.Fatal(name)
+		}
+		bin := filepath.Join(dir, "bin", name)
+		want += "--install /usr/bin/" + name + " " + name + " " + bin + " 1200\n--set " + name + " " + bin + "\n"
+	}
+	if string(got) != want {
+		t.Fatalf("unexpected alternatives calls %s", got)
+	}
+}

@@ -797,6 +797,7 @@ export default function TicketDetail() {
       const clusterOp =
         it.issue_type === 'sr_cluster' || it.issue_type === 'db_deploy' || it.issue_type === 'ha'
       const check = sr?.fe_check
+      if (sr?.jdk_plan) fields.push({ key: 'jdk_plan', label: '目标主机 JDK', kind: 'pre', value: sr.jdk_plan })
       const approval = sr?.two_voter_approval
       if (approval?.plan) {
         fields.push(
@@ -1359,7 +1360,9 @@ export default function TicketDetail() {
         setApproverOptions(names.filter((name) => !excluded.has(String(name).toLowerCase())).map((name) => ({ value: name, label: name })))
         return
       }
-      const res = item.issue_type === 'dql' && (dqlPhase === 'dba' || dqlPhase === 'security')
+      const scale = item.issue_type === 'sr_cluster' && ['add_node', 'remove_node', 'restore_node'].includes(JSON.parse(item.sql_content || '{}').action)
+      const res = scale ? await api.get('/sr-cluster/approvers')
+        : item.issue_type === 'dql' && (dqlPhase === 'dba' || dqlPhase === 'security')
         ? await api.get('/config/dql-approvers')
         : item.issue_type === 'createdb'
         ? await api.get('/create-db/approvers')

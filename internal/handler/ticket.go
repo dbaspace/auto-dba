@@ -1810,6 +1810,18 @@ func (h *TicketHandler) validateTransferAssignee(it *store.Issue, newAssignee st
 	if strings.EqualFold(strings.TrimSpace(it.Submitter), newAssignee) {
 		return "不能将审核人转给提交人本人"
 	}
+	if it.IssueType == store.IssueTypeSrCluster {
+		var tp SrClusterTicketPayload
+		if json.Unmarshal([]byte(it.SQLContent), &tp) != nil {
+			return "工单内容无效"
+		}
+		if srScaling(tp.Action) {
+			if _, err := (&SrClusterHandler{Store: h.Store}).scalingAssignee(newAssignee); err != nil {
+				return err.Error()
+			}
+			return ""
+		}
+	}
 	if flow := store.ParseApprovalFlow(it.ApprovalFlow); flow != nil {
 		needMember, msg := flowTransfer(flow, newAssignee)
 		if msg != "" {

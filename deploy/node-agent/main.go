@@ -51,6 +51,7 @@ func main() {
 	mux.HandleFunc("/v1/sr/file/get", withAuth(handleFileGet))
 	mux.HandleFunc("/v1/sr/artifact/install", withAuth(handleArtifactInstall))
 	mux.HandleFunc("/v1/sr/systemd/install", withAuth(handleSystemdInstall))
+	mux.HandleFunc("/v1/sr/fe/service", withAuth(handleFEService))
 	mux.HandleFunc("/v1/sr/systemd/ctrl", withAuth(handleSystemdCtrl))
 	mux.HandleFunc("/v1/sr/exec", withAuth(handleExec))
 	mux.HandleFunc("/v1/sr/diag", withAuth(handleDiag))
@@ -87,7 +88,6 @@ func serveAgent(name, addr string, handler http.Handler, writeTimeout time.Durat
 	log.Printf("%s http.Server timeouts: readHeader=10s read=60s write=%v idle=120s", name, writeTimeout)
 	log.Fatal(srv.ListenAndServe())
 }
-
 
 const (
 	jobTTL  = 2 * time.Hour
@@ -189,12 +189,13 @@ func handlePrecheck(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req struct {
-		Role      string `json:"role"`
-		HTTPPort  int    `json:"http_port"`
-		QueryPort int    `json:"query_port"`
-		EditPort  int    `json:"edit_port"`
-		HBPort    int    `json:"heartbeat_port"`
-		DataRoot  string `json:"data_root"`
+		ManagedJDK bool   `json:"managed_jdk"`
+		Role       string `json:"role"`
+		HTTPPort   int    `json:"http_port"`
+		QueryPort  int    `json:"query_port"`
+		EditPort   int    `json:"edit_port"`
+		HBPort     int    `json:"heartbeat_port"`
+		DataRoot   string `json:"data_root"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "message": err.Error()})
@@ -214,7 +215,11 @@ func handlePrecheck(w http.ResponseWriter, r *http.Request) {
 	}
 	// Java
 	if out, err := exec.Command("java", "-version").CombinedOutput(); err != nil {
-		add("java", false, strings.TrimSpace(string(out))+" "+err.Error())
+		if req.ManagedJDK && req.Role == "fe" {
+			warn("java", "系统 Java 不可用，需在安装前准备 JDK")
+		} else {
+			add("java", false, strings.TrimSpace(string(out))+" "+err.Error())
+		}
 	} else {
 		add("java", true, "present")
 	}
@@ -543,8 +548,8 @@ func handleArtifactInstall(w http.ResponseWriter, r *http.Request) {
 		Format          string   `json:"format"`
 		Filename        string   `json:"filename"`
 		StripComponents int      `json:"strip_components"`
-		ReplaceDirs     []string `json:"replace_dirs"`   // 非空：仅替换这些子目录（升级用 bin/lib）
-		BackupSuffix    string   `json:"backup_suffix"`  // 原地备份到 target/bak.<suffix>/
+		ReplaceDirs     []string `json:"replace_dirs"`  // 非空：仅替换这些子目录（升级用 bin/lib）
+		BackupSuffix    string   `json:"backup_suffix"` // 原地备份到 target/bak.<suffix>/
 		DryRun          bool     `json:"dry_run"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
@@ -782,7 +787,10 @@ func handleSystemdInstall(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "message": err.Error()})
 		return
 	}
-	_ = exec.Command("systemctl", "daemon-reload").Run()
+	if _, err := feCtl("daemon-reload"); err != nil {
+		writeJSON(w, 500, map[string]any{"ok": false, "message": err.Error()})
+		return
+	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 

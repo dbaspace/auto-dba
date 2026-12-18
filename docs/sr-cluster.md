@@ -19,14 +19,15 @@
 
 生产 FE 停机须走临时维护审批。其他启停、重启及配置下发沿用变更 API，生产 FE 重启前检查多数派。审批人：`assigned_to` 或全局 `sync_default_approver`，并受 `issue_global_approver_whitelist` 约束；两者都为空时建单返回 400「请选择审批人」。
 
-页面审批人为必选下拉，默认选第一个：下线 / 加入节点按该节点所在主机加载；重新初始化 / 升级按集群全部节点所在主机的审批人合集加载。节点主机解析顺序：节点 `host_instance_id` → 节点 Agent 的 `host_instance_id` → 按地址匹配主机实例。
+扩缩容（加入、下线和取消 BE 下线）审批人从 `GET /sr-cluster/approvers` 选择，取 admin、全局审核白名单和 dba 租户活跃用户的并集，过滤已锁定或停用的账号。允许跨租户指定，工单归属集群租户。转交使用同一候选范围。既有工单和其他操作沿用原权限。重新初始化、升级和临时维护仍按主机配置加载。
+
 
 ### 添加节点：Host/Agent 一致、审批人联动、提交前基础校验
 
 弹窗规则（数据库集群工作台同样适用，见 [db-cluster.md](db-cluster.md)）：
 
 1. **Host 从已登记主机选择**（实例管理中 `db_type=host`），节点地址取主机的 Host（空则域名）。Node Agent 下拉**只列出与该主机同地址的 Agent**：`agent.host_instance_id` 等于主机 ID（SSH 下发的 Agent），或 `base_url` 的主机名等于主机 Host / 域名 / Domains 之一。只有一个时自动选中；没有时提示先去「Node Agent」Tab 下发。
-2. **审批人按所选主机加载**（`GET /tickets/target-approvers?instance_id=<主机ID>`），默认选第一个；主机未配置审批人时接口回退到 `sync_default_approver` 与全部用户。
+2. 选择扩缩容审批人。切换主机保留当前选择，提交时重新确认候选资格。
 3. **先点「基础校验」，全部通过后「提交工单」才可用**；表单任一字段变化会清空校验结果，需要重新校验。
 
 基础校验接口 `POST /api/v1/sr-cluster/clusters/:id/nodes/precheck`，请求体与 `add_node` payload 相同（含 `host_instance_id`、`assigned_to`），返回 `{ok, summary, items[]}`：
@@ -191,7 +192,7 @@ flowchart TB
 2. 各节点 Agent：`precheck`（fe）  
 3. 首节点 Agent：install / file / systemd start  
 4. 控制面 → FE:9030：`ALTER SYSTEM ADD FOLLOWER "..."`  
-5. 从节点 Agent：`exec --helper` → systemd enable  
+5. 从节点 Agent：临时 drop-in → systemd start → 验证加入 → 清理临时配置 → enable
 6. 控制面：`SHOW PROC '/frontends'`  
 
 **BE 扩容**
@@ -303,7 +304,7 @@ agents_health
 | 固定 · 绑首 FE | `bootstrap_fe_primary` | 首 FE 装机与启动 | Agent | `fs/ensure` → `artifact/install` → `systemd/install` + `enable` + `start`；**ExecStart 无 `--helper`** |
 | 固定 · 绑首 FE | `wait_fe_ready` | 等待首 FE:9030 就绪 | 控制面→FE | TCP `fe_host:fe_query_port` + MySQL ping，超时约 3min |
 | 每从 FE | `add_follower_{id}` | ADD FOLLOWER {host} | 控制面→FE | `ALTER SYSTEM ADD FOLLOWER "host:edit_port"` |
-| 每从 FE | `start_follower_{id}` | 从 FE --helper 启动 | Agent | 装包 + `exec start_fe.sh --helper fe_host:edit_port --daemon` + 写带 helper 的 unit |
+| 每从 FE | `start_follower_{id}` | 从 FE --helper 启动 | Agent | systemd 首次启动临时携带 Helper，验证后移除 |
 | 固定 | `verify_frontends` | SHOW PROC '/frontends' | 控制面→FE | 全行 Alive |
 | 每 BE | `init_be_{id}` | BE 盘初始化与启动 {host} | Agent | `disk/init`（挂载 `data_root`）→ 装包 → systemd enable/start |
 | 每 BE | `add_backend_{id}` | ADD BACKEND {host} | 控制面→FE | `ALTER SYSTEM ADD BACKEND "host:hb_port"` |
@@ -399,7 +400,7 @@ Host、状态、操作为两表共用；Host 悬停显示软件路径，首 FE �
 
 | 角色 | unit 名 | 示例 |
 |------|---------|------|
-| FE | `fe-{http_port}.service` | `fe-9030.service` |
+| FE | `fe-{query_port}.service` | `fe-9030.service` |
 | BE | `be-{heartbeat_port}.service` | `be-9050.service` |
 
 路径：`/etc/systemd/system/`。
@@ -442,7 +443,17 @@ WantedBy=multi-user.target
 
 ---
 
+### FE 前台服务和旧模板修复
+
+先更新目标 FE 的 Node Agent，再使用新版平台初装、扩容或修复。平台通过 `POST /v1/sr/fe/service` 安装前台服务，日常命令只有 `{fe_home}/bin/start_fe.sh`。首次加入由变更专属的 `/run/systemd/system/fe-{query_port}.service.d/90-auto-dba-bootstrap.conf` 设置 Helper，临时关闭自动重启。验证 Join、Alive 后移除临时文件并核对实际 ExecStart、ActiveState、MainPID。失败时尝试清理，若平台或 Agent 中断请先核对变更日志和临时文件，再重试原单。
+
+存量节点不自动迁移。平台管理员可在节点操作中点「修复服务」，核对主机和服务名称后备份并替换平台旧模板，执行 daemon-reload，不启停进程。非标准模板拒绝覆盖。若旧进程由外部脚本启动，修复文件不会接管已运行的进程，须在合适的维护窗口另行处理。
+
 ## 6. 环境 × 版本与 OSS 包管理
+
+设置 → 版本目录 → 编辑可更新通道、JDK 范围、启用状态和备注。未关联分包或集群时可以更正版本号。保留原 ID 和制品，1.8 按 8 处理，最高版本留空代表不限。保存本身不切换 Java。
+
+FE 扩容预检只读。执行时根据目标版本检查实际 Java、系统默认 Java 和 javac。本机合适的 JDK 优先，必要时从 OSS 安装，通过 alternatives 注册并选择 java 和 javac（优先级 1200），检查路径与版本。系统级切换影响同机服务，失败时尝试恢复并报告异常。fe.conf 的 JAVA_HOME 与范围冲突时明确报错，不自动覆盖。
 
 部署「用哪一版」由平台版本目录 + 环境白名单决定；**包文件存 OSS**，节点 Agent **按角色**拉取。
 
@@ -540,13 +551,13 @@ ALTER SYSTEM ADD FOLLOWER "host:9010";
 ALTER SYSTEM ADD FOLLOWER "10.100.112.11:9010";
 ```
 
-5. 从节点 Agent：`POST /v1/sr/exec` 执行：
+5. 从节点由 systemd 通过临时 drop-in 首次启动：
 
 ```bash
-/home/dorisdb_base/fe/bin/start_fe.sh --helper <第一个FE的IP>:9010 --daemon
+/home/dorisdb_base/fe/bin/start_fe.sh --helper <在线Leader的IP>:9010
 ```
 
-再 `systemd/ctrl enable|start`。  
+加入且在线后移除临时配置，重新加载并核验常驻命令，再 enable。
 
 6. 控制面核验：
 
@@ -835,7 +846,7 @@ update-alternatives --set java  /home/jdk-21.0.4/bin/java    # 非交互版 --co
 update-alternatives --set javac /home/jdk-21.0.4/bin/javac
 ```
 
-之后复验 `/usr/bin/java -version`。任一节点失败则整个步骤失败，**不会进入停服**。集群初装 / 添加节点暂不自动安装 JDK。
+之后复验 `/usr/bin/java -version`。任一节点失败则整个步骤失败，**不会进入停服**。FE 初装和扩容也支持自动准备 JDK，BE 初装和扩容维持原流程。
 
 ---
 

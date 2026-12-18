@@ -1130,11 +1130,16 @@ func (h *SrClusterHandler) PrecheckAddNode(c *gin.Context) {
 		return
 	}
 	assigned, _ := body["assigned_to"].(string)
+	assigned, assignErr := h.scalingAssignee(assigned)
 	ctx, cancel := context.WithTimeout(c.Request.Context(), 40*time.Second)
 	defer cancel()
 	res := h.eng().PrecheckAddNode(ctx, cl.ID, srcluster.AddNodeCheckInput{
 		Node: nodeWithGlobalPaths(h.Store, cl, n), HostInstanceID: n.HostInstanceID, AssignedTo: assigned,
 	})
+	if assignErr != nil {
+		res.Set("approver", false, assignErr.Error())
+		res.Finish()
+	}
 	c.JSON(http.StatusOK, gin.H{"data": res})
 }
 
@@ -1717,19 +1722,59 @@ func (h *SrClusterHandler) UpdateRelease(c *gin.Context) {
 		c.JSON(http.StatusNotFound, gin.H{"message": "版本不存在"})
 		return
 	}
+	before := *exist
 	var req struct {
-		store.SrRelease
-		JDKMax *string `json:"jdk_max"`
+		Version *string `json:"version"`
+		Channel *string `json:"channel"`
+		JDKMin  *string `json:"jdk_min"`
+		JDKMax  *string `json:"jdk_max"`
+		Enabled *bool   `json:"enabled"`
+		Remark  *string `json:"remark"`
 	}
 	if err := c.ShouldBindJSON(&req); err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"message": err.Error()})
+		c.JSON(400, gin.H{"message": err.Error()})
 		return
 	}
-	exist.Version = coalesce(req.Version, exist.Version)
-	exist.Channel = coalesce(req.Channel, exist.Channel)
-	exist.JDKMin = coalesce(req.JDKMin, exist.JDKMin)
+	if req.Version != nil {
+		v := strings.TrimSpace(*req.Version)
+		if v == "" {
+			c.JSON(400, gin.H{"message": "版本号不能为空"})
+			return
+		}
+		if v != exist.Version {
+			var used bool
+			if err := h.Store.QueryRow("SELECT EXISTS(SELECT 1 FROM tbl_sr_clusters WHERE release_id=? OR version=?)", exist.ID, exist.Version).Scan(&used); err != nil {
+				c.JSON(500, gin.H{"message": err.Error()})
+				return
+			}
+			if used || len(exist.Artifacts) > 0 {
+				c.JSON(409, gin.H{"message": "该版本已关联集群或分包，可编辑 JDK 等属性，变更版本号请另行登记"})
+				return
+			}
+			if other, x := h.Store.GetSrReleaseByVersion(v); x != nil {
+				c.JSON(500, gin.H{"message": x.Error()})
+				return
+			} else if other != nil {
+				c.JSON(409, gin.H{"message": "版本号已存在"})
+				return
+			}
+			exist.Version = v
+		}
+	}
+	if req.Channel != nil {
+		exist.Channel = coalesce(*req.Channel, exist.Channel)
+	}
+	if req.JDKMin != nil {
+		exist.JDKMin = *req.JDKMin
+	}
 	if req.JDKMax != nil {
-		exist.JDKMax = strings.TrimSpace(*req.JDKMax)
+		exist.JDKMax = *req.JDKMax
+	}
+	if req.Enabled != nil {
+		exist.Enabled = *req.Enabled
+	}
+	if req.Remark != nil {
+		exist.Remark = *req.Remark
 	}
 	lo, hi, err := srcluster.NormalizeReleaseJDK(exist.Version, exist.JDKMin, exist.JDKMax)
 	if err != nil {
@@ -1737,11 +1782,16 @@ func (h *SrClusterHandler) UpdateRelease(c *gin.Context) {
 		return
 	}
 	exist.JDKMin, exist.JDKMax = lo, hi
-	exist.Remark = req.Remark
-	exist.Enabled = req.Enabled
 	exist.UpdatedBy = middleware.Username(c)
 	if err := h.Store.UpdateSrRelease(exist); err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"message": err.Error()})
+		return
+	}
+	before.Artifacts = nil
+	after := *exist
+	after.Artifacts = nil
+	if err := h.Store.AppendTenantAudit(middleware.TenantID(c), middleware.UserID(c), "sr.release.update", fmt.Sprintf("before=%+v after=%+v", before, after)); err != nil {
+		c.JSON(500, gin.H{"message": "版本已保存，审计记录写入失败：" + err.Error()})
 		return
 	}
 	c.JSON(http.StatusOK, gin.H{"data": exist})
@@ -1953,4 +2003,37 @@ func (h *SrClusterHandler) ResetConfTemplates(c *gin.Context) {
 	}
 	list, _ := h.Store.ListSrConfTemplates()
 	c.JSON(http.StatusOK, gin.H{"ok": true, "data": list})
+}
+
+// RepairFEUnit is an explicit single-host migration. No start/stop operations.
+func (h *SrClusterHandler) RepairFEUnit(c *gin.Context) {
+	admin, err := h.Store.UserIsPlatformAdmin(middleware.UserID(c))
+	if err != nil || !admin {
+		c.JSON(403, gin.H{"message": "仅平台管理员可修复 FE 服务文件"})
+		return
+	}
+	cl, err := h.Store.GetSrClusterInTenant(c.Param("id"), effectiveListTenantID(h.Store, c))
+	if err != nil || cl == nil {
+		c.JSON(404, gin.H{"message": "集群不存在"})
+		return
+	}
+	n, err := h.Store.GetSrNode(c.Param("nodeId"))
+	var req struct {
+		Host string `json:"host"`
+		Unit string `json:"unit"`
+	}
+	if err != nil || n == nil || n.ClusterID != cl.ID || c.ShouldBindJSON(&req) != nil || req.Host != n.Host || req.Unit != n.SystemdUnit {
+		c.JSON(400, gin.H{"message": "请重新确认目标节点和服务名"})
+		return
+	}
+	msg, x := h.eng().RepairFEUnit(c.Request.Context(), cl, n)
+	if x != nil {
+		c.JSON(409, gin.H{"message": x.Error()})
+		return
+	}
+	if err = h.Store.AppendTenantAudit(cl.TenantID, middleware.UserID(c), "sr.fe.repair", fmt.Sprintf("%s %s %s %s", cl.ID, n.Host, n.SystemdUnit, msg)); err != nil {
+		c.JSON(500, gin.H{"message": msg + "，审计记录写入失败"})
+		return
+	}
+	c.JSON(200, gin.H{"message": msg})
 }

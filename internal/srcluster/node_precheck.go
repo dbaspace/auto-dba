@@ -196,7 +196,7 @@ func (e *Engine) addNodeAgentChecks(ctx context.Context, res *nodecheck.Result, 
 	}
 	res.Add("agent_online", true, auth.BaseURL+" 在线")
 
-	req := PrecheckReq{Role: n.Component, HTTPPort: n.HTTPPort, EditPort: n.EditPort, HBPort: n.HeartbeatPort}
+	req := PrecheckReq{ManagedJDK: !isBE, Role: n.Component, HTTPPort: n.HTTPPort, EditPort: n.EditPort, HBPort: n.HeartbeatPort}
 	if isBE {
 		req.DataRoot = n.DataRoot
 	}
@@ -221,6 +221,16 @@ func (e *Engine) addNodeAgentChecks(ctx context.Context, res *nodecheck.Result, 
 		return
 	}
 	applyAgentPrecheck(res, resp, n)
+	if !isBE && f.Cluster != nil && !e.Cfg.DryRun {
+		d, _, _, x := e.FEJDKPlan(ctx, f.Cluster, n)
+		if x != nil {
+			res.Add("fe_jdk", false, x.Error())
+		} else if d.Status == jdkInstall {
+			res.Warn("fe_jdk", d.Message+"，会影响本机其他依赖系统 Java 的服务")
+		} else {
+			res.Add("fe_jdk", true, d.Message)
+		}
+	}
 }
 
 // applyAgentPrecheck 合并 Agent 预检：data_root 并入 role_rule，warn 项仅提醒。

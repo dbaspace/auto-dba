@@ -1,6 +1,7 @@
 package srcluster
 
 import (
+	"auto-dba/internal/httpx"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -10,7 +11,6 @@ import (
 	"net/http"
 	"strings"
 	"time"
-	"auto-dba/internal/httpx"
 )
 
 // AgentClient 控制面 → Node Agent HTTP。
@@ -43,14 +43,15 @@ type AgentAuth struct {
 }
 
 type PrecheckReq struct {
-	Role      string `json:"role"` // fe | be
-	ChangeID  string `json:"change_id,omitempty"`
-	StepID    string `json:"step_id,omitempty"`
-	HTTPPort  int    `json:"http_port,omitempty"`
-	QueryPort int    `json:"query_port,omitempty"`
-	EditPort  int    `json:"edit_port,omitempty"`
-	HBPort    int    `json:"heartbeat_port,omitempty"`
-	DataRoot  string `json:"data_root,omitempty"` // BE：按三条规则校验数据目录
+	ManagedJDK bool   `json:"managed_jdk,omitempty"`
+	Role       string `json:"role"` // fe | be
+	ChangeID   string `json:"change_id,omitempty"`
+	StepID     string `json:"step_id,omitempty"`
+	HTTPPort   int    `json:"http_port,omitempty"`
+	QueryPort  int    `json:"query_port,omitempty"`
+	EditPort   int    `json:"edit_port,omitempty"`
+	HBPort     int    `json:"heartbeat_port,omitempty"`
+	DataRoot   string `json:"data_root,omitempty"` // BE：按三条规则校验数据目录
 }
 
 type PrecheckItem struct {
@@ -132,10 +133,11 @@ type ExecReq struct {
 }
 
 type JavaCheckReq struct {
-	Role         string `json:"role"`
-	SoftwarePath string `json:"software_path"`
-	JDKMin       int    `json:"jdk_min"`
-	JDKMax       int    `json:"jdk_max"`
+	RequireCompiler bool   `json:"require_compiler,omitempty"`
+	Role            string `json:"role"`
+	SoftwarePath    string `json:"software_path"`
+	JDKMin          int    `json:"jdk_min"`
+	JDKMax          int    `json:"jdk_max"`
 }
 
 type JavaCandidate struct {
@@ -147,6 +149,7 @@ type JavaCandidate struct {
 }
 
 type JavaCheckResp struct {
+	CompilerOK *bool           `json:"compiler_ok,omitempty"`
 	OK         bool            `json:"ok"`
 	Major      int             `json:"major"`
 	Version    string          `json:"version"`
@@ -164,11 +167,14 @@ type JavaCheckResp struct {
 }
 
 type JavaInstallReq struct {
-	DownloadURL string `json:"download_url,omitempty"`
-	SHA256      string `json:"sha256,omitempty"`
-	JavaHome    string `json:"java_home,omitempty"` // 本机已有 JDK：只切换 update-alternatives
-	Priority    int    `json:"priority"`
-	DryRun      bool   `json:"dry_run,omitempty"`
+	RequireCompiler bool   `json:"require_compiler,omitempty"`
+	Min             int    `json:"jdk_min,omitempty"`
+	Max             int    `json:"jdk_max,omitempty"`
+	DownloadURL     string `json:"download_url,omitempty"`
+	SHA256          string `json:"sha256,omitempty"`
+	JavaHome        string `json:"java_home,omitempty"` // 本机已有 JDK：只切换 update-alternatives
+	Priority        int    `json:"priority"`
+	DryRun          bool   `json:"dry_run,omitempty"`
 }
 
 // OldAgentJavaMsg Node Agent 不支持 /v1/sr/java/*。

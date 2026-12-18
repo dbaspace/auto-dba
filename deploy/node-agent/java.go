@@ -16,6 +16,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -203,10 +204,11 @@ func handleJavaCheck(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req struct {
-		Role         string `json:"role"`
-		SoftwarePath string `json:"software_path"`
-		JDKMin       int    `json:"jdk_min"`
-		JDKMax       int    `json:"jdk_max"`
+		RequireCompiler bool   `json:"require_compiler"`
+		Role            string `json:"role"`
+		SoftwarePath    string `json:"software_path"`
+		JDKMin          int    `json:"jdk_min"`
+		JDKMax          int    `json:"jdk_max"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "message": err.Error()})
@@ -237,7 +239,19 @@ func handleJavaCheck(w http.ResponseWriter, r *http.Request) {
 		resp[k] = v
 	}
 	resp["ok"], resp["message"] = ok, msg
-	resp["candidates"] = scanJavaCandidates(req.JDKMin, req.JDKMax)
+	candidates := scanJavaCandidates(req.JDKMin, req.JDKMax)
+	if req.RequireCompiler {
+		var complete []javaCandidate
+		for _, candidate := range candidates {
+			if compilerMajor(filepath.Join(candidate.Home, "bin/javac")) == candidate.Major {
+				complete = append(complete, candidate)
+			}
+		}
+		candidates = complete
+		sys, _ := resp["system_major"].(int)
+		resp["compiler_ok"] = sys > 0 && compilerMajor("/usr/bin/javac") == sys && sameJavaBinDir("/usr/bin/java", "/usr/bin/javac")
+	}
+	resp["candidates"] = candidates
 	writeJSON(w, http.StatusOK, resp)
 }
 
@@ -263,12 +277,37 @@ func systemJavaInfo(bin string) map[string]any {
 	return out
 }
 
+func compilerMajor(bin string) int {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	b, err := exec.CommandContext(ctx, bin, "-version").CombinedOutput()
+	if err != nil {
+		return 0
+	}
+	m := regexp.MustCompile(`(?m)^javac (?:1[.])?([0-9]+)`).FindStringSubmatch(string(b))
+	if m == nil {
+		return 0
+	}
+	major, _ := strconv.Atoi(m[1])
+	return major
+}
+func sameJavaBinDir(a, b string) bool {
+	x, err := filepath.EvalSymlinks(a)
+	y, e := filepath.EvalSymlinks(b)
+	return err == nil && e == nil && filepath.Dir(x) == filepath.Dir(y)
+}
+
+var javaInstallMu sync.Mutex
+
 type javaInstallReq struct {
-	DownloadURL string `json:"download_url"`
-	SHA256      string `json:"sha256"`
-	JavaHome    string `json:"java_home"`
-	Priority    int    `json:"priority"`
-	DryRun      bool   `json:"dry_run"`
+	RequireCompiler bool   `json:"require_compiler"`
+	Min             int    `json:"jdk_min"`
+	Max             int    `json:"jdk_max"`
+	DownloadURL     string `json:"download_url"`
+	SHA256          string `json:"sha256"`
+	JavaHome        string `json:"java_home"`
+	Priority        int    `json:"priority"`
+	DryRun          bool   `json:"dry_run"`
 }
 
 func handleJavaInstall(w http.ResponseWriter, r *http.Request) {
@@ -298,7 +337,9 @@ func handleJavaInstall(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusAccepted, map[string]any{"ok": true, "job_id": id, "status": "running"})
 }
 
-func runJavaInstall(req javaInstallReq, dry bool) (string, error) {
+func runJavaInstall(req javaInstallReq, dry bool) (result string, failure error) {
+	javaInstallMu.Lock()
+	defer javaInstallMu.Unlock()
 	prio := req.Priority
 	if prio <= 0 {
 		prio = 1200
@@ -324,7 +365,58 @@ func runJavaInstall(req javaInstallReq, dry bool) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	altLog, err := switchAlternatives(home, prio)
+	registered := make(map[string]bool)
+	if req.RequireCompiler {
+		if !jdkInRange(major, req.Min, req.Max) || compilerMajor(filepath.Join(home, "bin/javac")) != major {
+			return "", fmt.Errorf("目标 JDK 版本不符合范围或 javac 不匹配：%s", home)
+		}
+		alt, x := alternativesBin()
+		if x != nil {
+			return "", x
+		}
+		type snapshot struct {
+			name, old   string
+			auto, known bool
+		}
+		var snapshots []snapshot
+		for _, name := range []string{"java", "javac"} {
+			current, _ := filepath.EvalSymlinks("/usr/bin/" + name)
+			cmd := exec.Command(alt, "--display", name)
+			cmd.Env = append(os.Environ(), "LC_ALL=C")
+			b, _ := cmd.CombinedOutput()
+			next := filepath.Join(home, "bin", name)
+			snapshots = append(snapshots, snapshot{name, current, strings.Contains(string(b), "auto mode") || strings.Contains(string(b), "status is auto"), strings.Contains(string(b), next+" ")})
+			logs = append(logs, name+" 原路径 "+current)
+		}
+		defer func() {
+			if failure == nil {
+				return
+			}
+			for _, s := range snapshots {
+				if !registered[s.name] {
+					continue
+				}
+				if !s.known {
+					if _, e := exec.Command(alt, "--remove", s.name, filepath.Join(home, "bin", s.name)).CombinedOutput(); e != nil {
+						failure = fmt.Errorf("%w，移除新增 %s 候选失败: %v", failure, s.name, e)
+					}
+				}
+				if s.old == "" {
+					continue
+				}
+				args := []string{"--set", s.name, s.old}
+				if s.auto {
+					args = []string{"--auto", s.name}
+				}
+				_, e := exec.Command(alt, args...).CombinedOutput()
+				real, _ := filepath.EvalSymlinks("/usr/bin/" + s.name)
+				if e != nil || real != s.old {
+					failure = fmt.Errorf("%w，%s 恢复失败，请核对原路径 %s", failure, s.name, s.old)
+				}
+			}
+		}()
+	}
+	altLog, err := switchAlternatives(home, prio, registered)
 	if err != nil {
 		return "", err
 	}
@@ -335,6 +427,18 @@ func runJavaInstall(req javaInstallReq, dry bool) (string, error) {
 	}
 	if gotMajor != major {
 		return "", fmt.Errorf("切换后 /usr/bin/java 为 JDK %s，期望 %s", gotVer, ver)
+	}
+	if req.RequireCompiler {
+		for _, name := range []string{"java", "javac"} {
+			got, err := filepath.EvalSymlinks("/usr/bin/" + name)
+			want, x := filepath.EvalSymlinks(filepath.Join(home, "bin", name))
+			if err != nil || x != nil || got != want {
+				return "", fmt.Errorf("切换后 %s 路径不匹配", name)
+			}
+		}
+		if compilerMajor("/usr/bin/javac") != major || !sameJavaBinDir("/usr/bin/java", "/usr/bin/javac") {
+			return "", fmt.Errorf("切换后 javac 与 java 不一致")
+		}
 	}
 	logs = append(logs, fmt.Sprintf("/usr/bin/java → JDK %s（%s）", gotVer, home))
 	return strings.Join(logs, "；"), nil
@@ -407,7 +511,7 @@ func alternativesBin() (string, error) {
 }
 
 // switchAlternatives 等价于 update-alternatives --install + --config（非交互用 --set）。
-func switchAlternatives(home string, prio int) (string, error) {
+func switchAlternatives(home string, prio int, registered map[string]bool) (string, error) {
 	alt, err := alternativesBin()
 	if err != nil {
 		return "", err
@@ -425,6 +529,7 @@ func switchAlternatives(home string, prio int) (string, error) {
 		if out, err := exec.Command(alt, "--install", link, name, bin, strconv.Itoa(prio)).CombinedOutput(); err != nil {
 			return "", fmt.Errorf("%s --install %s: %v %s", filepath.Base(alt), name, err, strings.TrimSpace(string(out)))
 		}
+		registered[name] = true
 		if out, err := exec.Command(alt, "--set", name, bin).CombinedOutput(); err != nil {
 			return "", fmt.Errorf("%s --set %s: %v %s", filepath.Base(alt), name, err, strings.TrimSpace(string(out)))
 		}
