@@ -10,6 +10,8 @@ export type TicketRef = {
   status?: string
 }
 export type Target = {
+  statement_done?: number
+  statement_total?: number
   registered_id?: string
   env?: string
   tickets?: TicketRef[]
@@ -22,6 +24,8 @@ export type Target = {
 }
 export type ProductionDB = { env?: string; id: string; instance: string; name: string; db: string; engine: string }
 export type ChangeEvent = {
+  prod_id?: string
+  publication?: { analysis?: import('./DdlMatch').Analysis; confirmation?: string; Production: number[]; Ordinals: number[] }
   previous?: string
   tickets?: string[]
   scope?: string[]
@@ -35,6 +39,8 @@ export type ChangeEvent = {
   targets?: string[]
 }
 export type Release = {
+  statement_done?: number
+  statement_total?: number
   change?: {match_rule?:string;match_reason?:string;covered?:Record<string,number[]>;counts?:Record<string,number>;remaining?:string;id:string; name:string; revision:number; previous?:string; targets?:string[]; prods?:string[]; dispositions?:Record<string,string>}
   change_instance?:string
   change_services?:string
@@ -190,4 +196,15 @@ export function compareLines(a: string, b: string) {
 // again during submission, including candidates not visible to the submitter.
 export function automaticCandidate(policy:string,items?:{id:string;grade:string}[]|null){
   return policy==='auto' && items?.length===1 && items[0].grade==='A' ? items[0].id : undefined
+}
+
+// The backend returns tickets in execution order, independent of click order.
+export function publicationSQL(
+  items: { id: string; parts: { sql: string; used: boolean }[] }[],
+  ids: string[],
+) {
+  return items
+    .filter(t => ids.includes(t.id))
+    .flatMap(t => t.parts.filter(p => !p.used).map(p => p.sql.endsWith(';') ? p.sql : p.sql + '\n;'))
+    .join('\n')
 }

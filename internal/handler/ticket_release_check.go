@@ -33,6 +33,8 @@ type prodDB struct {
 }
 
 type releaseRow struct {
+	StatementDone          int              `json:"statement_done,omitempty"`
+	StatementTotal         int              `json:"statement_total,omitempty"`
 	Change                 *store.DDLChange `json:"change,omitempty"`
 	ChangeInstance         string           `json:"change_instance,omitempty"`
 	ChangeServices         string           `json:"change_services,omitempty"`
@@ -109,6 +111,8 @@ type prodTicket struct {
 }
 
 type releaseDB struct {
+	Done         int          `json:"statement_done,omitempty"`
+	Total        int          `json:"statement_total,omitempty"`
 	RegisteredID string       `json:"registered_id,omitempty"`
 	Env          string       `json:"env,omitempty"`
 	Tickets      []prodTicket `json:"tickets,omitempty"`
@@ -296,7 +300,20 @@ func (h *TicketHandler) queryReleaseBoard(ctx context.Context, tid, prodID, test
 	if err != nil {
 		return nil, err
 	}
-	explicit, remaining := board.explicitGroups(rows, changes)
+	published, remaining := board.publicationGroups(rows, events)
+	// A newly selected source is now tracked individually. Keep the original
+	// membership in storage, but never return two rows with the same test ID.
+	if len(published) > 0 {
+		linked := map[string]bool{}
+		for _, g := range published {
+			linked[g.tests[0].issue.ID] = true
+		}
+		for i := range changes {
+			changes[i].Tests = slices.DeleteFunc(changes[i].Tests, func(id string) bool { return linked[id] })
+		}
+	}
+	explicit, remaining := board.explicitGroups(remaining, changes)
+	explicit = append(explicit, published...)
 	groups := board.allGroups(remaining)
 	groups = append(groups, explicit...)
 	if len(explicit) > 0 {
@@ -447,6 +464,7 @@ func (h *TicketHandler) queryReleaseBoard(ctx context.Context, tid, prodID, test
 				}
 			}
 		}
+		item.publicationProgress(g, evidence)
 		item.setChange(g)
 		item.resolveStatus(g)
 		out = append(out, item)

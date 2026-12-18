@@ -3,6 +3,7 @@ package handler
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http/httptest"
 	"os"
 	"slices"
@@ -267,6 +268,117 @@ func TestDDLChangePostgres(t *testing.T) {
 	}
 	must(db.MarkVersionLand(test.ID, 1))
 	must(db.InsertDBRevision(test, a.InstanceID, a.ID, a.DBName, test.VersionLogicalSHA))
+	t.Run("own test ticket in production picker", func(t *testing.T) {
+		// The picker loads before SQL is filled. No admin role, review assignment or explicit grant.
+		for _, name := range []string{test.Submitter, "unrelated-user"} {
+			w := httptest.NewRecorder()
+			member, _ := gin.CreateTestContext(w)
+			member.Set(middleware.CtxTenantID, ten.ID)
+			member.Set(middleware.CtxUserID, uuid.NewString())
+			member.Set(middleware.CtxUsername, name)
+			member.Set(middleware.CtxRole, "member")
+			raw, err := json.Marshal(gin.H{"instance_id": b.InstanceID, "database_id": b.ID, "db_name": b.DBName, "need_rollback": "{}"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			member.Request = httptest.NewRequest("POST", "/tickets/ddl-match", strings.NewReader(string(raw)))
+			h.PreviewPublication(member)
+			var result struct {
+				Items   []publicationCandidate
+				Message string
+			}
+			if err := json.Unmarshal(w.Body.Bytes(), &result); err != nil || w.Code != 200 {
+				t.Fatalf("picker response %d: %v", w.Code, err)
+			}
+			visible := slices.ContainsFunc(result.Items, func(item publicationCandidate) bool {
+				return item.ID == test.ID && item.No == test.TicketNo
+			})
+			if visible != (name == test.Submitter) {
+				t.Fatalf("user %q visibility %v: %s", name, visible, result.Message)
+			}
+		}
+	})
+	t.Run("publish", func(t *testing.T) {
+		if _, err := h.publication(c, issue(a, sql), nil); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := h.publication(c, issue(a, sql), []string{test.ID}); err == nil {
+			t.Fatal("test accepted association")
+		}
+		other := issue(a, "ALTER TABLE orders ADD COLUMN flag int; COMMENT ON COLUMN orders.flag IS 'flag';")
+		must(db.CreateIssue(other))
+		must(db.MarkVersionLand(other.ID, 1))
+		must(db.InsertDBRevision(other, a.InstanceID, a.ID, a.DBName, other.VersionLogicalSHA))
+		_, err := db.Exec("UPDATE tbl_db_revisions SET created_at='2001-01-01T00:00:00Z' WHERE issue_id=?", test.ID)
+		must(err)
+		ids := []string{test.ID, other.ID}
+		p := issue(b, sql+" ALTER TABLE orders ADD COLUMN flag int;")
+		if _, err := h.publication(c, p, nil); err == nil {
+			t.Fatal("missing tests")
+		}
+		if _, err := h.publication(c, p, ids[:1]); err == nil {
+			t.Fatal("extra SQL")
+		}
+		preview := gin.H{}
+		_, e := h.analyzePublication(c, p, ids[:1], "", preview)
+		must(e)
+		token := preview["confirmation"].(string)
+		_, e = h.analyzePublication(c, p, ids[:1], token, nil)
+		must(e)
+		if _, e = h.analyzePublication(c, issue(b, p.SQLContent+" DROP TABLE users;"), ids[:1], token, nil); e == nil {
+			t.Fatal("reused confirmation")
+		}
+		preview = gin.H{}
+		_, e = h.analyzePublication(c, p, ids, "", preview)
+		must(e)
+		_, e = h.analyzePublication(c, p, ids, preview["confirmation"].(string), nil)
+		must(e)
+		p.Status = store.StatusPending
+		must(db.CreateIssue(p))
+		defer db.Exec("DELETE FROM tbl_ddl_release_events WHERE tenant_id=? AND payload::json->>'prod_id'=?", ten.ID, p.ID)
+		defer db.Exec("UPDATE tbl_issues SET status='deleted' WHERE id IN (?,?)", p.ID, other.ID)
+		got, e := db.GetIssue(p.ID)
+		must(e)
+		_, e = h.checkPublication(got)
+		must(e)
+		got.SQLContent += " DROP TABLE orders;"
+		if _, e = h.checkPublication(got); e == nil {
+			t.Fatal("changed SQL")
+		}
+		if _, e = h.publication(c, issue(b, sql), ids[:1]); e == nil {
+			t.Fatal("duplicate")
+		}
+		if _, err = h.publication(c, issue(b, "COMMENT ON COLUMN orders.flag IS 'flag';"), ids[1:]); err == nil {
+			t.Fatal("pending prerequisite")
+		}
+		_, err = db.Exec("UPDATE tbl_issues SET status='failed' WHERE id=?", p.ID)
+		must(err)
+		_, err = h.publication(c, issue(b, sql), ids[:1])
+		must(err)
+		_, err = db.Exec("UPDATE tbl_issues SET status='executed' WHERE id=?", p.ID)
+		must(err)
+		must(db.InsertDBRevision(p, b.InstanceID, b.ID, b.DBName, p.VersionLogicalSHA))
+		board, err := h.buildReleaseBoard(context.Background(), ten.ID, "", other.ID)
+		must(err)
+		if len(board.Data) != 1 || board.Data[0].Auto != "部分发布" || board.Data[0].ProdDone != 0 {
+			t.Fatalf("wrong progress %+v", board.Data)
+		}
+		last := issue(b, "COMMENT ON COLUMN orders.flag IS 'flag';")
+		_, e = h.publication(c, last, ids[1:])
+		must(e)
+		must(db.CreateIssue(last))
+		defer db.Exec("DELETE FROM tbl_ddl_release_events WHERE tenant_id=? AND payload::json->>'prod_id'=?", ten.ID, last.ID)
+		defer db.Exec("UPDATE tbl_issues SET status='deleted' WHERE id=?", last.ID)
+		must(db.InsertDBRevision(last, b.InstanceID, b.ID, b.DBName, last.VersionLogicalSHA))
+		board, err = h.buildReleaseBoard(context.Background(), ten.ID, "", other.ID)
+		must(err)
+		if len(board.Data) != 1 || board.Data[0].Auto != "已上线" || board.Data[0].StatementDone != 2 {
+			t.Fatalf("wrong final progress %+v", board.Data)
+		}
+		if _, err = h.publication(c, issue(b, last.SQLContent), ids[1:]); err == nil {
+			t.Fatal("duplicate after complete")
+		}
+	})
 	strong := matchPreview()
 	if len(strong.Items) != 1 || strong.Items[0].Grade != "A" {
 		t.Fatal("expected unique candidate", strong)
@@ -341,6 +453,46 @@ func TestDDLChangePostgres(t *testing.T) {
 		t.Fatal("partial coverage", partialBoard.Data)
 	}
 
+	t.Run("shard expansion and frozen threshold", func(t *testing.T) {
+		shards := func(n int) string {
+			var sql strings.Builder
+			for i := 0; i < n; i++ {
+				fmt.Fprintf(&sql, "ALTER TABLE orders_%02d ADD COLUMN marker INT;", i)
+			}
+			return sql.String()
+		}
+		history := issue(a, shards(8)+"ALTER TABLE orders ADD COLUMN deferred_flag INT;")
+		must(db.CreateIssue(history))
+		must(db.MarkVersionLand(history.ID, 1))
+		must(db.InsertDBRevision(history, a.InstanceID, a.ID, a.DBName, history.VersionLogicalSHA))
+		p := issue(b, shards(64))
+		p.NeedRollback = `{"shard_table":true,"shard_table_prefix":"orders_"}`
+		p.VersionLogicalSHA = ticketver.LogicalSHA(p.IssueType, p.SQLContent, p.NeedRollback)
+		p.Status = store.StatusPending
+		ids := []string{history.ID}
+		preview := gin.H{}
+		_, err := h.analyzePublication(c, p, ids, "", preview)
+		must(err)
+		token, ok := preview["confirmation"].(string)
+		if !ok || token == "" {
+			t.Fatal("expected explicit confirmation for shard expansion")
+		}
+		_, err = h.analyzePublication(c, p, ids, token, nil)
+		must(err)
+		if len(p.Publications) != 1 || len(p.Publications[0].Publication.Production) != 64 {
+			t.Fatal("incomplete shard mapping")
+		}
+		must(db.CreateIssue(p))
+		must(db.SaveDDLEvent(store.DDLEvent{TenantID: ten.ID, TestID: "@publication", Kind: "publication_minimum", Value: "75", Actor: "admin", Reason: "fixture"}))
+		saved, err := db.GetIssue(p.ID)
+		must(err)
+		_, err = h.checkPublication(saved)
+		must(err)
+		saved.NeedRollback = "{}"
+		if _, err = h.checkPublication(saved); err == nil {
+			t.Fatal("changed shard configuration accepted")
+		}
+	})
 }
 
 func TestDDLChangePlanScope(t *testing.T) {
@@ -359,5 +511,13 @@ func TestDDLChangePlanScope(t *testing.T) {
 	r.Review = true
 	if r.automaticStatus() != "待核实" {
 		t.Fatal(r)
+	}
+}
+
+func TestSafeDDLLegacyProof(t *testing.T) {
+	sql := "ALTER TABLE t ADD COLUMN k INT"
+	result := `{"success":true,"ended_at":"2026-01-01T00:00:00Z","records":[{"instance_id":"i","db":"d","sql":"ALTER TABLE t ADD COLUMN k INT","status":"success"}]}`
+	if legacyDDLTime("i", "d", sql, result) == "" || legacyDDLTime("i", "x", sql, result) != "" || legacyDDLTime("i", "d", sql+";DROP TABLE orders", result) != "" || legacyDDLTime("i", "d", sql, `{"success":true}`) != "" {
+		t.Fatal("invalid legacy evidence")
 	}
 }

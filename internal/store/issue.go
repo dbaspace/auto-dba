@@ -56,6 +56,15 @@ func (d *DB) CreateIssue(it *Issue) error {
 		return errors.New("tenant_id 必填")
 	}
 	return d.withTx(func(tx *sql.Tx) error {
+		if len(it.Publications) > 0 {
+			// Serialize validation + insert across workers, including concurrent partial releases.
+			if _, err := d.txExec(tx, "SELECT pg_advisory_xact_lock(hashtext(?))", "publish/"+it.TenantID); err != nil {
+				return err
+			}
+			if it.MatchStamp == "" {
+				return ErrChangeConflict
+			}
+		}
 		if it.MatchStamp != "" {
 			rev, err := d.boardRevision(context.Background(), tx, it.TenantID)
 			if err != nil {
@@ -86,6 +95,12 @@ func (d *DB) CreateIssue(it *Issue) error {
 		}
 		if err := d.snapshotDDLService(tx, it); err != nil {
 			return err
+		}
+		for _, link := range it.Publications {
+			link.ProdID = it.ID
+			if err := d.addDDLEvent(tx, link); err != nil {
+				return err
+			}
 		}
 		if it.MatchDecision != "" {
 			if err := d.addDDLEvent(tx, DDLEvent{TenantID: it.TenantID, TestID: it.ID, ProdID: it.ID, Kind: "match_decision", Actor: it.Submitter, Reason: it.MatchDecision, Basis: ChangeFingerprint(it.SQLContent, it.InstanceID, it.DBName, it.NeedRollback, it.BizServiceID, 1)}); err != nil {

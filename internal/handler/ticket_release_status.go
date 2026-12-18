@@ -35,6 +35,9 @@ func (r releaseRow) automaticStatus() string {
 		}
 		return "未关联生产单"
 	}
+	if r.StatementDone > 0 && r.StatementDone < r.StatementTotal {
+		return "部分发布"
+	}
 	if r.Conclusion == ticketver.ConclusionHistoryDone {
 		return "历史已执行"
 	}

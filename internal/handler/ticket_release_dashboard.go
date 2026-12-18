@@ -221,6 +221,7 @@ func boardJoinKey(s releaseSide) string {
 }
 
 type boardGroup struct {
+	links  []store.DDLEvent
 	change *store.DDLChange
 	releaseGroup
 	method    string
@@ -534,6 +535,13 @@ func (h *TicketHandler) EditDDLRelease(c *gin.Context) {
 		p, err := h.Store.GetIssueByTicketNo(strings.TrimSpace(req.Prod))
 		if err != nil || p == nil || p.TenantID != tid || p.IssueType != store.IssueTypeDDL {
 			c.JSON(400, gin.H{"message": "生产工单不可用"})
+			return
+		}
+		history, err := h.Store.DDLEvents(tid)
+		if err != nil || slices.ContainsFunc(history, func(link store.DDLEvent) bool {
+			return link.Kind == store.PublicationKind && (link.TestID == t.ID || link.ProdID == p.ID)
+		}) {
+			c.JSON(409, gin.H{"message": "生产提交时已绑定测试语句，不可手工改绑"})
 			return
 		}
 		for _, ch := range changes {

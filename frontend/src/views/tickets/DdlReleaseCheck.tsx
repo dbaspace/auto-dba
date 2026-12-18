@@ -1,4 +1,4 @@
-import {MatchPolicy} from './DdlMatch'
+import { PublicationPolicy, PublicationReport } from './DdlMatch'
 import { EyeOutlined } from '@ant-design/icons'
 import type { TableProps } from 'antd'
 import React, { useMemo, useState } from 'react'
@@ -10,7 +10,6 @@ import api, { getAuthEpoch } from '../../api/request'
 import ReleaseVersions from './ReleaseVersions'
 import { useAppSelector } from '../../store'
 import { collectPaths, pathAllowed } from '../../constants/routes'
-import ChangeActions from './ChangeActions'
 import ReleaseActions, { StatusCorrection } from './ReleaseActions'
 import {
   canPrepare,
@@ -244,7 +243,7 @@ function ReleaseBoard() {
         </Tag>
       ),
     },
-    { title:'变更组', width:175, render:(_,r)=>r.change ? <Button type="link" size="small" onClick={()=>select(r.test_ticket_id)}>{r.change.id}</Button> : '—' },
+    { title:'语句进度 / 历史组', width:175, render:(_,r)=>r.statement_total ? (r.statement_done || 0) + '/' + r.statement_total : r.change ? <Button type="link" size="small" onClick={()=>select(r.test_ticket_id)}>{r.change.id}</Button> : '—' },
     { title: '测试工单', width: 165, render: (_, r) => <Tickets items={r.test_tickets} /> },
     { title: '生产工单', width: 180, render: (_, r) => <Tickets items={r.prod_tickets} /> },
     {
@@ -408,7 +407,6 @@ function ReleaseBoard() {
         >
           <Button type={extraCount ? 'primary' : 'default'}>更多筛选{extraCount ? ' · ' + extraCount : ''}</Button>
         </Popover>
-        {(result?.manage||result?.audit)&&<MatchPolicy/>}
         <Button
           onClick={() => {
             set({ ...blank, view: query.view })
@@ -417,6 +415,7 @@ function ReleaseBoard() {
         >
           重置
         </Button>
+        {result?.manage && <PublicationPolicy/>}
         <Button onClick={load} loading={busy}>
           刷新
         </Button>
@@ -546,9 +545,7 @@ function ReleaseBoard() {
               {detail.change.previous && <div>上一批次　{detail.change.previous}</div>}
               {!!detail.change.targets?.length && <div>本次发布覆盖　{detail.planned_done}/{detail.change.targets.length}</div>}
               {detail.test_tickets.map(t=><div key={t.ticket_id}>{t.ticket_no} · {detail.change?.dispositions?.[t.ticket_id] || '纳入发布'}</div>)}
-              {ddlAllowed && detail.can_create && <Button onClick={()=>navigate('/ops/ddl?continue='+detail.test_ticket_id)}>继续变更</Button>}
             </div>}
-            {(result?.manage && detail.writable || detail.can_create && (detail.change || result?.audit)) && detail.kind==='test' && <ChangeActions admin={!!result?.manage || !!result?.audit} key={detail.test_ticket_id+String(detail.change?.revision)} row={detail} reload={load}/>}
             <div>关联服务　{detail.service_names?.join('、') || '—'}</div>
             <div>
               {detail.kind === 'other' ? '来源工单' : '测试工单'}　
@@ -567,6 +564,18 @@ function ReleaseBoard() {
                 reload={load}
               />
             )}
+            {!detail.restricted && !!detail.statement_total && <details>
+              <summary>变更时间线与发布确认</summary>
+              {[...detail.test_tickets,...(detail.prod_tickets||[])].sort((a,b)=>(a.created||'').localeCompare(b.created||'')).map(t=>{
+                const event=detail.events?.find(e=>e.kind==='publish_statements'&&e.prod_id===t.ticket_id)
+                const pub=event?.publication
+                return <div key={t.ticket_id} style={{marginBlock:12}}>
+                  <Tickets full items={[t]}/>
+                  {pub && <div>匹配测试语句 {new Set(pub.Ordinals).size} 条 · 对应生产语句 {new Set(pub.Production).size} 条 {pub.confirmation && ' · 差异确认人 '+event?.actor}</div>}
+                  {pub?.analysis && <PublicationReport a={pub.analysis}/>}
+                </div>
+              })}
+            </details>}
             <strong>当前生产覆盖　{coverage(detail)}</strong>
             {detail.snapshot && (
               <div>
@@ -621,7 +630,7 @@ function ReleaseBoard() {
                         {
                           title: '执行记录',
                           render: (_, r) =>
-                            r.landed ? '成功' : r.historical ? '缺少逐库明细' : r.blocked || '未确认成功',
+                            r.statement_total ? (r.statement_done || 0) + '/' + r.statement_total + ' 条' : r.landed ? '成功' : r.historical ? '缺少逐库明细' : r.blocked || '未确认成功',
                         },
                         {
                           title: '操作',

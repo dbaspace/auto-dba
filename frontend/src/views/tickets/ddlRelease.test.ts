@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest'
 import {
   automaticCandidate,
   previewField,
+  publicationSQL,
   correctionHint,
   targetProgress,
   canPrepare,
@@ -114,4 +115,14 @@ describe('生产工单自动选择', () => {
     expect(automaticCandidate('auto',[{id:'c',grade:'B'}])).toBeUndefined()
     expect(automaticCandidate('auto',null)).toBeUndefined()
   })
+})
+
+it('生产回填按执行顺序合并所选工单，略过已发布语句并保留末尾注释', () => {
+  const items = [
+    {id:'a', parts:[{sql:'SELECT 1;',used:true},{sql:'SELECT 2 -- note',used:false}]},
+    {id:'b', parts:[{sql:'SELECT 3;',used:false}]},
+    {id:'c', parts:[{sql:'SELECT 4;',used:false}]},
+  ]
+  expect(publicationSQL(items,['c','a'])).toBe('SELECT 2 -- note\n;\nSELECT 4;')
+  expect(publicationSQL(items,[])).toBe('')
 })

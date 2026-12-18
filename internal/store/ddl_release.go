@@ -10,16 +10,28 @@ import (
 )
 
 // 追加写入，保留解除关联、重新映射和恢复前的完整审计记录。
+const PublicationKind = "publish_statements"
+
+type Publication struct {
+	Used                 []int           `json:"used,omitempty"`
+	Analysis             json.RawMessage `json:"analysis,omitempty"`
+	Confirmation         string          `json:"confirmation,omitempty"`
+	Rule                 string          `json:"rule,omitempty"`
+	TestVersion, Total   int
+	Ordinals, Production []int
+	TestHash             string
+}
 type DDLEvent struct {
-	Seq       int64             `json:"-"`
-	Done      int               `json:"done,omitempty"`
-	ScopeKeys []string          `json:"scope_keys,omitempty"`
-	Previous  string            `json:"previous,omitempty"`
-	Basis     string            `json:"basis,omitempty"`
-	Tickets   []string          `json:"tickets,omitempty"`
-	Scope     []string          `json:"scope,omitempty"`
-	Source    string            `json:"source,omitempty"`
-	Services  map[string]string `json:"services,omitempty"`
+	Publication *Publication      `json:"publication,omitempty"`
+	Seq         int64             `json:"-"`
+	Done        int               `json:"done,omitempty"`
+	ScopeKeys   []string          `json:"scope_keys,omitempty"`
+	Previous    string            `json:"previous,omitempty"`
+	Basis       string            `json:"basis,omitempty"`
+	Tickets     []string          `json:"tickets,omitempty"`
+	Scope       []string          `json:"scope,omitempty"`
+	Source      string            `json:"source,omitempty"`
+	Services    map[string]string `json:"services,omitempty"`
 
 	TenantID string   `json:"-"`
 	TestID   string   `json:"test_id"`

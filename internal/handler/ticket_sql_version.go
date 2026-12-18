@@ -120,6 +120,18 @@ func (h *TicketHandler) Revise(c *gin.Context) {
 		c.JSON(http.StatusOK, gin.H{"ok": true, "message": "内容未变，未生成新版本", "current_version_no": it.CurrentVersionNo})
 		return
 	}
+	if it.IssueType == store.IssueTypeDDL {
+		next := *it
+		next.InstanceID = body.InstanceID
+		next.NeedRollback = body.NeedRollback
+		for _, item := range []*store.Issue{it, &next} {
+			prod, err := h.productionDDL(item)
+			if err != nil || prod {
+				c.JSON(400, gin.H{"message": "生产 DDL 版本与测试工单绑定，请取消原单后重新选择测试工单提交"})
+				return
+			}
+		}
+	}
 	skipSchema := ddlShardSkipSchema(body.NeedRollback)
 	res := h.checkTicketSQL(body.SQLContent, body.Type, body.DBType, body.InstanceID, body.DBName, skipSchema, body.Domain)
 	if body.Type == store.IssueTypeDDL {
