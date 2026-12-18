@@ -110,66 +110,74 @@ func (d *DB) ListActiveGrantedBizServices(toTenantID string) ([]BizService, erro
 	return out, rows.Err()
 }
 
-// BizServiceGrantNames 返回这些服务已授权的租户名称。
-func (d *DB) BizServiceGrantNames(serviceIDs []string) (map[string][]string, error) {
-	out := map[string][]string{}
-	if len(serviceIDs) == 0 {
-		return out, nil
+// BizServiceGrantOptions 仅列出当前可见服务的授权目标，不受当前分页和筛选限制。
+func (d *DB) BizServiceGrantOptions(tenantID, asOf string) ([]BizGrantTenant, error) {
+	query := `SELECT DISTINCT t.id,t.name,t.code` + bizGrantFrom + ` JOIN tbl_biz_services s ON s.id=g.resource_id` + bizGrantWhere
+	args := []any{ResourceTypeBizService, asOf}
+	if tenantID != "" {
+		query += " AND s.tenant_id=?"
+		args = append(args, tenantID)
 	}
-	names, err := d.tenantNameByID()
-	if err != nil {
-		return nil, err
-	}
-	holders := make([]string, len(serviceIDs))
-	args := []any{ResourceTypeBizService}
-	for i, id := range serviceIDs {
-		holders[i] = "?"
-		args = append(args, strings.TrimSpace(id))
-	}
-	rows, err := d.Query(`SELECT resource_id, to_tenant_id FROM tbl_tenant_grants
-		WHERE resource_type=? AND COALESCE(to_user_id,'')='' AND resource_id IN (`+strings.Join(holders, ",")+`)
-		  AND (expires_at IS NULL OR expires_at='' OR expires_at > ?)
-		ORDER BY created_at`, append(args, time.Now().UTC().Format(time.RFC3339))...)
+	rows, err := d.Query(query+" ORDER BY t.code", args...)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	seen := map[string]map[string]struct{}{}
+	out := []BizGrantTenant{}
 	for rows.Next() {
-		var sid, tid string
-		if err := rows.Scan(&sid, &tid); err != nil {
+		var t BizGrantTenant
+		if err := rows.Scan(&t.ID, &t.Name, &t.Code); err != nil {
 			return nil, err
 		}
-		name := names[strings.TrimSpace(tid)]
-		if name == "" {
-			continue
-		}
-		if seen[sid] == nil {
-			seen[sid] = map[string]struct{}{}
-		}
-		if _, ok := seen[sid][name]; ok {
-			continue
-		}
-		seen[sid][name] = struct{}{}
-		out[sid] = append(out[sid], name)
+		out = append(out, t)
 	}
 	return out, rows.Err()
 }
 
-func (d *DB) tenantNameByID() (map[string]string, error) {
-	list, err := d.ListTenants()
-	if err != nil {
-		return nil, err
+func (d *DB) DecorateBizServices(list []BizService, asOf string) error {
+	if len(list) == 0 {
+		return nil
 	}
-	out := map[string]string{}
-	for _, t := range list {
+	tenants, err := d.ListTenants()
+	if err != nil {
+		return err
+	}
+	names := map[string]string{}
+	for _, t := range tenants {
 		name := strings.TrimSpace(t.Name)
 		if name == "" {
 			name = t.Code
 		}
-		out[t.ID] = name
+		names[t.ID] = name
 	}
-	return out, nil
+	byID := make(map[string]*BizService, len(list))
+	args := []any{ResourceTypeBizService, asOf}
+	for i := range list {
+		it := &list[i]
+		it.TenantName = names[it.TenantID]
+		byID[it.ID] = it
+		args = append(args, it.ID)
+	}
+	rows, err := d.Query(`SELECT DISTINCT g.resource_id,t.id,t.name,t.code`+bizGrantFrom+bizGrantWhere+
+		" AND g.resource_id IN ("+strings.Repeat("?,", len(list)-1)+"?) ORDER BY t.code", args...)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var sid string
+		var t BizGrantTenant
+		if err := rows.Scan(&sid, &t.ID, &t.Name, &t.Code); err != nil {
+			return err
+		}
+		if strings.TrimSpace(t.Name) == "" {
+			t.Name = t.Code
+		}
+		it := byID[sid]
+		it.GrantedTenants = append(it.GrantedTenants, t.Name)
+		it.GrantTargets = append(it.GrantTargets, t)
+	}
+	return rows.Err()
 }
 
 func (d *DB) BizServiceNames(ids []string) (map[string]string, error) {

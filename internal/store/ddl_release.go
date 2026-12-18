@@ -234,6 +234,9 @@ func (d *DB) BoardRevisions(ctx context.Context, ids []string, visit func(tenant
 // Unlike max(updated_at), this detects deletes, same-second edits and commits
 // by other processes. Avoid reading SQL and execution payloads on cache hits.
 func (d *DB) BoardRevision(ctx context.Context, tenant string) (string, error) {
+	return d.boardRevision(ctx, nil, tenant)
+}
+func (d *DB) boardRevision(ctx context.Context, tx *sql.Tx, tenant string) (string, error) {
 	const stamp = "COALESCE(md5(string_agg(ctid::text || ':' || xmin::text, ',' ORDER BY ctid)), '-')"
 	const query = "SELECT concat_ws('/'," +
 		"(SELECT " + stamp + " FROM tbl_issues WHERE issue_type='ddl' AND status NOT IN ('deleted','superseded') AND (?='' OR tenant_id=?))," +
@@ -247,6 +250,11 @@ func (d *DB) BoardRevision(ctx context.Context, tenant string) (string, error) {
 		"(SELECT " + stamp + " FROM tbl_access_domains WHERE COALESCE(tenant_id,'')=?)," +
 		"(SELECT " + stamp + " FROM tbl_tenants))"
 	var revision string
-	err := d.QueryRowContext(ctx, query, tenant, tenant, tenant, tenant, tenant, tenant, tenant).Scan(&revision)
+	args := []any{tenant, tenant, tenant, tenant, tenant, tenant, tenant}
+	if tx != nil {
+		err := tx.QueryRowContext(ctx, d.rewrite(query), args...).Scan(&revision)
+		return revision, err
+	}
+	err := d.QueryRowContext(ctx, query, args...).Scan(&revision)
 	return revision, err
 }

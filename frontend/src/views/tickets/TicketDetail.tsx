@@ -1314,7 +1314,7 @@ export default function TicketDetail() {
     setLoadError('')
     try {
       const { data } = await api.get('/tickets/' + params.id, { silent: true })
-      setItem(data.data)
+      setItem(data.data ? {...data.data, ddl_match:data.ddl_match} : null)
       setNotifyAudits(Array.isArray(data.notify_audits) ? data.notify_audits : [])
       setCanApproveFlag(Boolean(data.can_approve))
       setCanStop(Boolean(data.can_stop))
@@ -1639,7 +1639,7 @@ export default function TicketDetail() {
         if (stopped) return
         const next = data.data
         if (!next) return
-        setItem(next)
+        setItem({...next,ddl_match:data.ddl_match})
         if (typeof data.can_approve === 'boolean') setCanApproveFlag(data.can_approve)
         if (typeof data.can_stop === 'boolean') setCanStop(data.can_stop)
         if (typeof data.can_transfer === 'boolean') setCanTransferFlag(data.can_transfer)
@@ -1805,6 +1805,9 @@ export default function TicketDetail() {
           <Button type="link" onClick={() => navigate('/ops/ddl-release?ticket=' + encodeURIComponent(item.ticket_no))}>查看关联版本</Button>
         )}
       </div>
+      {item?.ddl_match && <Alert type={item.ddl_match.changed||item.ddl_match.remaining?'warning':'info'}
+        message={item.ddl_match.changed?'工单版本或目标已变化，请重新核对关联版本':item.ddl_match.id+' · '+item.ddl_match.tests+' 张测试单 · '+item.ddl_match.targets+' 个计划库'}
+        description={[item.ddl_match.reason,item.ddl_match.remaining].filter(Boolean).join(' · ')} />}
       {!item && loading ? (
         <div style={{ padding: '48px 0', textAlign: 'center' }}>
           <Spin />

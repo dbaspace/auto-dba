@@ -1,6 +1,7 @@
 package handler
 
 import (
+	"auto-dba/internal/middleware"
 	"context"
 	"net/http"
 	"slices"
@@ -151,7 +152,7 @@ func (h *TicketHandler) loadReleaseBoard(c *gin.Context) *releaseBoard {
 		c.JSON(http.StatusInternalServerError, gin.H{"message": "存储未就绪"})
 		return nil
 	}
-	tid := effectiveListTenantID(h.Store, c)
+	tid := middleware.TenantID(c)
 	if tid == "" && !auditScope(h.Store, c) {
 		c.JSON(403, gin.H{"message": "请选择租户"})
 		return nil

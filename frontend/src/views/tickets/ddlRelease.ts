@@ -35,7 +35,7 @@ export type ChangeEvent = {
   targets?: string[]
 }
 export type Release = {
-  change?: {remaining?:string;id:string; name:string; revision:number; previous?:string; targets?:string[]; prods?:string[]; dispositions?:Record<string,string>}
+  change?: {match_rule?:string;match_reason?:string;covered?:Record<string,number[]>;counts?:Record<string,number>;remaining?:string;id:string; name:string; revision:number; previous?:string; targets?:string[]; prods?:string[]; dispositions?:Record<string,string>}
   change_instance?:string
   change_services?:string
   ready_to_publish?:boolean
@@ -184,4 +184,10 @@ export function compareLines(a: string, b: string) {
     }
   }
   return lines.join('\n')
+}
+
+// Recheck the whole preview before selecting anything. The server verifies it
+// again during submission, including candidates not visible to the submitter.
+export function automaticCandidate(policy:string,items?:{id:string;grade:string}[]|null){
+  return policy==='auto' && items?.length===1 && items[0].grade==='A' ? items[0].id : undefined
 }

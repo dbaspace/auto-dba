@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"auto-dba/internal/middleware"
 	"auto-dba/internal/store"
@@ -243,6 +244,103 @@ func TestDDLChangePostgres(t *testing.T) {
 		t.Fatal(r)
 	}
 	post("admin", merge, 409)
+	c.Set(middleware.CtxImpersonate, true)
+	c.Set(middleware.CtxUserID, admin.ID)
+	c.Set(middleware.CtxUsername, "admin")
+	c.Set(middleware.CtxRole, "member")
+	must(h.prepareChange(c, issue(a, "CREATE TABLE y(id int)"), ticketSubmitReq{ChangeName: "admin scoped"}))
+	if h.prepareChange(c, &store.Issue{TenantID: provider.ID, IssueType: "ddl"}, ticketSubmitReq{ChangeName: "wrong"}) == nil {
+		t.Fatal("cross tenant")
+	}
+	sql := "ALTER TABLE orders ADD COLUMN note TEXT;"
+	test := issue(a, sql)
+	must(db.CreateIssue(test))
+	production := issue(b, sql)
+	matchPreview := func() matchResult {
+		r, err := h.matchCandidates(c, production, time.Now())
+		must(err)
+		return r
+	}
+	before := matchPreview()
+	if len(before.Items) != 1 || before.Items[0].Grade == "A" || before.Policy != "recommend" {
+		t.Fatal("legacy evidence", before)
+	}
+	must(db.MarkVersionLand(test.ID, 1))
+	must(db.InsertDBRevision(test, a.InstanceID, a.ID, a.DBName, test.VersionLogicalSHA))
+	strong := matchPreview()
+	if len(strong.Items) != 1 || strong.Items[0].Grade != "A" {
+		t.Fatal("expected unique candidate", strong)
+	}
+	choice := &matchChoice{IDs: []string{test.ID}, Basis: strong.Basis, Mode: "auto"}
+	if h.prepareMatch(c, production, choice) == nil {
+		t.Fatal("auto without opt-in")
+	}
+	must(db.SaveDDLEvent(store.DDLEvent{TenantID: ten.ID, TestID: "@match", Kind: "match_policy", Value: "auto", Actor: "admin", Reason: "fixture"}))
+	if h.prepareMatch(c, production, choice) == nil {
+		t.Fatal("stale matchPreview")
+	}
+	choice.Basis = matchPreview().Basis
+	must(h.prepareMatch(c, production, choice))
+	duplicate := issue(a, sql)
+	duplicate.Submitter = "other"
+	must(db.CreateIssue(duplicate))
+	if err = db.CreateIssue(production); err != store.ErrChangeConflict {
+		t.Fatal("race", err)
+	}
+	weak := matchPreview()
+	if len(weak.Items) != 2 || weak.Items[0].Grade == "A" || weak.Items[1].Grade == "A" {
+		t.Fatal("duplicate", weak)
+	}
+	skip := issue(b, sql)
+	must(h.prepareMatch(c, skip, &matchChoice{Mode: "skip"}))
+	must(db.CreateIssue(skip))
+	if len(matchPreview().Items) != 2 {
+		t.Fatal("legacy match overrode exclusion")
+	}
+	// Replay is read-only, even if the tenant opted into automatic matching.
+	beforeReplay, err := db.BoardRevision(context.Background(), ten.ID)
+	must(err)
+	w := httptest.NewRecorder()
+	replay, _ := gin.CreateTestContext(w)
+	replay.Request = httptest.NewRequest("GET", "/?ticket="+skip.TicketNo, nil)
+	replay.Set(middleware.CtxUserID, admin.ID)
+	replay.Set(middleware.CtxTenantID, ten.ID)
+	replay.Set(middleware.CtxImpersonate, true)
+	h.ReplayDDLMatch(replay)
+	afterReplay, err := db.BoardRevision(context.Background(), ten.ID)
+	must(err)
+	if w.Code != 200 || beforeReplay != afterReplay || !strings.Contains(w.Body.String(), `"basis":""`) {
+		t.Fatalf("replay %d %s", w.Code, w.Body)
+	}
+	success := issue(a, "ALTER TABLE orders ADD COLUMN eligible INT;")
+	must(db.CreateIssue(success))
+	must(db.MarkVersionLand(success.ID, 1))
+	must(db.InsertDBRevision(success, a.InstanceID, a.ID, a.DBName, success.VersionLogicalSHA))
+	production = issue(b, success.SQLContent)
+	choice = &matchChoice{IDs: []string{success.ID}, Basis: matchPreview().Basis, Mode: "auto"}
+	must(h.prepareMatch(c, production, choice))
+	must(db.CreateIssue(production))
+	if production.ChangeEdit.Change.MatchRule != "ddl-v1/auto" {
+		t.Fatal("missing audit")
+	}
+	must(db.SaveDDLEvent(store.DDLEvent{TenantID: ten.ID, TestID: "@match", Kind: "match_policy", Value: "recommend+required", Actor: "admin", Reason: "fixture"}))
+	if h.prepareMatch(c, issue(b, sql), nil) == nil {
+		t.Fatal("mandatory mode bypass")
+	}
+	must(h.prepareMatch(c, issue(a, sql), nil))
+	partial := issue(a, "ALTER TABLE orders ADD COLUMN sal INT; ALTER TABLE orders ADD COLUMN tax INT;")
+	must(db.CreateIssue(partial))
+	production = issue(b, "ALTER TABLE orders ADD COLUMN sal INT;")
+	choice = &matchChoice{IDs: []string{partial.ID}, Basis: matchPreview().Basis, Mode: "manual", Reason: "first only"}
+	must(h.prepareMatch(c, production, choice))
+	must(db.CreateIssue(production))
+	must(db.InsertDBRevision(production, b.InstanceID, b.ID, b.DBName, production.VersionLogicalSHA))
+	partialBoard, err := h.buildReleaseBoard(context.Background(), ten.ID, "", partial.ID)
+	must(err)
+	if len(partialBoard.Data) != 1 || partialBoard.Data[0].Auto != "部分发布" {
+		t.Fatal("partial coverage", partialBoard.Data)
+	}
+
 }
 
 func TestDDLChangePlanScope(t *testing.T) {

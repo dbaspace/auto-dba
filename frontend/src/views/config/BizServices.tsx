@@ -1,7 +1,8 @@
 import { useAppSelector } from '../../store'
+import { usePermission } from '../../hooks/usePermission'
 import LogicalDatabases from './LogicalDatabases'
 import React, { useEffect, useState } from 'react'
-import { Button, Drawer, Form, Input, Modal, Select, Space, Tag, Upload, message } from 'antd'
+import { Button, Drawer, Form, Input, Modal, Popover, Select, Space, Tag, Upload, message } from 'antd'
 import type { ColumnsType } from 'antd/es/table'
 import ResponsiveTable from '../../components/ResponsiveTable'
 import api from '../../api/request'
@@ -26,13 +27,17 @@ type ServiceRow = {
   status: string
   last_synced_at?: string
   tenant_name?: string
-  granted_tenants?: string[]
+  grant_targets?: Tenant[]
   runtimes: Runtime[]
   created_at?: string
   updated_at?: string
 }
 
 type Opt = { id: string; name: string }
+
+type Tenant = Opt & { code: string }
+type Filters = { q: string; status?: string; grant: '' | 'granted' | 'ungranted'; ids: string[] }
+const emptyFilters: Filters = { q: '', grant: '', ids: [] }
 
 const kindOptions = [
   { value: 'deployments', label: 'Deployment' },
@@ -50,12 +55,21 @@ function runtimeText(rt: Runtime) {
 }
 
 export default function BizServices() {
+  const session = useAppSelector(s => s.auth.user)
+  return <ServiceList key={JSON.stringify([session.id, session.current_tenant, session.impersonating])} />
+}
+
+function ServiceList() {
+  const canGrant = usePermission().hasUrn('um.action.biz-services.grant')
   const [rows, setRows] = useState<ServiceRow[]>([])
   const [total, setTotal] = useState(0)
   const [page, setPage] = useState(1)
   const [pageSize, setPageSize] = useState(20)
-  const [q, setQ] = useState('')
-  const [status, setStatus] = useState<string | undefined>()
+  const [search, setSearch] = useState('')
+  const [filters, setFilters] = useState(emptyFilters)
+  const [revision, setRevision] = useState(0)
+  const optionsRevision = React.useRef(-1)
+  const [options, setOptions] = useState<Tenant[]>([])
   const [loading, setLoading] = useState(false)
   const [editing, setEditing] = useState<ServiceRow | null>(null)
   const [open, setOpen] = useState(false)
@@ -68,30 +82,61 @@ export default function BizServices() {
   const [syncForm] = Form.useForm()
   const [batchForm] = Form.useForm()
   const [selectedKeys, setSelectedKeys] = useState<string[]>([])
-  const session = useAppSelector(s => s.auth.user)
-  useEffect(() => setSelectedKeys([]), [session.id, session.current_tenant, session.impersonating])
-  const [tenants, setTenants] = useState<Opt[]>([])
+  const [tenants, setTenants] = useState<Tenant[]>([])
   const [grantOpen, setGrantOpen] = useState(false)
   const [revokeOpen, setRevokeOpen] = useState(false)
   const [batchEditOpen, setBatchEditOpen] = useState(false)
 
-  async function load(nextPage = page, nextSize = pageSize, nextQ = q, nextStatus = status) {
-    setLoading(true)
-    try {
-      const { data } = await api.get('/config/services', {
-        params: { page: nextPage, page_size: nextSize, q: nextQ || undefined, status: nextStatus || undefined },
-      })
-      setRows(data.data || [])
-      setTotal(data.total || 0)
-    } catch {
-      setRows([])
-    } finally {
-      setLoading(false)
-    }
+  function load() {
+    setSelectedKeys([])
+    setRevision(n => n + 1)
+  }
+
+  function apply(next: Filters) {
+    setSelectedKeys([])
+    setPage(1)
+    setFilters(next)
   }
 
   useEffect(() => {
-    load(1, pageSize, q, status)
+    const controller = new AbortController()
+    setLoading(true)
+    api.get('/config/services', {
+      signal: controller.signal, silent: true,
+      params: {
+        page, page_size: pageSize, q: filters.q || undefined, status: filters.status,
+        grant_status: filters.grant || undefined, grant_tenant_ids: filters.ids.join(',') || undefined,
+        include_grant_options: optionsRevision.current === revision ? undefined : 1,
+      },
+    }).then(({ data }) => {
+      if (controller.signal.aborted) return
+      const last = Math.max(1, Math.ceil(data.total / pageSize))
+      if (page > last) {
+        setPage(last)
+        return
+      }
+      setRows(data.data || [])
+      setTotal(data.total || 0)
+      if (data.grant_options) {
+        setOptions(data.grant_options)
+        optionsRevision.current = revision
+      }
+    }).catch(error => {
+      if (controller.signal.aborted) return
+      message.error(error.response?.data?.message || '加载服务列表及授权信息失败')
+      setRows([])
+      setTotal(0)
+    }).finally(() => {
+      if (!controller.signal.aborted) setLoading(false)
+    })
+    return () => controller.abort()
+  }, [page, pageSize, filters, revision])
+
+  useEffect(() => {
+    if (canGrant) loadTenants().catch(() => {})
+  }, [canGrant, revision])
+
+  useEffect(() => {
     api.get('/k8s/clusters').then(({ data }) => {
       setClusters((data.data || []).map((it: { id: string; name: string }) => ({ id: it.id, name: it.name })))
     }).catch(() => {})
@@ -154,6 +199,7 @@ export default function BizServices() {
     const { data } = await api.get('/config/services/grant-tenants')
     setTenants((data.data || []).map((it: { id: string; name: string; code: string }) => ({
       id: it.id,
+      code: it.code,
       name: it.name || it.code,
     })))
   }
@@ -247,10 +293,41 @@ export default function BizServices() {
     return false
   }
 
+  const targets = new Map([...(canGrant ? tenants : []), ...options].map(t => [t.id, t]))
+  const tenantOptions = [...targets.values()].map(t => ({
+    value: t.id, label: t.name && t.name !== t.code ? `${t.name} (${t.code})` : t.code,
+  }))
+
+  function tenantTag(t: Tenant) {
+    return (
+      <Tag color="blue" key={t.id} style={{ margin: 0, padding: 0 }}>
+        <button type="button" title={t.code}
+          style={{ background: 'none', color: 'inherit', border: 0, padding: '0 7px', cursor: 'pointer' }}
+          onClick={() => apply({ ...filters, grant: 'granted', ids: [t.id] })}>
+          {t.name || t.code}
+        </button>
+      </Tag>
+    )
+  }
+
   const columns: ColumnsType<ServiceRow> = [
     { title: '名称', dataIndex: 'name' },
     { title: '所属租户', dataIndex: 'tenant_name', render: (v) => v || '—' },
-    { title: '已授权租户', dataIndex: 'granted_tenants', render: (v: string[]) => (v && v.length ? v.join('、') : '—') },
+    {
+      title: '已授权租户', dataIndex: 'grant_targets',
+      render: (items: Tenant[] = []) => items.length ? (
+        <Space size={4} wrap>
+          {items.slice(0, 2).map(tenantTag)}
+          {items.length > 2 && (
+            <Popover trigger={['hover', 'click']} content={
+              <Space wrap size={4} style={{ maxWidth: 360 }}>{items.map(tenantTag)}</Space>
+            }>
+              <Tag style={{ cursor: 'pointer' }}>+{items.length - 2}</Tag>
+            </Popover>
+          )}
+        </Space>
+      ) : <Tag>未授权</Tag>,
+    },
     { title: '标识', dataIndex: 'code', render: (v) => v || '—' },
     { title: '负责人', dataIndex: 'owner', render: (v) => v || '—' },
     {
@@ -274,30 +351,41 @@ export default function BizServices() {
 
   return (
     <div>
-      <Space style={{ marginBottom: 12 }} wrap>
-        <LogicalDatabases service selected={selectedKeys} />
+      <Space style={{ display: 'flex', marginBottom: 12 }} wrap>
         <Select
-          allowClear
-          placeholder="状态"
-          style={{ width: 120 }}
-          value={status}
+          allowClear placeholder="状态" style={{ width: 120 }} value={filters.status}
           options={[{ value: 'active', label: '在用' }, { value: 'retired', label: '已下线' }]}
-          onChange={(value) => {
-            setStatus(value)
-            setPage(1)
-            load(1, pageSize, q, value)
-          }}
+          onChange={status => apply({ ...filters, status })}
+        />
+        <Select<Filters['grant']>
+          aria-label="授权状态" style={{ width: 160 }} value={filters.grant}
+          options={[
+            { value: '', label: '授权状态：全部' },
+            { value: 'granted', label: '已授权' },
+            { value: 'ungranted', label: '未授权' },
+          ]}
+          onChange={grant => apply({ ...filters, grant, ids: grant ? filters.ids : [] })}
+        />
+        <Select<string[]>
+          mode="multiple" allowClear showSearch optionFilterProp="label" maxTagCount="responsive"
+          placeholder="已授权租户（名称或编码）" style={{ width: 280 }}
+          options={tenantOptions} value={filters.ids}
+          onChange={ids => apply({ ...filters, ids, grant: filters.grant || (ids.length ? 'granted' : '') })}
         />
         <Input.Search
-          allowClear
-          placeholder="服务名称"
-          style={{ width: 220 }}
-          onSearch={(value) => {
-            setQ(value)
-            setPage(1)
-            load(1, pageSize, value, status)
-          }}
+          allowClear placeholder="服务名称" style={{ width: 220 }} value={search}
+          onChange={e => setSearch(e.target.value)}
+          onSearch={q => apply({ ...filters, q })}
         />
+        <Button onClick={() => { setSearch(''); apply({ ...emptyFilters }) }}>重置</Button>
+        {filters.ids.length > 0 && (
+          <span style={{ color: '#666' }}>
+            {filters.grant === 'ungranted' ? '未授权给任何所选租户' : '已授权给至少一个所选租户'}
+          </span>
+        )}
+      </Space>
+      <Space style={{ marginBottom: 12 }} wrap>
+        <LogicalDatabases service selected={selectedKeys} />
         <Button onClick={() => load()}>刷新</Button>
         <Button type="primary" onClick={() => openEdit()}>新建</Button>
         <Button onClick={() => { syncForm.resetFields(); setSyncOpen(true) }}>同步</Button>
@@ -326,7 +414,7 @@ export default function BizServices() {
           onChange: (p, size) => {
             setPage(p)
             setPageSize(size)
-            load(p, size, q, status)
+            setSelectedKeys([])
           },
         }}
       />

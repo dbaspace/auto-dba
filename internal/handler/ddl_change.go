@@ -89,7 +89,7 @@ func newChange(name, tenant string) store.DDLChange {
 }
 func (h *TicketHandler) changeFor(c *gin.Context, id string, rev int) (store.DDLChange, error) {
 	tid := middleware.TenantID(c)
-	if tid == "" || auditScope(h.Store, c) {
+	if tid == "" || !h.changeSession(c) {
 		return store.DDLChange{}, store.ErrChangeConflict
 	}
 	groups, err := h.Store.DDLChanges(tid)
@@ -108,14 +108,14 @@ func (h *TicketHandler) prepareChange(c *gin.Context, it *store.Issue, req ticke
 		return nil
 	}
 	tid := middleware.TenantID(c)
-	if it.IssueType != store.IssueTypeDDL || tid == "" || tid != it.TenantID || auditScope(h.Store, c) || resourceTenantID(h.Store, it.InstanceID, it.DBName) != tid {
+	if it.IssueType != store.IssueTypeDDL || tid == "" || tid != it.TenantID || !h.changeSession(c) || resourceTenantID(h.Store, it.InstanceID, it.DBName) != tid {
 		return store.ErrChangeConflict
 	}
 	inst, err := h.Store.GetInstance(it.InstanceID)
 	if err != nil || inst == nil {
 		return store.ErrChangeConflict
 	}
-	group := h.envGroupOf(c)
+	group := h.tenantEnvGroup(tid)
 	production := it.ReleaseSource != ""
 	if !production && group(inst) != ticketenv.CodeTest || production && group(inst) != ticketenv.CodeProd {
 		return errors.New("请核对变更组的测试或生产环境")
@@ -128,7 +128,7 @@ func (h *TicketHandler) prepareChange(c *gin.Context, it *store.Issue, req ticke
 			return err
 		}
 		anchor, err := h.Store.GetIssueInTenant(g.Tests[0], tid)
-		if err != nil || anchor == nil || (!h.canManageRelease(c) && anchor.Submitter != it.Submitter) {
+		if err != nil || anchor == nil || (!h.changeAdmin(c) && anchor.Submitter != it.Submitter) {
 			return store.ErrChangeConflict
 		}
 		if ddlsvc.NormalizeServiceSet(anchor.BizServiceID) != ddlsvc.NormalizeServiceSet(it.BizServiceID) {
@@ -231,7 +231,7 @@ func (h *TicketHandler) EditDDLChange(c *gin.Context) {
 	}
 	tid := middleware.TenantID(c)
 	fail := func(s string) { c.JSON(400, gin.H{"message": s}) }
-	admin := h.canManageRelease(c)
+	admin := h.changeAdmin(c)
 	if c.ShouldBindJSON(&req) != nil || len(req.Tests)+len(req.Prods) > 100 || len(req.Name) > 240 || len(req.Reason) > 1000 {
 		fail("请检查工单和变更信息")
 		return
@@ -311,7 +311,7 @@ func (h *TicketHandler) EditDDLChange(c *gin.Context) {
 		var preview []map[string]string
 		var expected []string
 		var finalSQL string
-		group := h.envGroupOf(c)
+		group := h.tenantEnvGroup(tid)
 		active := 0
 		for i, id := range all {
 			if id == "" || seen[id] {
@@ -419,4 +419,19 @@ func (h *TicketHandler) EditDDLChange(c *gin.Context) {
 		return
 	}
 	c.JSON(200, gin.H{"ok": true})
+}
+
+// Scope change maintenance separately from global release corrections.
+func (h *TicketHandler) changeSession(c *gin.Context) bool {
+	if middleware.TenantID(c) == "" {
+		return false
+	}
+	if !middleware.IsImpersonating(c) {
+		return true
+	}
+	ok, err := h.Store.UserIsPlatformAdmin(middleware.UserID(c))
+	return err == nil && ok
+}
+func (h *TicketHandler) changeAdmin(c *gin.Context) bool {
+	return h.changeSession(c) && (middleware.IsImpersonating(c) || h.canManageRelease(c))
 }

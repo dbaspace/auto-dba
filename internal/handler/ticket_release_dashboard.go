@@ -30,6 +30,7 @@ type releaseTarget struct {
 	Tenant   string `json:"-"`
 }
 type boardIndex struct {
+	independent   map[string]bool
 	logical       map[string][]string
 	targetBuckets map[[2]string][]releaseTarget
 
@@ -47,7 +48,7 @@ func mapKey(s releaseSide) string {
 	return string(raw)
 }
 func newBoardIndex(rows []releaseSide, targets []releaseTarget, events []store.DDLEvent) *boardIndex {
-	b := &boardIndex{targets: targets, byID: map[string]releaseSide{}, mappings: map[string][]string{}, history: map[string][]store.DDLEvent{}, links: map[string]map[string]bool{}}
+	b := &boardIndex{independent: map[string]bool{}, targets: targets, byID: map[string]releaseSide{}, mappings: map[string][]string{}, history: map[string][]store.DDLEvent{}, links: map[string]map[string]bool{}}
 	for _, s := range rows {
 		b.byID[s.issue.ID] = s
 	}
@@ -64,6 +65,14 @@ func newBoardIndex(rows []releaseSide, targets []releaseTarget, events []store.D
 		}
 		b.history[e.TestID] = append(b.history[e.TestID], e)
 		switch e.Kind {
+		case "match_decision":
+			b.independent[e.TestID] = true
+		case "change_remove":
+			for _, id := range e.Tickets {
+				if b.byID[id].group == ticketenv.CodeProd && b.byID[id].issue.TenantID == e.TenantID {
+					b.independent[id] = true
+				}
+			}
 		case "map":
 			if e.Source == "" {
 				b.mappings[mapKey(t)] = e.Targets
@@ -231,7 +240,9 @@ func (b *boardIndex) groups(rows []releaseSide) []boardGroup {
 		if p.group == ticketenv.CodeProd {
 			prods = append(prods, p)
 			key := [3]string{p.issue.TenantID, p.engine, p.sha}
-			bySHA[key] = append(bySHA[key], p)
+			if !b.independent[p.issue.ID] {
+				bySHA[key] = append(bySHA[key], p)
+			}
 		}
 	}
 	for _, t := range rows {
@@ -263,7 +274,7 @@ func (b *boardIndex) groups(rows []releaseSide) []boardGroup {
 				}
 				continue
 			}
-			if t.sha != p.sha || !b.compatible(t, p) {
+			if b.independent[p.issue.ID] || t.sha != p.sha || !b.compatible(t, p) {
 				continue
 			}
 			a, c := ddlsvc.NormalizeServiceSet(t.issue.BizServiceID), ddlsvc.NormalizeServiceSet(p.issue.BizServiceID)
@@ -292,7 +303,7 @@ func (b *boardIndex) groups(rows []releaseSide) []boardGroup {
 	}
 	for _, p := range prods {
 		k := boardJoinKey(p)
-		if !used[p.issue.ID] && len(pools[k]) > 0 {
+		if !b.independent[p.issue.ID] && !used[p.issue.ID] && len(pools[k]) > 0 {
 			pools[k] = append(pools[k], p)
 		}
 	}
@@ -552,7 +563,7 @@ func (h *TicketHandler) EditDDLRelease(c *gin.Context) {
 // 来源只用于建立关联。提交仍经过原有工单权限、检测、审批和生产租户服务规则。
 func (h *TicketHandler) validateReleaseSource(c *gin.Context, it *store.Issue, source string, confirmed bool, changeID ...string) bool {
 	reject := func(msg string) bool { c.JSON(400, gin.H{"message": msg}); return false }
-	if it.IssueType != store.IssueTypeDDL || it.TenantID == "" || auditScope(h.Store, c) || it.TenantID != middleware.TenantID(c) {
+	if it.IssueType != store.IssueTypeDDL || it.TenantID == "" || !h.changeSession(c) || it.TenantID != middleware.TenantID(c) {
 		return reject("请在当前租户创建生产 DDL")
 	}
 	var extra struct {
@@ -574,7 +585,7 @@ func (h *TicketHandler) validateReleaseSource(c *gin.Context, it *store.Issue, s
 		if r.TestTicketID != source {
 			continue
 		}
-		if !h.canManageRelease(c) && r.TestSubmitter != middleware.Username(c) {
+		if !h.changeAdmin(c) && r.TestSubmitter != middleware.Username(c) {
 			return reject("仅测试工单提交人或管理员可以关联创建")
 		}
 		if r.Kind != "test" || r.Override != "" || r.Intent != "" || r.Review || (r.Change == nil && len(r.TestTickets) != 1) || (r.Change != nil && !r.ReadyToPublish) || r.Conclusion == ticketver.ConclusionHistoryDone {

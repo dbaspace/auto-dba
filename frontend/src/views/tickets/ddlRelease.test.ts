@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import {
+  automaticCandidate,
   previewField,
   correctionHint,
   targetProgress,
@@ -99,5 +100,18 @@ describe('变更组生产目标', () => {
     expect(canPrepare({...row, ready_to_publish:false}, db)).toBe(false)
     expect(canPrepare({...row, review:true}, db)).toBe(false)
     expect(canPrepare({...row, change:undefined}, db)).toBe(false)
+  })
+})
+
+describe('生产工单自动选择', () => {
+  const exact = {id:'a',grade:'A'}
+  it('模拟和推荐模式不自动勾选', () => {
+    for(const mode of ['simulate','recommend']) expect(automaticCandidate(mode,[exact])).toBeUndefined()
+  })
+  it('仅在自动模式下选中唯一的 A 级候选', () => {
+    expect(automaticCandidate('auto',[exact])).toBe('a')
+    expect(automaticCandidate('auto',[exact,{id:'b',grade:'B'}])).toBeUndefined()
+    expect(automaticCandidate('auto',[{id:'c',grade:'B'}])).toBeUndefined()
+    expect(automaticCandidate('auto',null)).toBeUndefined()
   })
 })

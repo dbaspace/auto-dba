@@ -32,13 +32,41 @@ func (h *BizServiceHandler) List(c *gin.Context) {
 	if pageSize > 100 {
 		pageSize = 100
 	}
-	list, total, err := h.K8s.Store.ListBizServices(effectiveListTenantID(h.K8s.Store, c), c.Query("q"), c.Query("status"), page, pageSize)
+	grant := store.BizGrantFilter{Status: strings.TrimSpace(c.Query("grant_status")), AsOf: time.Now().UTC().Format(time.RFC3339)}
+	if grant.Status != "" && grant.Status != "granted" && grant.Status != "ungranted" {
+		c.JSON(http.StatusBadRequest, gin.H{"message": "授权状态无效"})
+		return
+	}
+	if raw := c.Query("grant_tenant_ids"); raw != "" {
+		for _, id := range strings.Split(raw, ",") {
+			id = strings.TrimSpace(id)
+			if id == "" {
+				c.JSON(http.StatusBadRequest, gin.H{"message": "授权租户 ID 不能为空"})
+				return
+			}
+			grant.TenantIDs = append(grant.TenantIDs, id)
+		}
+	}
+	tenantID := effectiveListTenantID(h.K8s.Store, c)
+	list, total, err := h.K8s.Store.ListBizServices(tenantID, c.Query("q"), c.Query("status"), grant, page, pageSize)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"message": err.Error()})
 		return
 	}
-	h.decorateBizServices(list)
-	c.JSON(http.StatusOK, gin.H{"data": list, "total": total, "page": page, "page_size": pageSize})
+	if err := h.K8s.Store.DecorateBizServices(list, grant.AsOf); err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"message": "加载服务授权信息失败"})
+		return
+	}
+	result := gin.H{"data": list, "total": total, "page": page, "page_size": pageSize}
+	if c.Query("include_grant_options") == "1" {
+		options, err := h.K8s.Store.BizServiceGrantOptions(tenantID, grant.AsOf)
+		if err != nil {
+			c.JSON(http.StatusInternalServerError, gin.H{"message": "加载授权租户失败"})
+			return
+		}
+		result["grant_options"] = options
+	}
+	c.JSON(http.StatusOK, result)
 }
 
 func (h *BizServiceHandler) Get(c *gin.Context) {
@@ -52,7 +80,10 @@ func (h *BizServiceHandler) Get(c *gin.Context) {
 		return
 	}
 	one := []store.BizService{*it}
-	h.decorateBizServices(one)
+	if err := h.K8s.Store.DecorateBizServices(one, time.Now().UTC().Format(time.RFC3339)); err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"message": "加载服务授权信息失败"})
+		return
+	}
 	c.JSON(http.StatusOK, gin.H{"data": one[0]})
 }
 
@@ -427,38 +458,6 @@ func (h *BizServiceHandler) ensureRuntimeIdentity(runtimes []store.BizServiceRun
 		}
 	}
 	return nil
-}
-
-func (h *BizServiceHandler) decorateBizServices(list []store.BizService) {
-	if h == nil || h.K8s == nil || h.K8s.Store == nil || len(list) == 0 {
-		return
-	}
-	names := map[string]string{}
-	tenants, err := h.K8s.Store.ListTenants()
-	if err == nil {
-		for _, t := range tenants {
-			name := strings.TrimSpace(t.Name)
-			if name == "" {
-				name = t.Code
-			}
-			names[t.ID] = name
-		}
-	}
-	ids := make([]string, 0, len(list))
-	for i := range list {
-		list[i].TenantName = names[list[i].TenantID]
-		list[i].GrantedTenants = []string{}
-		ids = append(ids, list[i].ID)
-	}
-	grants, err := h.K8s.Store.BizServiceGrantNames(ids)
-	if err != nil {
-		return
-	}
-	for i := range list {
-		if names := grants[list[i].ID]; len(names) > 0 {
-			list[i].GrantedTenants = names
-		}
-	}
 }
 
 func (h *BizServiceHandler) GrantTenants(c *gin.Context) {

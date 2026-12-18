@@ -28,6 +28,7 @@ type BizService struct {
 	LastSyncedAt   string              `json:"last_synced_at,omitempty"`
 	TenantName     string              `json:"tenant_name,omitempty"`
 	GrantedTenants []string            `json:"granted_tenants,omitempty"`
+	GrantTargets   []BizGrantTenant    `json:"grant_targets,omitempty"`
 	Runtimes       []BizServiceRuntime `json:"runtimes"`
 	CreatedAt      string              `json:"created_at"`
 	UpdatedAt      string              `json:"updated_at"`
@@ -92,7 +93,44 @@ func (d *DB) ensureBizServiceTables() error {
 	return err
 }
 
-func (d *DB) ListBizServices(tenantID, q, status string, page, pageSize int) ([]BizService, int, error) {
+type BizGrantTenant struct {
+	ID   string `json:"id"`
+	Name string `json:"name"`
+	Code string `json:"code"`
+}
+
+type BizGrantFilter struct {
+	Status    string
+	TenantIDs []string
+	AsOf      string
+}
+
+// 授权筛选、标签和候选租户共用同一有效期和租户级授权条件。
+const bizGrantFrom = ` FROM tbl_tenant_grants g JOIN tbl_tenants t ON t.id=g.to_tenant_id`
+const bizGrantWhere = ` WHERE g.resource_type=? AND COALESCE(g.to_user_id,'')=''
+ AND (g.expires_at IS NULL OR g.expires_at='' OR g.expires_at > ?)`
+
+func (f BizGrantFilter) predicate() (string, []any) {
+	ids := uniqueTrimmed(f.TenantIDs)
+	if f.Status == "" && len(ids) == 0 {
+		return "", nil
+	}
+	sql := " AND "
+	if f.Status == "ungranted" {
+		sql += "NOT "
+	}
+	sql += "EXISTS (SELECT 1" + bizGrantFrom + bizGrantWhere + " AND g.resource_id=tbl_biz_services.id"
+	args := []any{ResourceTypeBizService, f.AsOf}
+	if len(ids) > 0 {
+		sql += " AND g.to_tenant_id IN (" + strings.Repeat("?,", len(ids)-1) + "?)"
+		for _, id := range ids {
+			args = append(args, id)
+		}
+	}
+	return sql + ")", args
+}
+
+func (d *DB) ListBizServices(tenantID, q, status string, grant BizGrantFilter, page, pageSize int) ([]BizService, int, error) {
 	if page < 1 {
 		page = 1
 	}
@@ -116,6 +154,9 @@ func (d *DB) ListBizServices(tenantID, q, status string, page, pageSize int) ([]
 		where += ` AND status=?`
 		args = append(args, status)
 	}
+	grantSQL, grantArgs := grant.predicate()
+	where += grantSQL
+	args = append(args, grantArgs...)
 	total, err := d.Count(`SELECT COUNT(1) FROM tbl_biz_services`+where, args...)
 	if err != nil {
 		return nil, 0, err

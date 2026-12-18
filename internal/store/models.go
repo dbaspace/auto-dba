@@ -188,6 +188,8 @@ type Issue struct {
 	// VersionLogicalSHA / VersionTargetSnap 只在建单事务里写入 v1，不返回给页面。
 	VersionLogicalSHA string         `json:"-"`
 	VersionTargetSnap string         `json:"-"`
+	MatchStamp        string         `json:"-"`
+	MatchDecision     string         `json:"-"`
 	ChangeEdit        *DDLChangeEdit `json:"-"`
 	ReleaseSource     string         `json:"-"`
 	BizServiceID      string         `json:"biz_service_id,omitempty"`

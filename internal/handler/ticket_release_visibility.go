@@ -93,6 +93,7 @@ func (h *TicketHandler) visibleReleaseBoard(c *gin.Context, tid string) *release
 	audit := auditScope(h.Store, c)
 	global := audit || h.canViewPlatformWorkbench(c)
 	localAdmin := h.canManageRelease(c)
+	changeAdmin := h.changeAdmin(c)
 	tenantAdmin, _ := h.Store.UserIsTenantAdmin(uid, tid)
 	all := global || localAdmin || tenantAdmin || middleware.IsPrivileged(middleware.Role(c))
 	view := c.Query("view")
@@ -111,7 +112,7 @@ func (h *TicketHandler) visibleReleaseBoard(c *gin.Context, tid string) *release
 		return nil
 	}
 	source := c.Query("source")
-	if source != "" {
+	if source != "" || c.Query("candidate") != "" {
 		scope = tid
 		view = "all"
 	}
@@ -184,7 +185,7 @@ func (h *TicketHandler) visibleReleaseBoard(c *gin.Context, tid string) *release
 		}
 
 		r.Writable = local && !audit && (r.Kind == "test" || r.Kind == "prod")
-		r.CanCreate = r.Writable && r.Kind == "test" && r.Override == "" && (localAdmin || r.TestSubmitter == user)
+		r.CanCreate = local && (r.Writable || changeAdmin) && r.Kind == "test" && r.Override == "" && (changeAdmin || r.TestSubmitter == user)
 		for _, refs := range [][]prodTicket{r.TestTickets, r.ProdTickets} {
 			for j := range refs {
 				if !allowed[refs[j].TicketID] {

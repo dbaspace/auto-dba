@@ -1,6 +1,7 @@
 package store
 
 import (
+	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -55,6 +56,15 @@ func (d *DB) CreateIssue(it *Issue) error {
 		return errors.New("tenant_id 必填")
 	}
 	return d.withTx(func(tx *sql.Tx) error {
+		if it.MatchStamp != "" {
+			rev, err := d.boardRevision(context.Background(), tx, it.TenantID)
+			if err != nil {
+				return err
+			}
+			if rev != it.MatchStamp {
+				return ErrChangeConflict
+			}
+		}
 		if _, err := d.txExec(tx,
 			`INSERT INTO tbl_issues(id, ticket_no, issue_type, instance_id, domain, database_id, db_name, sql_content, description, status, submitter, assigned_to, reject_reason, need_rollback, scheduled_at, created_at, updated_at, approval_flow)
 			 VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
@@ -76,6 +86,11 @@ func (d *DB) CreateIssue(it *Issue) error {
 		}
 		if err := d.snapshotDDLService(tx, it); err != nil {
 			return err
+		}
+		if it.MatchDecision != "" {
+			if err := d.addDDLEvent(tx, DDLEvent{TenantID: it.TenantID, TestID: it.ID, ProdID: it.ID, Kind: "match_decision", Actor: it.Submitter, Reason: it.MatchDecision, Basis: ChangeFingerprint(it.SQLContent, it.InstanceID, it.DBName, it.NeedRollback, it.BizServiceID, 1)}); err != nil {
+				return err
+			}
 		}
 		if it.ChangeEdit != nil {
 			if err := d.writeChange(tx, *it.ChangeEdit, it); err != nil {

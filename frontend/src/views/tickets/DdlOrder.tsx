@@ -1,3 +1,4 @@
+import {useDdlMatch} from './DdlMatch'
 import React, { useEffect, useMemo, useRef, useState } from 'react'
 import { useLocation, useNavigate } from 'react-router-dom'
 import {
@@ -875,6 +876,7 @@ export default function DdlOrder() {
   useEffect(()=>{
     if(source || continuing) return
     setChoice(undefined)
+    setChangeName('');setNewGroup(false)
     setCandidates([])
     const instance=selectedDomainSources[0]?.instance_id
     if(!instance || !form.db_name || !['prod','test'].includes(form.env))return
@@ -893,7 +895,15 @@ export default function DdlOrder() {
       return {value:r.change?.id,label:(sameObject?'同一对象 · ':'')+r.change?.name+' · '+r.change?.id,score:(sameObject?2:0)+(sameService?1:0)}
     }).sort((a,b)=>b.score-a.score)
   },[candidates,form.sql_content,bizServiceIds])
+  const [newGroup,setNewGroup]=useState(false)
+  const primaryMatch=pickPrimary()
+  const matching=!source&&!continuing&&!choice&&!changeName.trim()&&!!primaryMatch.database_id&&selectedDomainSources.length===1&&!form.shard_db&&!form.shard_table&&['test','prod'].includes(form.env)&&!!form.sql_content.trim()
+  const match=useDdlMatch(matching?{
+    ...primaryMatch,sql_content:form.sql_content.trim(),need_rollback:'{}',
+    biz_service_id:serviceView?.required?(serviceView.locked?serviceView.service_id||joinServiceIds(bizServiceIds):joinServiceIds(bizServiceIds)):'',
+  }:undefined,form.sql_content.trim())
   async function submit() {
+    if(match.invalid){message.warning('请填写关联依据或取消关联');return}
     if(continuing && form.env!=='test'){message.warning('继续变更仅支持测试环境');return}
     if(continuing&&!choice){message.warning('请重新打开变更组');return}
     if(origin?.change && (!planned.length||!planned.includes(origin.databases?.find(db=>db.instance_id===targetInstance && db.db_name===targetDB)?.registered_id||''))){message.warning('请将当前生产库纳入发布范围');return}
@@ -972,6 +982,7 @@ export default function DdlOrder() {
         {
           type: 'ddl',
           release_source: source || undefined,
+          ddl_match: matching ? match.decision : undefined,
           change_id: (origin||choice)?.change?.id,
           change_revision: (origin||choice)?.change?.revision,
           change_name: !choice && form.env==='test' ? changeName.trim() || undefined : undefined,
@@ -1301,12 +1312,14 @@ export default function DdlOrder() {
               />
             </Form.Item>
 
-            {form.env==='test' && form.db_name && <Form.Item label="关联变更">
-              <Select allowClear disabled={!!continuing} placeholder="选择已有变更组" value={choice?.change?.id}
+            {form.env==='test' && form.db_name && <Form.Item label="变更组（可选）">
+              <Select allowClear disabled={!!continuing} placeholder="独立提交或选择已有变更组" value={choice?.change?.id}
                 options={continuing&&choice?[{value:choice.change?.id,label:choice.change?.name,score:0}]:recommendedChanges}
-                onChange={id=>{const r=candidates.find(r=>r.change?.id===id);setChoice(r);if(r)setBizServiceIds(splitServiceIds(r.change_services||''))}}/>
-              {!choice && <Input value={changeName} onChange={e=>setChangeName(e.target.value)} placeholder="填写名称新建变更组，留空沿用自动匹配"/>}
+                onChange={id=>{const r=candidates.find(r=>r.change?.id===id);setChoice(r);setChangeName('');setNewGroup(false);if(r)setBizServiceIds(splitServiceIds(r.change_services||''))}}/>
+              {!choice && <Button type="link" onClick={()=>{setNewGroup(!newGroup);setChangeName('')}}>{newGroup?'取消新建':'+ 新建变更组'}</Button>}
+              {!choice && newGroup && <Input value={changeName} onChange={e=>setChangeName(e.target.value)} placeholder="用于多次测试、合并发布"/>}
             </Form.Item>}
+            {match.panel && <Form.Item label="相关测试工单">{match.panel}</Form.Item>}
             {form.env==='prod' && !source && !!candidates.length && <Form.Item label="可关联的测试变更">
               {candidates.map(r=><Button type="link" key={r.test_ticket_id} onClick={()=>navigate('/ops/ddl?'+new URLSearchParams({
                 source:r.test_ticket_id,instance:selectedDomainSources[0].instance_id,db:form.db_name,

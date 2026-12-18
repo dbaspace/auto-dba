@@ -1,3 +1,4 @@
+import {MatchPolicy} from './DdlMatch'
 import { EyeOutlined } from '@ant-design/icons'
 import type { TableProps } from 'antd'
 import React, { useMemo, useState } from 'react'
@@ -407,6 +408,7 @@ function ReleaseBoard() {
         >
           <Button type={extraCount ? 'primary' : 'default'}>更多筛选{extraCount ? ' · ' + extraCount : ''}</Button>
         </Popover>
+        {(result?.manage||result?.audit)&&<MatchPolicy/>}
         <Button
           onClick={() => {
             set({ ...blank, view: query.view })
@@ -538,13 +540,15 @@ function ReleaseBoard() {
             </Space>
             {detail.change && <div>
               <strong>{detail.change.id} · {detail.change.name}</strong>
+              {detail.change.match_rule&&<div>关联依据　{detail.change.match_rule} · {detail.change.match_reason}</div>}
+              {detail.test_tickets.map(t=>detail.change?.counts?.[t.ticket_id]?<div key={t.ticket_id}>{t.ticket_no} · 语句原文匹配 {detail.change?.covered?.[t.ticket_id]?.length||0}/{detail.change.counts[t.ticket_id]} · 序号 {detail.change?.covered?.[t.ticket_id]?.join('、')||'无'}</div>:null)}
               {detail.change.remaining && <Alert type="warning" message={"剩余待发布　"+detail.change.remaining}/>}
               {detail.change.previous && <div>上一批次　{detail.change.previous}</div>}
               {!!detail.change.targets?.length && <div>本次发布覆盖　{detail.planned_done}/{detail.change.targets.length}</div>}
               {detail.test_tickets.map(t=><div key={t.ticket_id}>{t.ticket_no} · {detail.change?.dispositions?.[t.ticket_id] || '纳入发布'}</div>)}
               {ddlAllowed && detail.can_create && <Button onClick={()=>navigate('/ops/ddl?continue='+detail.test_ticket_id)}>继续变更</Button>}
             </div>}
-            {(result?.manage || detail.change && detail.can_create) && detail.writable && detail.kind==='test' && <ChangeActions admin={!!result?.manage} key={detail.test_ticket_id+String(detail.change?.revision)} row={detail} reload={load}/>}
+            {(result?.manage && detail.writable || detail.can_create && (detail.change || result?.audit)) && detail.kind==='test' && <ChangeActions admin={!!result?.manage || !!result?.audit} key={detail.test_ticket_id+String(detail.change?.revision)} row={detail} reload={load}/>}
             <div>关联服务　{detail.service_names?.join('、') || '—'}</div>
             <div>
               {detail.kind === 'other' ? '来源工单' : '测试工单'}　

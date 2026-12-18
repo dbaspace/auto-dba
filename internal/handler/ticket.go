@@ -64,6 +64,7 @@ type ticketCheckReq struct {
 }
 
 type ticketSubmitReq struct {
+	Match             *matchChoice      `json:"ddl_match"`
 	ChangeID          string            `json:"change_id"`
 	ChangeRevision    int               `json:"change_revision"`
 	ChangeName        string            `json:"change_name"`
@@ -1148,6 +1149,10 @@ func (h *TicketHandler) Submit(c *gin.Context) {
 		c.JSON(400, gin.H{"message": err.Error()})
 		return
 	}
+	if err := h.prepareMatch(c, issue, req.Match); err != nil {
+		c.JSON(409, gin.H{"message": err.Error()})
+		return
+	}
 	if err := h.Store.CreateIssue(issue); err != nil {
 		if errors.Is(err, store.ErrChangeConflict) {
 			c.JSON(409, gin.H{"message": err.Error()})
@@ -1496,7 +1501,16 @@ func (h *TicketHandler) GetDetail(c *gin.Context) {
 		log.Printf("ticket notify audits ticket=%s: %v", it.TicketNo, aerr)
 		notifyAudits = nil
 	}
+	var match gin.H
+	if it.IssueType == store.IssueTypeDDL && it.TenantID != "" && it.TenantID == middleware.TenantID(c) {
+		if g, err := h.Store.ChangeForIssue(c.Request.Context(), it.TenantID, it.ID); err == nil && g != nil && len(g.Prods) > 0 {
+			if fingerprint, ok := g.Frozen[it.ID]; ok {
+				match = gin.H{"id": g.ID, "tests": len(g.Tests), "targets": len(g.Targets), "remaining": g.Remaining, "reason": g.MatchReason, "changed": fingerprint != store.ChangeFingerprint(it.SQLContent, it.InstanceID, it.DBName, it.NeedRollback, it.BizServiceID, it.CurrentVersionNo)}
+			}
+		}
+	}
 	c.JSON(http.StatusOK, gin.H{
+		"ddl_match":     match,
 		"data":          it,
 		"can_approve":   canApprove,
 		"can_transfer":  canTransfer,

@@ -12,6 +12,10 @@ import (
 // Each batch has an immutable identity. SQL lives in the issue version history.
 // Revision protects the entire membership and planned target snapshot.
 type DDLChange struct {
+	MatchRule    string            `json:"match_rule,omitempty"`
+	MatchReason  string            `json:"match_reason,omitempty"`
+	Covered      map[string][]int  `json:"covered,omitempty"`
+	Counts       map[string]int    `json:"counts,omitempty"`
 	ID           string            `json:"id"`
 	Name         string            `json:"name"`
 	Tenant       string            `json:"tenant"`
