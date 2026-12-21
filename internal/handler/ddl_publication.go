@@ -19,15 +19,18 @@ import (
 )
 
 type publicationCandidate struct {
-	ID     string          `json:"id"`
-	No     string          `json:"no"`
-	User   string          `json:"user"`
-	DB     string          `json:"db"`
-	At     string          `json:"at"`
-	Parts  []ddlmatch.Part `json:"parts"`
-	ticket store.ReleaseDDL
-	Score  int  `json:"score"`
-	Mine   bool `json:"mine"`
+	ID        string          `json:"id"`
+	No        string          `json:"no"`
+	User      string          `json:"user"`
+	DB        string          `json:"db"`
+	At        string          `json:"at"`
+	Parts     []ddlmatch.Part `json:"parts"`
+	ticket    store.ReleaseDDL
+	Score     int    `json:"score"`
+	Mine      bool   `json:"mine"`
+	Basis     string `json:"basis"`
+	Reason    string `json:"reason,omitempty"`
+	Published bool   `json:"published,omitempty"`
 }
 
 func (h *TicketHandler) productionDDL(it *store.Issue) (bool, error) {
@@ -69,7 +72,7 @@ func (h *TicketHandler) publicationTargets(it *store.Issue) ([]store.Database, s
 			if d.DBName == it.DBName && id == it.InstanceID && d.ID == it.DatabaseID {
 				primary = true
 			}
-			if prefix == "" && it.DBName == d.DBName || prefix != "" && len(cdc.FilterNumericShardNames([]string{d.DBName}, prefix)) > 0 {
+			if prefix == "" && it.DBName == d.DBName || prefix != "" && cdc.MatchNumericShardName(d.DBName, prefix) {
 				targets = append(targets, d)
 			}
 		}
@@ -133,11 +136,11 @@ func (h *TicketHandler) analyzePublication(c *gin.Context, it *store.Issue, ids 
 	if err != nil {
 		return nil, err
 	}
-	allowed, err := h.publicationSources(tid, engine, targets, events)
+	allowed, basis, err := h.publicationSources(tid, engine, targets, events, ddlShardDBPrefix(it.NeedRollback))
 	if err != nil {
 		return nil, err
 	}
-	times, err := h.publicationTimes(ctx, tid)
+	times, fallback, err := h.publicationTimes(ctx, tid)
 	if err != nil {
 		return nil, err
 	}
@@ -169,10 +172,44 @@ func (h *TicketHandler) analyzePublication(c *gin.Context, it *store.Issue, ids 
 	}
 	states := map[string]string{}
 	var tests []store.ReleaseDDL
+	strict, err := h.publicationServiceStrict(tid)
+	if err != nil {
+		return nil, err
+	}
+	var excluded []publicationCandidate
+	reject := func(t store.ReleaseDDL, reason string, published bool) {
+		if preview != nil {
+			excluded = append(excluded, publicationCandidate{ID: t.ID, No: t.TicketNo, User: t.Submitter, DB: t.DBName, At: times[t.ID], Mine: t.Submitter == user, Basis: basis[t.DatabaseID], Reason: reason, Published: published})
+		}
+	}
 	err = h.Store.VisitBoardDDL(ctx, tid, func(t store.ReleaseDDL, meta store.Instance) {
 		states[t.ID] = t.Status
 		d, ok := allowed[t.DatabaseID]
-		if intents[t.ID] != "" || !ok || t.InstanceID != d.InstanceID || t.DBName != d.DBName || times[t.ID] == "" || env(&meta) != ticketenv.CodeTest || !admin && !grants[t.DatabaseID] && (user == "" || t.Submitter != user && !assigneeIs(t.AssignedTo, user)) || ddlsvc.NormalizeServiceSet(t.BizServiceID) != ddlsvc.NormalizeServiceSet(it.BizServiceID) {
+		if env(&meta) != ticketenv.CodeTest || !admin && !grants[t.DatabaseID] && (user == "" || t.Submitter != user && !assigneeIs(t.AssignedTo, user)) {
+			return
+		}
+		if !ok || t.InstanceID != d.InstanceID || t.DBName != d.DBName {
+			if preview != nil && t.DBName == it.DBName {
+				reject(t, "登记库或逻辑库映射不匹配", false)
+			}
+			return
+		}
+		if t.Status != store.StatusExecuted {
+			if t.Status == store.StatusFailed {
+				reject(t, "测试执行失败", false)
+			}
+			return
+		}
+		if times[t.ID] == "" {
+			reject(t, "缺少可核验的执行明细，或版本与落地记录不一致", false)
+			return
+		}
+		if intents[t.ID] != "" {
+			reject(t, "存在特殊发布意图", false)
+			return
+		}
+		if strict && serviceDiff(t.BizServiceID, it.BizServiceID) {
+			reject(t, "服务不一致，请核实服务绑定", false)
 			return
 		}
 		tests = append(tests, t)
@@ -243,20 +280,30 @@ func (h *TicketHandler) analyzePublication(c *gin.Context, it *store.Issue, ids 
 		return nil, err
 	}
 	for _, t := range tests {
-		if inst := byID[t.InstanceID]; historical[t.ID] || pending[t.ID] || inst == nil || inst.DBType != engine {
+		if inst := byID[t.InstanceID]; inst == nil || inst.DBType != engine {
+			reject(t, "实例不可用或数据库类型不一致", false)
+			continue
+		}
+		if historical[t.ID] || pending[t.ID] {
+			reject(t, "已有生产关联或处置记录，请核对发布进度", false)
 			continue
 		}
 		parts, e := ddlmatch.Proof(t.SQLContent)
 		if e != nil {
+			reject(t, e.Error(), false)
 			continue
 		}
 		for i := range parts {
 			parts[i].Used = used[t.ID][i+1]
 		}
 		if !slices.ContainsFunc(parts, func(p ddlmatch.Part) bool { return !p.Used }) {
+			reject(t, "全部语句已发布", true)
 			continue
 		}
-		items = append(items, publicationCandidate{t.ID, t.TicketNo, t.Submitter, t.DBName, times[t.ID], parts, t, 0, t.Submitter == user})
+		items = append(items, publicationCandidate{ID: t.ID, No: t.TicketNo, User: t.Submitter, DB: t.DBName, At: times[t.ID], Parts: parts, ticket: t, Mine: t.Submitter == user, Basis: publicationBasis(basis[t.DatabaseID], fallback[t.ID])})
+	}
+	if preview != nil {
+		preview["excluded"] = excluded
 	}
 	slices.SortFunc(items, func(a, b publicationCandidate) int {
 		if a.At == b.At {
@@ -281,8 +328,10 @@ func (h *TicketHandler) analyzePublication(c *gin.Context, it *store.Issue, ids 
 		return items, errors.New("生产 DDL 必须选择已执行成功的测试工单")
 	}
 	var sources []ddlmatch.Source
+	var warnings []string
 	for _, t := range items {
 		if slices.Contains(ids, t.ID) {
+			warnings = publicationWarnings(warnings, t.No, t.ticket.BizServiceID, it.BizServiceID, basis[t.ticket.DatabaseID])
 			sources = append(sources, ddlmatch.Source{ID: t.ID, Parts: t.Parts})
 		}
 	}
@@ -293,6 +342,7 @@ func (h *TicketHandler) analyzePublication(c *gin.Context, it *store.Issue, ids 
 		return items, parseErr
 	}
 	analysis, err := ddlmatch.Analyze(sources, configs, prodParts, cfg)
+	analysis.Warnings = append(analysis.Warnings, warnings...)
 	analysis.Minimum = publicationMinimum(events)
 	if analysis.Matched*100 < analysis.Tests*analysis.Minimum {
 		err = fmt.Errorf("工单关联性低，关联度不足 %d%%，请核对所选测试工单", analysis.Minimum)
@@ -374,18 +424,23 @@ func (h *TicketHandler) checkPublication(it *store.Issue) (map[string]bool, erro
 	if err != nil {
 		return nil, err
 	}
-	allowed, err := h.publicationSources(it.TenantID, engine, targets, events)
+	allowed, basis, err := h.publicationSources(it.TenantID, engine, targets, events, ddlShardDBPrefix(it.NeedRollback))
 	if err != nil {
 		return nil, err
 	}
 	env := h.tenantEnvGroup(it.TenantID)
 	frozen := map[string]bool{}
-	times, err := h.publicationTimes(context.Background(), it.TenantID)
+	times, _, err := h.publicationTimes(context.Background(), it.TenantID)
 	if err != nil {
 		return nil, err
 	}
 	var sources []ddlmatch.Source
+	var warnings []string
 	configs := map[string]ddlmatch.Shards{}
+	strict, err := h.publicationServiceStrict(it.TenantID)
+	if err != nil {
+		return nil, err
+	}
 	for _, e := range links {
 		if e.Publication == nil || e.Basis != publicationHash(it, it.CurrentVersionNo) || len(targets) != len(e.Targets) || times[e.TestID] == "" {
 			return nil, store.ErrChangeConflict
@@ -409,7 +464,11 @@ func (h *TicketHandler) checkPublication(it *store.Issue) (map[string]bool, erro
 		if err != nil || t == nil || t.TenantID != it.TenantID || allowed[t.DatabaseID].InstanceID != t.InstanceID || allowed[t.DatabaseID].DBName != t.DBName || store.ChangeFingerprint(t.SQLContent, t.InstanceID, t.DBName, t.NeedRollback, t.BizServiceID, t.CurrentVersionNo) != e.Publication.TestHash {
 			return nil, store.ErrChangeConflict
 		}
+		if strict && serviceDiff(t.BizServiceID, it.BizServiceID) {
+			return nil, store.ErrChangeConflict
+		}
 		if e.Publication.Rule == "logical-v2" {
+			warnings = publicationWarnings(warnings, t.TicketNo, t.BizServiceID, it.BizServiceID, basis[t.DatabaseID])
 			parts, err := ddlmatch.Proof(t.SQLContent)
 			if err != nil {
 				return nil, err
@@ -442,6 +501,7 @@ func (h *TicketHandler) checkPublication(it *store.Issue) (map[string]bool, erro
 		if json.Unmarshal(snap.Analysis, &approved) != nil {
 			return nil, store.ErrChangeConflict
 		}
+		a.Warnings = append(a.Warnings, warnings...)
 		a.Minimum = approved.Minimum
 		if a.Matched*100 < a.Tests*max(50, a.Minimum) || releaseHash(a) != releaseHash(approved) || len(sources) != len(links) {
 			return nil, store.ErrChangeConflict
@@ -453,10 +513,10 @@ func (h *TicketHandler) checkPublication(it *store.Issue) (map[string]bool, erro
 	return frozen, nil
 }
 
-func (h *TicketHandler) publicationSources(tid, engine string, targets []store.Database, events []store.DDLEvent) (map[string]store.Database, error) {
+func (h *TicketHandler) publicationSources(tid, engine string, targets []store.Database, events []store.DDLEvent, prefix string) (map[string]store.Database, map[string]string, error) {
 	logical, err := h.Store.LogicalDatabases(tid)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	groups := map[string]string{}
 	for _, g := range logical {
@@ -468,7 +528,7 @@ func (h *TicketHandler) publicationSources(tid, engine string, targets []store.D
 	}
 	dbs, err := h.Store.ReleaseDatabases(tid)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	mapping := map[string][]string{}
 	for _, e := range events {
@@ -476,16 +536,27 @@ func (h *TicketHandler) publicationSources(tid, engine string, targets []store.D
 			mapping[e.Source] = e.Targets
 		}
 	}
+	basis := map[string]string{}
 	allowed := map[string]store.Database{}
 	for _, d := range dbs {
 		mapped := mapping[mapKey(releaseSide{engine: strings.ToLower(engine), issue: store.ReleaseDDL{TenantID: tid, InstanceID: d.InstanceID, DBName: d.DBName}})]
 		ok := true
+		method := "同名库"
+		if len(mapped) > 0 {
+			method = "人工映射"
+		} else if groups[d.ID] != "" {
+			method = "逻辑库"
+		}
 		for _, target := range targets {
 			if len(mapped) > 0 {
 				if !slices.Contains(mapped, target.ID) {
 					ok = false
 					break
 				}
+				continue
+			}
+			if groups[d.ID] == "" && groups[target.ID] == "" && prefix != "" && cdc.MatchNumericShardName(d.DBName, prefix) {
+				method = "分库前缀"
 				continue
 			}
 			if groups[d.ID] != groups[target.ID] || groups[d.ID] == "" && d.DBName != target.DBName {
@@ -495,10 +566,11 @@ func (h *TicketHandler) publicationSources(tid, engine string, targets []store.D
 		}
 		if ok {
 			allowed[d.ID] = d
+			basis[d.ID] = method
 		}
 	}
 
-	return allowed, nil
+	return allowed, basis, nil
 }
 
 func canRepublish(status string) bool {
@@ -509,27 +581,35 @@ func canRepublish(status string) bool {
 	return false
 }
 
-// A pre-version ticket needs successful per-statement records for this exact
-// database. An aggregate status alone cannot establish the executed SQL.
-func (h *TicketHandler) publicationTimes(ctx context.Context, tid string) (map[string]string, error) {
+// Recover missing revision evidence only from a complete statement trace.
+// Never substitute another ticket's revision or write synthetic history.
+func (h *TicketHandler) publicationTimes(ctx context.Context, tid string) (map[string]string, map[string]bool, error) {
 	times, err := h.Store.MatchExecutionTimes(ctx, tid)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	rows, err := h.Store.QueryContext(ctx, `SELECT id,instance_id,db_name,sql_content,execute_result FROM tbl_issues
- WHERE tenant_id=? AND issue_type='ddl' AND status='executed' AND COALESCE(current_version_no,0)=0 AND COALESCE(execute_result,'')<>''`, tid)
+	fallback := map[string]bool{}
+	rows, err := h.Store.QueryContext(ctx, `SELECT t.id,t.instance_id,t.db_name,t.sql_content,t.execute_result
+ FROM tbl_issues t LEFT JOIN tbl_issue_sql_versions v ON v.issue_id=t.id AND v.version_no=t.current_version_no
+ WHERE t.tenant_id=? AND t.issue_type='ddl' AND t.status='executed' AND COALESCE(t.execute_result,'')<>''
+ AND t.instance_id IS NOT NULL AND t.db_name IS NOT NULL AND t.sql_content IS NOT NULL
+ AND (COALESCE(t.current_version_no,0)=0 OR ((v.issue_id IS NULL OR (v.sql_content=t.sql_content AND v.land_status='done' AND v.logical_sha<>'')) AND NOT EXISTS (
+ SELECT 1 FROM tbl_db_revisions r WHERE r.issue_id=t.id AND r.version_no=t.current_version_no AND r.instance_id=t.instance_id AND r.db_name=t.db_name)))`, tid)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	defer rows.Close()
 	for rows.Next() {
 		var id, inst, db, raw, result string
 		if err := rows.Scan(&id, &inst, &db, &raw, &result); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
-		times[id] = legacyDDLTime(inst, db, raw, result)
+		if at := legacyDDLTime(inst, db, raw, result); at != "" && times[id] == "" {
+			times[id] = at
+			fallback[id] = true
+		}
 	}
-	return times, rows.Err()
+	return times, fallback, rows.Err()
 }
 
 func legacyDDLTime(inst, db, raw, result string) string {
@@ -556,4 +636,36 @@ func legacyDDLTime(inst, db, raw, result string) string {
 		return ""
 	}
 	return r.EndedAt
+}
+
+func publicationBasis(method string, fallback bool) string {
+	if fallback {
+		return method + " · 逐条明细核验"
+	}
+	return method
+}
+func serviceDiff(a, b string) bool {
+	return ddlsvc.NormalizeServiceSet(a) != ddlsvc.NormalizeServiceSet(b)
+}
+func (h *TicketHandler) publicationServiceStrict(tid string) (bool, error) {
+	t, err := h.Store.GetTenant(tid)
+	if err != nil {
+		return false, err
+	}
+	if t == nil {
+		return false, store.ErrChangeConflict
+	}
+	if t.DDLRequireService != 0 {
+		return true, nil
+	}
+	return h.Store.StrictDDLBindings(tid)
+}
+func publicationWarnings(w []string, no, test, prod, basis string) []string {
+	if serviceDiff(test, prod) {
+		w = append(w, no+" 与生产工单的服务信息不同，请核对业务归属")
+	}
+	if basis == "分库前缀" {
+		w = append(w, no+" 按分库前缀匹配，请核对目标库范围")
+	}
+	return w
 }

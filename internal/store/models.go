@@ -189,7 +189,6 @@ type Issue struct {
 	VersionLogicalSHA string         `json:"-"`
 	VersionTargetSnap string         `json:"-"`
 	MatchStamp        string         `json:"-"`
-	Publications      []DDLEvent     `json:"-"`
 	MatchDecision     string         `json:"-"`
 	ChangeEdit        *DDLChangeEdit `json:"-"`
 	ReleaseSource     string         `json:"-"`

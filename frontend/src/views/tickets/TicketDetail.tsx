@@ -1,9 +1,10 @@
-import { PublicationReport } from './DdlMatch'
 import React, { useEffect, useMemo, useRef, useState } from 'react'
 import { useLocation, useNavigate, useParams } from 'react-router-dom'
 import { Alert, Avatar, Button, Checkbox, Descriptions, Input, Modal, Progress, Select, Spin, Tag, message } from 'antd'
 import ResponsiveTable from '../../components/ResponsiveTable'
 import api from '../../api/request'
+import { collectPaths, pathAllowed } from '../../constants/routes'
+import type { Release } from './ddlRelease'
 import { useAppDispatch, useAppSelector } from '../../store'
 import { closeTab, openTab, tabKey } from '../../store/tabsSlice'
 import CollapsibleSqlBlock from '../../components/CollapsibleSqlBlock'
@@ -460,6 +461,23 @@ export default function TicketDetail() {
   }
 
   const [item, setItem] = useState<any>(null)
+  const [findingGroup, findGroup] = useState(false)
+  async function continueChange() {
+    findGroup(true)
+    try {
+      const { data } = await api.get('/tickets/ddl-release-check', { params: { ticket: item.ticket_no, view: 'all' } })
+      const group = (data.data || []).find((r: Release) =>
+        r.can_create && r.change && r.test_tickets.some(t => t.ticket_id === item.id),
+      )
+      if (!group) {
+        message.info('当前工单没有可继续的测试变更组，请在关联版本中核对。')
+        return
+      }
+      navigate('/ops/ddl?continue=' + encodeURIComponent(group.test_ticket_id))
+    } finally {
+      findGroup(false)
+    }
+  }
   const [cdcBrief, setCdcBrief] = useState<{ mode: string; result: string } | null>(null)
   const [notifyAudits, setNotifyAudits] = useState<any[] | null>(null)
   const [canApproveFlag, setCanApproveFlag] = useState(false)
@@ -1780,11 +1798,13 @@ export default function TicketDetail() {
         <button type="button" className="back-link" onClick={backToTicketList}>
           ← 返回工单列表
         </button>
+        {item?.issue_type === 'ddl' && item.status === 'executed' && pathAllowed('/ops/ddl', collectPaths(menus)) && (
+          <Button type="link" loading={findingGroup} onClick={continueChange}>继续测试变更</Button>
+        )}
         {item?.issue_type === 'ddl' && (
           <Button type="link" onClick={() => navigate('/ops/ddl-release?ticket=' + encodeURIComponent(item.ticket_no))}>查看关联版本</Button>
         )}
       </div>
-      {item?.ddl_match?.analysis && <PublicationReport a={item.ddl_match.analysis}/>}
       {item?.ddl_match && <Alert type={item.ddl_match.changed||item.ddl_match.remaining?'warning':'info'}
         message={item.ddl_match.changed?'工单版本或目标已变化，请重新核对关联版本':item.ddl_match.id+' · '+item.ddl_match.tests+' 张测试单 · '+item.ddl_match.targets+' 个计划库'}
         description={[item.ddl_match.reason,item.ddl_match.remaining].filter(Boolean).join(' · ')} />}

@@ -31,13 +31,7 @@ export default function LogicalDatabases(props: Props) {
     />
   )
 }
-function Manager({
-  service,
-  selected,
-  tenantForSelection,
-  onAccess,
-  tenantName,
-}: Props & { tenantName?: string }) {
+function Manager({ service, selected, tenantForSelection, onAccess, tenantName }: Props & { tenantName?: string }) {
   const [access, setAccess] = useState<Scope>()
   const [linked, setLinked] = useState<string[]>([])
   const [picked, setPicked] = useState<string[]>([])
@@ -142,9 +136,11 @@ function Manager({
   const available = targets.filter(
     (t) => t.engine === draft?.engine && !rows.some((l) => l.id !== draft?.id && l.members.includes(t.id)),
   )
-  const matches = available.filter(
-    (t) => prefix && t.db.startsWith(prefix) && /^\d+$/.test(t.db.slice(prefix.length)),
+  const chosen = available.filter((t) => draft?.members.includes(t.id))
+  const sameName = available.filter(
+    (t) => !draft?.members.includes(t.id) && chosen.some((c) => c.db === t.db && c.env !== t.env),
   )
+  const matches = available.filter((t) => prefix && t.db.startsWith(prefix) && /^\d+$/.test(t.db.slice(prefix.length)))
   return (
     <>
       <Button loading={loading && !catalog} onClick={open}>
@@ -246,9 +242,7 @@ function Manager({
                 <>
                   {l.members.map((id) => (
                     <div key={id}>
-                      {targets.find((t) => t.id === id)
-                        ? label(targets.find((t) => t.id === id)!)
-                        : '已失效的登记库'}
+                      {targets.find((t) => t.id === id) ? label(targets.find((t) => t.id === id)!) : '已失效的登记库'}
                     </div>
                   ))}
                 </>
@@ -336,15 +330,6 @@ function Manager({
               onChange={(engine) => edit({ ...draft, engine, members: [] })}
             />
             已登记库（可勾选多个环境）
-            <Input.Search
-              placeholder="输入分库前缀，例如 db_member_，匹配数字后缀"
-              value={prefix}
-              onChange={(e) => setPrefix(e.target.value)}
-              enterButton={'选中 ' + matches.length + ' 个分库'}
-              onSearch={() =>
-                edit({ ...draft, members: [...new Set([...draft.members, ...matches.map((t) => t.id)])] })
-              }
-            />
             <Select
               style={{ width: '100%' }}
               mode="multiple"
@@ -353,6 +338,28 @@ function Manager({
               options={available.map((t) => ({ label: label(t), value: t.id }))}
               onChange={(members) => edit({ ...draft, members })}
             />
+            <div>
+              已选择 {chosen.length} 个数据库，覆盖 {new Set(chosen.map((t) => t.env)).size} 个环境，关联{' '}
+              {draft.services.length} 个服务
+            </div>
+            {sameName.length > 0 && (
+              <Button onClick={() => edit({ ...draft, members: [...draft.members, ...sameName.map((t) => t.id)] })}>
+                选中其他环境同名库（{sameName.length}）
+              </Button>
+            )}
+            <details>
+              <summary style={{ cursor: 'pointer' }}>批量选择分库</summary>
+              <Input.Search
+                placeholder="输入分库前缀，例如 db_member_，匹配数字后缀"
+                value={prefix}
+                onChange={(e) => setPrefix(e.target.value)}
+                enterButton={prefix ? '匹配 ' + matches.length + ' 个分库' : '批量选择分库'}
+                onSearch={() =>
+                  matches.length > 0 &&
+                  edit({ ...draft, members: [...new Set([...draft.members, ...matches.map((t) => t.id)])] })
+                }
+              />
+            </details>
             已授权的在用服务
             <Select
               style={{ width: '100%' }}

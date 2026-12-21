@@ -1,6 +1,7 @@
 package handler
 
 import (
+	"log"
 	"net/http"
 	"strings"
 
@@ -209,10 +210,14 @@ func (h *TicketHandler) noteDDLRevision(it *store.Issue, instanceID, dbName stri
 		return
 	}
 	dbID := ""
-	if db, err := h.Store.FindDatabase(instanceID, dbName); err == nil && db != nil {
+	if db, err := h.Store.FindDatabase(instanceID, dbName); err != nil {
+		log.Printf("DDL revision lookup ticket=%s instance=%s db=%s: %v", it.TicketNo, instanceID, dbName, err)
+	} else if db != nil {
 		dbID = db.ID
 	}
-	_ = h.Store.InsertDBRevision(it, instanceID, dbID, dbName, ticketver.LogicalSHA(it.IssueType, it.SQLContent, it.NeedRollback))
+	if err := h.Store.InsertDBRevision(it, instanceID, dbID, dbName, ticketver.LogicalSHA(it.IssueType, it.SQLContent, it.NeedRollback)); err != nil {
+		log.Printf("DDL revision write ticket=%s version=%d instance=%s db=%s: %v", it.TicketNo, it.CurrentVersionNo, instanceID, dbName, err)
+	}
 }
 
 func (h *TicketHandler) bindExecutableSQL(it *store.Issue) error {

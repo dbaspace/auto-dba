@@ -1,10 +1,13 @@
 import { publicationSQL } from './ddlRelease'
 import { useEffect, useState } from 'react'
-import { Alert, Button, Input, Modal, Select, Space, Table } from 'antd'
+import { Alert, Button, Input, Modal, Select, Space, Table, Tabs } from 'antd'
 import api, { getAuthEpoch } from '../../api/request'
 
 type Candidate = {
   score: number
+  basis: string
+  published?: boolean
+  reason?: string
   mine: boolean
   id: string
   no: string
@@ -73,6 +76,7 @@ type Result = {
   analysis?: Analysis
   confirmation?: string
   suggestion?: string
+  excluded?: Candidate[]
   items: Candidate[] | null
   valid: boolean
   message: string
@@ -95,6 +99,7 @@ export function useDdlMatch(
 ) {
   const scope = JSON.stringify([prod, target, source, getAuthEpoch()])
   const [ids, setIds] = useState<string[]>([])
+  const [tab, setTab] = useState('available')
   const [search, setSearch] = useState('')
   const [open, setOpen] = useState(false)
   const [result, setResult] = useState<Result & { scope: string; key: string }>()
@@ -102,6 +107,7 @@ export function useDdlMatch(
   const ready = prod && !!target.database_id
   useEffect(() => {
     setIds(ready && source ? [source] : [])
+    setTab('available')
     setSearch('')
     setOpen(false)
     setResult(undefined)
@@ -134,8 +140,12 @@ export function useDdlMatch(
   const ranked = [...items].sort(
     (a, b) => Number(b.mine) - Number(a.mine) || b.score - a.score || b.at.localeCompare(a.at),
   )
-  const filtered = ranked.filter((t) =>
-    [t.no, t.db, t.user, ...t.parts.map((p) => p.sql)]
+  const excluded = result?.scope === scope ? result.excluded || [] : []
+  const blocked = excluded.filter((t) => !t.published)
+  const published = excluded.filter((t) => t.published)
+  const available = tab === 'available'
+  const filtered = (available ? ranked : tab === 'blocked' ? blocked : published).filter((t) =>
+    [t.no, t.db, t.user, ...(t.parts || []).map((p) => p.sql)]
       .join(' ')
       .toLowerCase()
       .includes(search.trim().toLowerCase()),
@@ -151,6 +161,9 @@ export function useDdlMatch(
       <Select
         mode="multiple"
         open={false}
+        onClick={(e) => {
+          if (!(e.target as HTMLElement).closest('.ant-select-selection-item-remove')) setOpen(true)
+        }}
         showSearch={false}
         placeholder="选择已执行成功的测试工单"
         value={ids}
@@ -175,7 +188,7 @@ export function useDdlMatch(
       <Modal
         title="关联测试工单"
         open={open}
-        width={880}
+        width={1060}
         onCancel={() => setOpen(false)}
         footer={
           <Space>
@@ -193,46 +206,83 @@ export function useDdlMatch(
           </Space>
         }
       >
-        <Button
-          disabled={pending || !items.some((t) => t.score > 0)}
-          onClick={() => setIds(ranked.filter((t) => t.score > 0).map((t) => t.id))}
-        >
-          选择有匹配的工单
-        </Button>
+        <Tabs
+          activeKey={tab}
+          onChange={setTab}
+          items={[
+            { key: 'available', label: '可关联工单 · ' + items.length },
+            { key: 'blocked', label: '不可关联工单 · ' + blocked.length },
+            { key: 'published', label: '已发布工单 · ' + published.length },
+          ]}
+        />
+        {available && (
+          <Button
+            disabled={pending || !items.some((t) => t.score > 0)}
+            onClick={() => setIds(ranked.filter((t) => t.score > 0).map((t) => t.id))}
+          >
+            选择有匹配的工单
+          </Button>
+        )}
         <Input.Search
           allowClear
-          placeholder="搜索工单号、提交人、库名或 SQL"
+          placeholder={available ? '搜索工单号、提交人、库名或 SQL' : '搜索工单号、提交人或库名'}
           value={search}
           onChange={(e) => setSearch(e.target.value)}
         />
         <Table<Candidate>
           size="small"
+          key={tab}
           rowKey="id"
           loading={pending}
           dataSource={filtered}
           pagination={{ pageSize: 8, showSizeChanger: false }}
-          locale={{ emptyText: '没有匹配的可发布测试工单，请核对执行结果、逻辑库、服务和权限' }}
-          rowSelection={{
-            preserveSelectedRowKeys: true,
-            selectedRowKeys: ids,
-            onChange: (keys) => setIds(keys.map(String)),
+          locale={{
+            emptyText: search.trim()
+              ? '当前分类无搜索结果'
+              : !available
+                ? '暂无记录'
+                : excluded.length
+                  ? '暂无可关联工单，请查看不可关联或已发布工单'
+                  : result?.message?.includes('必须选择')
+                    ? '当前租户未找到可见的测试工单，请核对测试环境和登记库'
+                    : result?.message || '暂无可关联工单',
           }}
-          expandable={{
-            expandedRowRender: (t) =>
-              t.parts.map((p) => (
-                <pre key={p.ord} style={{ whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}>
-                  {p.used ? '[已占用] ' : ''}
-                  {p.sql}
-                </pre>
-              )),
-          }}
+          rowSelection={
+            !available
+              ? undefined
+              : {
+                  preserveSelectedRowKeys: true,
+                  selectedRowKeys: ids,
+                  onChange: (keys) => setIds(keys.map(String)),
+                }
+          }
+          expandable={
+            !available
+              ? undefined
+              : {
+                  expandedRowRender: (t) =>
+                    t.parts.map((p) => (
+                      <pre key={p.ord} style={{ whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}>
+                        {p.used ? '[已占用] ' : ''}
+                        {p.sql}
+                      </pre>
+                    )),
+                }
+          }
           columns={[
             { title: '测试工单', render: (_, t) => t.no + (t.mine ? '（本人）' : '') },
-            { title: '关联度', render: (_, t) => (sql.trim() ? t.score + '%' : '—') },
+            { title: '匹配依据', render: (_, t) => t.basis || '—' },
+            {
+              title: available ? '关联度' : '原因',
+              render: (_, t) => (available ? (sql.trim() ? t.score + '%' : '—') : t.reason),
+            },
             { title: '数据库', dataIndex: 'db' },
             { title: '提交人', dataIndex: 'user' },
             { title: '执行时间', dataIndex: 'at' },
-            { title: '可发布', render: (_, t) => t.parts.filter((p) => !p.used).length + '/' + t.parts.length },
+            {
+              title: '可发布',
+              render: (_, t) => (!available ? '—' : t.parts.filter((p) => !p.used).length + '/' + t.parts.length),
+            },
           ]}
         />
       </Modal>

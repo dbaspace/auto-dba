@@ -453,6 +453,76 @@ func TestDDLChangePostgres(t *testing.T) {
 		t.Fatal("partial coverage", partialBoard.Data)
 	}
 
+	t.Run("numeric shard fallback respects manual mapping", func(t *testing.T) {
+		src := store.Database{TenantID: ten.ID, InstanceID: a.InstanceID, DBName: "db_member_00"}
+		dst := store.Database{TenantID: ten.ID, InstanceID: b.InstanceID, DBName: "db_member_63"}
+		must(db.CreateDatabase(&src))
+		must(db.CreateDatabase(&dst))
+		targets := []store.Database{dst}
+		allowed, _, err := h.publicationSources(ten.ID, "mysql", targets, nil, "")
+		must(err)
+		if _, ok := allowed[src.ID]; ok {
+			t.Fatal("inferred unconfirmed shard")
+		}
+		allowed, basis, err := h.publicationSources(ten.ID, "mysql", targets, nil, "db_member_")
+		must(err)
+		if allowed[src.ID].ID != src.ID || basis[src.ID] != "分库前缀" {
+			t.Fatal(basis)
+		}
+		key := mapKey(releaseSide{engine: "mysql", issue: store.ReleaseDDL{TenantID: ten.ID, InstanceID: src.InstanceID, DBName: src.DBName}})
+		allowed, _, err = h.publicationSources(ten.ID, "mysql", targets, []store.DDLEvent{{Kind: "map", Source: key, Targets: []string{b.ID}}}, "db_member_")
+		must(err)
+		if _, ok := allowed[src.ID]; ok {
+			t.Fatal("overrode manual mapping")
+		}
+	})
+	t.Run("same name without mapping and missing revision", func(t *testing.T) {
+		register := func(instance string) *store.Database {
+			d := &store.Database{TenantID: ten.ID, InstanceID: instance, DBName: "db_autosql"}
+			must(db.CreateDatabase(d))
+			return d
+		}
+		src, dst := register(a.InstanceID), register(b.InstanceID)
+		raw := "ALTER TABLE tbl_sr_clusters ADD COLUMN IF NOT EXISTS sr_identity TEXT NOT NULL DEFAULT '';"
+		hist := issue(src, raw)
+		hist.BizServiceID = service
+		must(db.CreateIssue(hist))
+		must(db.MarkVersionLand(hist.ID, 1))
+		trace := fmt.Sprintf(`{"success":true,"ended_at":"2026-12-18T09:12:16Z","records":[{"instance_id":"%s","db":"db_autosql","sql":"%s","status":"success"}]}`, src.InstanceID, raw)
+		must(db.UpdateIssueExec(hist.ID, store.StatusExecuted, trace))
+		prod := issue(dst, raw)
+		ids := []string{hist.ID}
+		if _, err := h.analyzePublication(c, prod, ids, "", gin.H{}); err == nil {
+			t.Fatal("strict service mismatch accepted")
+		}
+		must(db.SaveLogicalDatabase(store.LogicalDatabase{Tenant: ten.ID}, "policy", "admin", false))
+		preview := gin.H{}
+		items, err := h.analyzePublication(c, prod, ids, "", preview)
+		must(err)
+		if len(items) != 1 || items[0].Basis != "同名库 · 逐条明细核验" {
+			t.Fatal(items)
+		}
+		if _, err = h.publication(c, prod, ids); err == nil {
+			t.Fatal("missing service difference confirmation")
+		}
+		_, err = h.analyzePublication(c, prod, ids, preview["confirmation"].(string), nil)
+		must(err)
+		prod.Status = store.StatusPending
+		must(db.CreateIssue(prod))
+		saved, err := db.GetIssue(prod.ID)
+		must(err)
+		_, err = h.checkPublication(saved)
+		must(err)
+		must(db.UpdateIssueExec(hist.ID, store.StatusExecuted, strings.Replace(trace, "sr_identity", "other_field", 1)))
+		if _, err = h.checkPublication(saved); err == nil {
+			t.Fatal("changed trace accepted")
+		}
+		preview = gin.H{}
+		items, _ = h.analyzePublication(c, issue(dst, raw), nil, "", preview)
+		if len(items) != 0 || !slices.ContainsFunc(preview["excluded"].([]publicationCandidate), func(x publicationCandidate) bool { return x.ID == hist.ID && strings.Contains(x.Reason, "明细") }) {
+			t.Fatal("missing diagnostic")
+		}
+	})
 	t.Run("shard expansion and frozen threshold", func(t *testing.T) {
 		shards := func(n int) string {
 			var sql strings.Builder

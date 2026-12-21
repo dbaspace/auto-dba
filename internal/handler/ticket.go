@@ -64,8 +64,6 @@ type ticketCheckReq struct {
 }
 
 type ticketSubmitReq struct {
-	Confirmation      string            `json:"ddl_confirmation"`
-	TestTicketIDs     []string          `json:"test_ticket_ids"`
 	Match             *matchChoice      `json:"ddl_match"`
 	ChangeID          string            `json:"change_id"`
 	ChangeRevision    int               `json:"change_revision"`
@@ -1141,15 +1139,19 @@ func (h *TicketHandler) Submit(c *gin.Context) {
 		issue.VersionLogicalSHA = ticketver.LogicalSHA(issue.IssueType, issue.SQLContent, issue.NeedRollback)
 		issue.VersionTargetSnap = ticketver.CanonicalTarget(issue.InstanceID, issue.Domain, issue.DatabaseID, issue.DBName, issue.NeedRollback)
 	}
-	if issue.IssueType == store.IssueTypeDDL {
-		if req.ChangeID != "" || req.ChangeName != "" || req.ReleaseSource != "" || req.Match != nil {
-			c.JSON(400, gin.H{"message": "提交方式已更新，请刷新页面后重新提交"})
+	if req.ReleaseSource != "" {
+		if !h.validateReleaseSource(c, issue, req.ReleaseSource, req.ReleaseChanged, req.ChangeID) {
 			return
 		}
-		if _, err := h.analyzePublication(c, issue, req.TestTicketIDs, req.Confirmation, nil); err != nil {
-			c.JSON(400, gin.H{"message": err.Error()})
-			return
-		}
+		issue.ReleaseSource = req.ReleaseSource
+	}
+	if err := h.prepareChange(c, issue, req); err != nil {
+		c.JSON(400, gin.H{"message": err.Error()})
+		return
+	}
+	if err := h.prepareMatch(c, issue, req.Match); err != nil {
+		c.JSON(409, gin.H{"message": err.Error()})
+		return
 	}
 	if err := h.Store.CreateIssue(issue); err != nil {
 		if errors.Is(err, store.ErrChangeConflict) {
@@ -1501,24 +1503,6 @@ func (h *TicketHandler) GetDetail(c *gin.Context) {
 	}
 	var match gin.H
 	if it.IssueType == store.IssueTypeDDL && it.TenantID != "" && it.TenantID == middleware.TenantID(c) {
-		if events, err := h.Store.DDLEvents(it.TenantID); err == nil {
-			var tests, targets int
-			var summary any
-			var changed bool
-			for _, e := range events {
-				if e.Kind == store.PublicationKind && e.ProdID == it.ID {
-					tests++
-					if e.Publication != nil && len(e.Publication.Analysis) > 0 {
-						summary = e.Publication.Analysis
-					}
-					targets = len(e.Targets)
-					changed = changed || e.Basis != publicationHash(it, it.CurrentVersionNo)
-				}
-			}
-			if tests > 0 {
-				match = gin.H{"analysis": summary, "id": "测试工单关联", "tests": tests, "targets": targets, "changed": changed, "reason": "可在关联版本查看逐库发布进度"}
-			}
-		}
 		if g, err := h.Store.ChangeForIssue(c.Request.Context(), it.TenantID, it.ID); err == nil && g != nil && len(g.Prods) > 0 {
 			if fingerprint, ok := g.Frozen[it.ID]; ok {
 				match = gin.H{"id": g.ID, "tests": len(g.Tests), "targets": len(g.Targets), "remaining": g.Remaining, "reason": g.MatchReason, "changed": fingerprint != store.ChangeFingerprint(it.SQLContent, it.InstanceID, it.DBName, it.NeedRollback, it.BizServiceID, it.CurrentVersionNo)}
@@ -2639,10 +2623,6 @@ type ddlExecJob struct {
 }
 
 func (h *TicketHandler) executeDDLTicket(ctx context.Context, it *store.Issue) error {
-	frozen, err := h.checkPublication(it)
-	if err != nil {
-		return err
-	}
 	ids := ddlDataSourceIDs(it.NeedRollback, it.InstanceID)
 	if len(ids) == 0 {
 		return h.persistExec(it, &ticketexec.Result{Success: false, Message: "工单未指定实例"})
@@ -2737,13 +2717,6 @@ func (h *TicketHandler) executeDDLTicket(ctx context.Context, it *store.Issue) e
 			if len(names) == 0 {
 				jobs = append(jobs, ddlExecJob{inst: inst, id: id, domain: domain, dbName: "(获取库列表)", host: host, failMsg: fmt.Sprintf("未匹配到分库前缀 %q 且后缀为数字的库", shardPrefix)})
 				continue
-			}
-			if frozen != nil {
-				for _, name := range names {
-					if !frozen[id+"\x00"+name] {
-						return errors.New("分库目标已变化，请重新关联测试工单")
-					}
-				}
 			}
 			dbNames = names
 			plannedDBs += len(dbNames)

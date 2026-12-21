@@ -670,8 +670,8 @@ func (h *InstanceHandler) Create(c *gin.Context) {
 	if isClickHouseInstance(it.DBType) {
 		if err := dbprobe.PrepareClickHouseProtocol(&it, nil); err != nil {
 			c.JSON(http.StatusBadRequest, gin.H{"message": err.Error()})
-			return
-		}
+		return
+	}
 	}
 	if !h.prepareInstanceCredentials(c, &it, nil, false) {
 		return

@@ -76,28 +76,17 @@ func BuildAlterRoutineLoadSQL(db, name, create string, in AlterRLInput, add []Sc
 	if err != nil {
 		return "", err
 	}
+	format, err := sharedMappingFormat([]AlterRLInput{in}, create, parts)
+	if err != nil {
+		return "", err
+	}
+	return buildAlterMapping(db, name, parts, format, add)
+}
+
+func buildAlterMapping(db, name string, parts []string, in TaskMessageFormat, add []SchemaDiffColumn) (string, error) {
 	names := mappingNames(parts)
-	raw := routineLoadSchemaMode(in.SchemaMode) == "without_schema"
-	flat := raw && in.Mode != ModeBeforeAfter
-	var paths string
-	if match := mappingPaths.FindStringSubmatch(create); match != nil {
-		paths = strings.ReplaceAll(strings.ReplaceAll(match[1], " ", ""), `\"`, `"`)
-	} else if strings.Contains(strings.ToLower(create), `"jsonpaths"`) {
-		return "", fmt.Errorf("无法解析 jsonpaths")
-	}
-	want := ""
-	if !flat {
-		want = `["$.payload"]`
-		if raw {
-			want = `["$.after","$.source"]`
-		}
-	}
-	if paths == "[]" {
-		paths = ""
-	}
-	if paths != want || (!flat && (!names["payload"] || raw && !names["source_data"])) || flat && !names["__deleted"] {
-		return "", fmt.Errorf("现有 JSON 路径与消息模式不一致，请人工核实")
-	}
+	raw := in.SchemaMode == "without_schema"
+	flat := raw && in.Mode == ModeAfterOnly
 	var inputs, assign []string
 	for _, col := range selectedAlterColumns(add) {
 		if !rlNameRE.MatchString(col.Name) || isSRTableMetaName(col.Name) {
@@ -138,7 +127,7 @@ func rlQualified(db, name string) string {
 	return fmt.Sprintf("`%s`.`%s`", strings.ReplaceAll(db, "`", "``"), name)
 }
 
-func (p *AlterRLPlan) prepare(ctx context.Context, db *sql.DB, target, table string, jobs []TargetRoutineLoad, in AlterRLInput, cols []SchemaDiffColumn) error {
+func (p *AlterRLPlan) prepare(ctx context.Context, db *sql.DB, target, table string, jobs []TargetRoutineLoad, members []AlterRLInput, cols []SchemaDiffColumn) error {
 	if !ValidRoutineLoadName(p.Name) || strings.Contains(target, "`") {
 		return fmt.Errorf("作业名或库名不支持")
 	}
@@ -168,11 +157,18 @@ func (p *AlterRLPlan) prepare(ctx context.Context, db *sql.DB, target, table str
 	if err != nil {
 		return err
 	}
-	stmt, err := BuildAlterRoutineLoadSQL(target, p.Name, create, in, cols)
+	parts, err := mappingParts(create)
 	if err != nil {
 		return err
 	}
-	parts, _ := mappingParts(create)
+	p.Format, err = sharedMappingFormat(members, create, parts)
+	if err != nil {
+		return fmt.Errorf("目标表 %s.%s：%w", target, table, err)
+	}
+	stmt, err := buildAlterMapping(target, p.Name, parts, p.Format, cols)
+	if err != nil {
+		return err
+	}
 	p.before = strings.Join(parts, ", ")
 	p.after = p.before
 	if stmt != "" {
