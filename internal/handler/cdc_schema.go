@@ -165,7 +165,7 @@ func (h *CDCHandler) SchemaMigrateSQL(c *gin.Context) {
 		return
 	}
 	targetDB := init.TargetDB
-	primary := newMigrateRLSource(init)
+	primary := newMigrateRLSource(h.Store, init)
 	extra := primary.extra
 	members := make([]migrateRLSource, 0, len(req.ShardParentIDs))
 	for _, id := range uniqueNonEmpty(req.ShardParentIDs) {
@@ -177,7 +177,7 @@ func (h *CDCHandler) SchemaMigrateSQL(c *gin.Context) {
 			c.JSON(http.StatusBadRequest, gin.H{"message": "分库父任务 " + id + "：" + merr.Error()})
 			return
 		}
-		members = append(members, newMigrateRLSource(m))
+		members = append(members, newMigrateRLSource(h.Store, m))
 	}
 
 	// 只基于目标端真实作业生成映射。
@@ -246,20 +246,20 @@ type migrateRLSource struct {
 	task    *store.CDCTask
 	extra   map[string]string
 	maps    []cdc.TableMapping
-	mode    string
+	format  cdc.TaskMessageFormat
 	brokers string
 	prefix  string
 	schema  string
 	conc    int
 }
 
-func newMigrateRLSource(t *store.CDCTask) migrateRLSource {
+func newMigrateRLSource(st *store.DB, t *store.CDCTask) migrateRLSource {
 	extra := cdc.ParseTaskExtra(t.Description)
 	s := migrateRLSource{
 		task:    t,
 		extra:   extra,
 		maps:    cdc.ParseMappingsJSON(extra["mappings"]),
-		mode:    extra["debezium_mode"],
+		format:  cdc.ResolveTaskMessageFormat(st, extra),
 		brokers: extra["kafka_bootstrap_servers"],
 		prefix:  extra["topic_prefix"],
 		schema:  extra["source_schema"],
@@ -294,8 +294,9 @@ func (s migrateRLSource) input(target string, sources []string) cdc.AlterRLInput
 		TopicPrefix:  s.prefix,
 		Schema:       s.schema,
 		Brokers:      s.brokers,
-		Mode:         s.mode,
-		SchemaMode:   s.extra["message_schema_mode"],
+		Mode:         s.format.Mode,
+		SchemaMode:   s.format.SchemaMode,
+		SchemaSource: s.format.Source,
 		Conc:         s.conc,
 		SourceTables: src,
 		BoundName:    cdc.ParseRoutineLoadBindings(s.extra)[strings.ToLower(strings.TrimSpace(target))],

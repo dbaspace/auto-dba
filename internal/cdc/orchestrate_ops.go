@@ -651,7 +651,7 @@ func parseAlterShardParents(extra map[string]string) []alterShardParent {
 
 // alterRLInputFor 父任务的 Routine Load 链路参数。主父任务沿用子任务继承的链路参数；
 // 合并进来的分库父任务只用它自己的链路参数。
-func (o *Orchestrator) alterRLInputFor(parent *store.CDCTask, sourceDB, targetTable string, sources []string, extra map[string]string, useChildPipeline bool) AlterRLInput {
+func (o *Orchestrator) alterRLInputFor(parent *store.CDCTask, format TaskMessageFormat, sourceDB, targetTable string, sources []string, extra map[string]string, useChildPipeline bool) AlterRLInput {
 	parentExtra := parseTaskExtra(parent.Description)
 	childExtra := extra
 	if !useChildPipeline {
@@ -670,8 +670,9 @@ func (o *Orchestrator) alterRLInputFor(parent *store.CDCTask, sourceDB, targetTa
 		TopicPrefix:  prefix,
 		Schema:       defaultStr(parentExtra["source_schema"], defaultStr(childExtra["source_schema"], "public")),
 		Brokers:      brokers,
-		Mode:         defaultStr(childExtra["debezium_mode"], defaultStr(parentExtra["debezium_mode"], extra["debezium_mode"])),
-		SchemaMode:   defaultStr(childExtra["message_schema_mode"], defaultStr(parentExtra["message_schema_mode"], extra["message_schema_mode"])),
+		Mode:         format.Mode,
+		SchemaMode:   format.SchemaMode,
+		SchemaSource: format.Source,
 		Conc:         extraAtoi(parentExtra["routine_load_parallelism"], 3),
 		SourceTables: sources,
 	}
@@ -679,9 +680,11 @@ func (o *Orchestrator) alterRLInputFor(parent *store.CDCTask, sourceDB, targetTa
 
 // Resolve every shard before pausing the first job.
 func (o *Orchestrator) planAlterJobs(ctx context.Context, db *sql.DB, t *store.CDCTask, targetDB string, parent *store.CDCTask, items []alterSchemaItem, extra map[string]string) ([][]AlterRLPlan, error) {
+	primaryFormat := ResolveTaskMessageFormat(o.Store, parseTaskExtra(parent.Description))
 	type member struct {
-		task  *store.CDCTask
-		items []alterSchemaItem
+		format TaskMessageFormat
+		task   *store.CDCTask
+		items  []alterSchemaItem
 	}
 	var members []member
 	for _, sp := range parseAlterShardParents(extra) {
@@ -696,12 +699,12 @@ func (o *Orchestrator) planAlterJobs(ctx context.Context, db *sql.DB, t *store.C
 		if len(sp.Tables) > 0 {
 			mi = sp.Tables
 		}
-		members = append(members, member{task: m, items: mi})
+		members = append(members, member{task: m, items: mi, format: ResolveTaskMessageFormat(o.Store, parseTaskExtra(m.Description))})
 	}
 	var groups [][]AlterRLPlan
 	seen := map[string]bool{}
 	for _, item := range items {
-		inputs := []AlterRLInput{o.alterRLInputFor(parent, t.SourceDB, item.TargetTable, item.SourceTables, extra, true)}
+		inputs := []AlterRLInput{o.alterRLInputFor(parent, primaryFormat, t.SourceDB, item.TargetTable, item.SourceTables, extra, true)}
 		for _, m := range members {
 			for _, it := range m.items {
 				if strings.EqualFold(it.TargetTable, item.TargetTable) {
@@ -709,7 +712,7 @@ func (o *Orchestrator) planAlterJobs(ctx context.Context, db *sql.DB, t *store.C
 					if len(src) == 0 {
 						src = item.SourceTables
 					}
-					inputs = append(inputs, o.alterRLInputFor(m.task, m.task.SourceDB, item.TargetTable, src, extra, false))
+					inputs = append(inputs, o.alterRLInputFor(m.task, m.format, m.task.SourceDB, item.TargetTable, src, extra, false))
 					break
 				}
 			}
