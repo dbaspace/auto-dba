@@ -1,10 +1,12 @@
-import { publicationSQL } from './ddlRelease'
+import { publicationSQL, summarize } from './ddlRelease'
 import { useEffect, useState } from 'react'
 import { Alert, Button, Input, Modal, Select, Space, Table, Tabs } from 'antd'
 import api, { getAuthEpoch } from '../../api/request'
 
 type Candidate = {
   score: number
+  matched: number
+  production: number
   basis: string
   published?: boolean
   reason?: string
@@ -29,13 +31,22 @@ export type Analysis = {
   Warnings: string[] | null
   Hits: Record<string, { Test: number; Prod: number }[]>
 }
+function pct(matched: number, total: number) {
+  return total ? Number(((100 * matched) / total).toFixed(2)) + '%' : '—'
+}
+
+function MatchSummary({ a }: { a: Analysis }) {
+  return (
+    <strong>
+      历史关联度 {pct(a.Matched, a.Tests)}（最低 {a.Minimum}%） · 生产 SQL 覆盖率 {pct(a.Matched, a.Production)}（{a.Matched}/{a.Production} 项）
+    </strong>
+  )
+}
+
 export function PublicationReport({ a }: { a: Analysis }) {
-  const pct = (n: number) => (n ? ((100 * a.Matched) / n).toFixed(2) + '%' : '—')
   return (
     <Space direction="vertical" style={{ width: '100%' }}>
-      <strong>
-        历史关联度 {pct(a.Tests)}（最低 {a.Minimum}%） · 测试覆盖率 {pct(a.Production)}
-      </strong>
+      <MatchSummary a={a} />
       <div>
         测试 {a.TestSQL} 条 / {a.Tests} 项，生产 {a.ProdSQL} 条 / {a.Production} 项，匹配 {a.Matched} 项
       </div>
@@ -54,12 +65,12 @@ export function PublicationReport({ a }: { a: Analysis }) {
       ))}
       {(
         [
-          ['生产新增或修改', a.Extra],
-          ['测试未发布', a.Remaining],
+          ['未匹配的生产 SQL', a.Extra, true],
+          ['测试未发布', a.Remaining, false],
         ] as const
-      ).map(([title, lines]) =>
+      ).map(([title, lines, expanded]) =>
         lines?.length ? (
-          <details key={title}>
+          <details key={title} open={expanded}>
             <summary>
               {title} · {lines.length} 项
             </summary>
@@ -80,6 +91,20 @@ type Result = {
   items: Candidate[] | null
   valid: boolean
   message: string
+}
+
+export function historyRows(items: Candidate[], excluded: Candidate[], query: string) {
+  const matches = (t: Candidate) =>
+    !query ||
+    [t.no, t.db, t.user].some((value) => value.toLowerCase().includes(query)) ||
+    t.parts?.some((p) => p.sql.toLowerCase().includes(query))
+  const visible = items.filter(matches).sort(
+    (a, b) => Number(b.mine) - Number(a.mine) || b.score - a.score || b.matched - a.matched || b.at.localeCompare(a.at),
+  )
+  const unavailable = excluded.filter((t) => !t.published && matches(t))
+  const released = excluded.filter((t) => t.published && matches(t))
+  const matching = visible.filter((t) => (t.matched ?? t.score) > 0)
+  return { visible, unavailable, released, matching }
 }
 
 export function useDdlMatch(
@@ -103,7 +128,9 @@ export function useDdlMatch(
   const [search, setSearch] = useState('')
   const [open, setOpen] = useState(false)
   const [result, setResult] = useState<Result & { scope: string; key: string }>()
-  const key = JSON.stringify([scope, sql, ids])
+  const query = search.trim().toLowerCase()
+  const lookup = /^t[0-9a-f]{12}$/.test(query) ? query : ''
+  const key = JSON.stringify([scope, sql, ids, lookup])
   const ready = prod && !!target.database_id
   useEffect(() => {
     setIds(ready && source ? [source] : [])
@@ -120,7 +147,7 @@ export function useDdlMatch(
         const { data } = await api.post<Result>(
           '/tickets/ddl-match',
           { ...target, test_ticket_ids: ids, sql_content: sql.trim() },
-          { signal: ctrl.signal, silent: true },
+          { signal: ctrl.signal, silent: true, params: lookup ? { ticket_no: lookup } : undefined },
         )
         if (!ctrl.signal.aborted) setResult({ ...data, scope, key })
       } catch {
@@ -137,19 +164,27 @@ export function useDdlMatch(
   const pending = result?.key !== key
   const selected = items.filter((t) => ids.includes(t.id))
   const text = publicationSQL(items, ids)
-  const ranked = [...items].sort(
-    (a, b) => Number(b.mine) - Number(a.mine) || b.score - a.score || b.at.localeCompare(a.at),
-  )
   const excluded = result?.scope === scope ? result.excluded || [] : []
-  const blocked = excluded.filter((t) => !t.published)
-  const published = excluded.filter((t) => t.published)
+  const { visible, unavailable, released, matching } = historyRows(items, excluded, query)
+  useEffect(() => {
+    if (!lookup || pending) return
+    const found = result?.excluded?.find((t) => t.no.toLowerCase() === lookup)
+    setTab(found ? (found.published ? 'published' : 'blocked') : 'available')
+  }, [lookup, pending, result])
   const available = tab === 'available'
-  const filtered = (available ? ranked : tab === 'blocked' ? blocked : published).filter((t) =>
-    [t.no, t.db, t.user, ...(t.parts || []).map((p) => p.sql)]
-      .join(' ')
-      .toLowerCase()
-      .includes(search.trim().toLowerCase()),
-  )
+  const filtered = available ? visible : tab === 'blocked' ? unavailable : released
+  function emptyMessage() {
+    if (query) {
+      if (visible.length || unavailable.length || released.length) return '当前分类无搜索结果，请查看其他分类'
+      if (result?.message?.includes('加载失败')) return result.message
+      return lookup ? '当前租户未找到可见的测试工单，请核对工单号、环境及权限' : '未找到匹配的工单'
+    }
+    if (!available) return '暂无记录'
+    if (excluded.length) return '暂无可关联工单，请查看不可关联或已发布工单'
+    return result?.message?.includes('必须选择')
+      ? '当前租户未找到可见的测试工单，请核对测试环境和登记库'
+      : result?.message || '暂无可关联工单'
+  }
   const apply = () => {
     fill(text)
     setOpen(false)
@@ -168,7 +203,6 @@ export function useDdlMatch(
         placeholder="选择已执行成功的测试工单"
         value={ids}
         onChange={setIds}
-
         options={items.map((t) => ({ value: t.id, label: t.no }))}
       />
       <Button onClick={() => setOpen(true)}>选择测试工单（可多选）</Button>
@@ -188,7 +222,7 @@ export function useDdlMatch(
       <Modal
         title="关联测试工单"
         open={open}
-        width={1060}
+        width={1220}
         onCancel={() => setOpen(false)}
         footer={
           <Space>
@@ -210,43 +244,48 @@ export function useDdlMatch(
           activeKey={tab}
           onChange={setTab}
           items={[
-            { key: 'available', label: '可关联工单 · ' + items.length },
-            { key: 'blocked', label: '不可关联工单 · ' + blocked.length },
-            { key: 'published', label: '已发布工单 · ' + published.length },
+            { key: 'available', label: '可关联工单 · ' + visible.length },
+            { key: 'blocked', label: '不可关联工单 · ' + unavailable.length },
+            { key: 'published', label: '已发布工单 · ' + released.length },
           ]}
         />
-        {available && (
-          <Button
-            disabled={pending || !items.some((t) => t.score > 0)}
-            onClick={() => setIds(ranked.filter((t) => t.score > 0).map((t) => t.id))}
-          >
-            选择有匹配的工单
-          </Button>
+        <Space direction="vertical" style={{ width: '100%', marginBottom: 12 }}>
+          <Space wrap>
+            <Input.Search
+              allowClear
+              style={{ width: 360, maxWidth: '100%' }}
+              placeholder={available ? '搜索工单号、提交人、库名或 SQL' : '搜索工单号、提交人或库名'}
+              value={search}
+              onChange={(e) => setSearch(e.target.value)}
+            />
+            {available && (
+              <Button
+                disabled={pending || !matching.length}
+                onClick={() => setIds([...new Set([...ids, ...matching.map((t) => t.id)])])}
+              >
+                选择有匹配的工单
+              </Button>
+            )}
+          </Space>
+          {available && (
+            <div>
+              关联度按单张测试工单计算，覆盖率按生产 SQL 计算。同前缀分库需核对业务归属，关联不会扩大生产执行范围。
+            </div>
+          )}
+          {!pending && result?.analysis && <div>已选工单合计 · <MatchSummary a={result.analysis} /></div>}
+        </Space>
+        {!pending && ids.length > 0 && !result?.valid && result?.message && (
+          <Alert type="warning" message={result.message} />
         )}
-        <Input.Search
-          allowClear
-          placeholder={available ? '搜索工单号、提交人、库名或 SQL' : '搜索工单号、提交人或库名'}
-          value={search}
-          onChange={(e) => setSearch(e.target.value)}
-        />
         <Table<Candidate>
           size="small"
-          key={tab}
+          key={tab + query}
+          scroll={{ x: 1080 }}
           rowKey="id"
           loading={pending}
           dataSource={filtered}
           pagination={{ pageSize: 8, showSizeChanger: false }}
-          locale={{
-            emptyText: search.trim()
-              ? '当前分类无搜索结果'
-              : !available
-                ? '暂无记录'
-                : excluded.length
-                  ? '暂无可关联工单，请查看不可关联或已发布工单'
-                  : result?.message?.includes('必须选择')
-                    ? '当前租户未找到可见的测试工单，请核对测试环境和登记库'
-                    : result?.message || '暂无可关联工单',
-          }}
+          locale={{ emptyText: emptyMessage() }}
           rowSelection={
             !available
               ? undefined
@@ -270,17 +309,39 @@ export function useDdlMatch(
                 }
           }
           columns={[
-            { title: '测试工单', render: (_, t) => t.no + (t.mine ? '（本人）' : '') },
+            {
+              title: '测试工单',
+              render: (_, t) => {
+                const first = t.parts?.find((p) => !p.used)
+                const change = first && summarize(first.sql)
+                return (
+                  <>
+                    {t.no}{t.mine ? '（本人）' : ''}
+                    {change && change.object !== '—' && (
+                      <div style={{ color: '#666', maxWidth: 200, overflowWrap: 'anywhere' }}>
+                        {change.summary.slice(0, 12)} · {change.object}
+                      </div>
+                    )}
+                  </>
+                )
+              },
+            },
             { title: '匹配依据', render: (_, t) => t.basis || '—' },
             {
               title: available ? '关联度' : '原因',
-              render: (_, t) => (available ? (sql.trim() ? t.score + '%' : '—') : t.reason),
+              render: (_, t) => (available ? (sql.trim() && t.production !== 0 ? t.score + '%' : '—') : t.reason),
+            },
+            {
+              title: '生产覆盖率',
+              hidden: !available,
+              render: (_, t) => t.production ? pct(t.matched, t.production) + '（' + t.matched + '/' + t.production + '）' : '—',
             },
             { title: '数据库', dataIndex: 'db' },
             { title: '提交人', dataIndex: 'user' },
             { title: '执行时间', dataIndex: 'at' },
             {
               title: '可发布',
+              hidden: !available,
               render: (_, t) => (!available ? '—' : t.parts.filter((p) => !p.used).length + '/' + t.parts.length),
             },
           ]}

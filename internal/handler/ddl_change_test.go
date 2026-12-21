@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"auto-dba/internal/ddlmatch"
 	"auto-dba/internal/middleware"
 	"auto-dba/internal/store"
 	"auto-dba/internal/ticketver"
@@ -459,12 +460,12 @@ func TestDDLChangePostgres(t *testing.T) {
 		must(db.CreateDatabase(&src))
 		must(db.CreateDatabase(&dst))
 		targets := []store.Database{dst}
-		allowed, _, err := h.publicationSources(ten.ID, "mysql", targets, nil, "")
+		allowed, basis, err := h.publicationSources(ten.ID, "mysql", targets, nil, "")
 		must(err)
-		if _, ok := allowed[src.ID]; ok {
-			t.Fatal("inferred unconfirmed shard")
+		if allowed[src.ID].ID != src.ID || basis[src.ID] != historyShardBasis {
+			t.Fatal("missing historical shard candidate", basis)
 		}
-		allowed, basis, err := h.publicationSources(ten.ID, "mysql", targets, nil, "db_member_")
+		allowed, basis, err = h.publicationSources(ten.ID, "mysql", targets, nil, "db_member_")
 		must(err)
 		if allowed[src.ID].ID != src.ID || basis[src.ID] != "分库前缀" {
 			t.Fatal(basis)
@@ -474,6 +475,107 @@ func TestDDLChangePostgres(t *testing.T) {
 		must(err)
 		if _, ok := allowed[src.ID]; ok {
 			t.Fatal("overrode manual mapping")
+		}
+	})
+	t.Run("cross shard history keeps production targets", func(t *testing.T) {
+		instance := func(env *store.Database, suffix string) string {
+			base, err := db.GetInstance(env.InstanceID)
+			must(err)
+			inst := &store.Instance{TenantID: ten.ID, DBType: "postgres", Name: key + suffix, DomainName: key + suffix, EnvID: base.EnvID, IDC: base.IDC, Port: 5432}
+			must(db.CreateInstance(inst))
+			return inst.ID
+		}
+		register := func(inst, name string) *store.Database {
+			d := &store.Database{TenantID: ten.ID, InstanceID: inst, DBName: name}
+			must(db.CreateDatabase(d))
+			return d
+		}
+		testInst, prodA, prodB := instance(a, "-test"), instance(b, "-prod-a"), instance(b, "-prod-b")
+		const selected, sibling = "db_sc_platform_0", "db_sc_platform_1"
+		dst, dstB := register(prodA, selected), register(prodB, selected)
+		register(prodA, sibling)
+		register(prodB, sibling)
+		const create = "CREATE TABLE tbl_agent_invocation(id BIGINT, org_id BIGINT);"
+		const indexes = "CREATE INDEX idx_id ON tbl_agent_invocation(id); CREATE INDEX idx_org ON tbl_agent_invocation(org_id);"
+		land := func(name, sql string) *store.Issue {
+			d := register(testInst, name)
+			hist := issue(d, sql)
+			must(db.CreateIssue(hist))
+			must(db.MarkVersionLand(hist.ID, 1))
+			must(db.InsertDBRevision(hist, d.InstanceID, d.ID, d.DBName, hist.VersionLogicalSHA))
+			return hist
+		}
+		table, index := land(sibling, create), land(selected, indexes)
+		unrelated := land("db_other_1", create)
+		_, err := db.Exec("UPDATE tbl_db_revisions SET created_at='2001-01-01T00:00:00Z' WHERE issue_id=?", table.ID)
+		must(err)
+		member, _ := gin.CreateTestContext(httptest.NewRecorder())
+		member.Set(middleware.CtxTenantID, ten.ID)
+		member.Set(middleware.CtxUserID, uuid.NewString())
+		member.Set(middleware.CtxUsername, table.Submitter)
+		member.Set(middleware.CtxRole, "member")
+		member.Request = httptest.NewRequest("POST", "/tickets/ddl-match?ticket_no="+strings.ToLower(unrelated.TicketNo), nil)
+		prod := issue(dst, create+indexes)
+		prod.NeedRollback = fmt.Sprintf(`{"data_source_ids":["%s","%s"],"shard_db":false}`, prodA, prodB)
+		prod.VersionLogicalSHA = ticketver.LogicalSHA(prod.IssueType, prod.SQLContent, prod.NeedRollback)
+		prod.Status = store.StatusPending
+		view := gin.H{}
+		items, err := h.analyzePublication(member, prod, []string{index.ID}, "", view)
+		must(err)
+		if len(items) != 2 || items[0].ID != table.ID || items[0].Basis != historyShardBasis || items[1].ID != index.ID || items[1].Basis != "同名库" {
+			t.Fatal("expected both test tickets in execution order", items)
+		}
+		if items[1].Score != 100 || items[1].Matched != 2 || items[1].Production != 3 {
+			t.Fatal("index score must not imply complete production coverage", items[1])
+		}
+		if a := view["analysis"].(ddlmatch.Analysis); len(a.Extra) != 1 || !strings.Contains(a.Extra[0], create) {
+			t.Fatal(a)
+		}
+		if blocked := view["excluded"].([]publicationCandidate); len(blocked) != 1 || blocked[0].ID != unrelated.ID || blocked[0].Reason == "" || len(blocked[0].Parts) != 0 {
+			t.Fatal("exact ticket lookup must explain mismatches without returning SQL", blocked)
+		}
+		member.Set(middleware.CtxUsername, "other")
+		items, _ = h.analyzePublication(member, prod, nil, "", view)
+		if len(items) != 0 || len(view["excluded"].([]publicationCandidate)) != 0 {
+			t.Fatal("lookup bypassed ticket visibility")
+		}
+		member.Set(middleware.CtxUsername, table.Submitter)
+		member.Request = httptest.NewRequest("POST", "/tickets/ddl-match", nil)
+		ids := []string{index.ID, table.ID}
+		view = gin.H{}
+		_, err = h.analyzePublication(member, prod, ids, "", view)
+		must(err)
+		token, _ := view["confirmation"].(string)
+		if a := view["analysis"].(ddlmatch.Analysis); token == "" || a.Matched != 3 || len(a.Extra) != 0 || !strings.Contains(strings.Join(a.Warnings, " "), sibling) {
+			t.Fatal("expected explicit cross-shard confirmation", a)
+		}
+		if _, err = h.publication(member, prod, ids); err == nil {
+			t.Fatal("unconfirmed cross-shard submission")
+		}
+		if _, err = h.analyzePublication(member, issue(dst, indexes), ids, token, gin.H{}); err == nil {
+			t.Fatal("accepted unrelated table ticket")
+		}
+		_, err = h.analyzePublication(member, prod, ids, token, nil)
+		must(err)
+		must(db.CreateIssue(prod))
+		saved, err := db.GetIssue(prod.ID)
+		must(err)
+		frozen, err := h.checkPublication(saved)
+		must(err)
+		if len(frozen) != 2 || !frozen[prodA+"\x00"+selected] || !frozen[prodB+"\x00"+selected] {
+			t.Fatal("production targets changed", frozen)
+		}
+		source := mapKey(releaseSide{engine: "postgres", issue: store.ReleaseDDL{TenantID: ten.ID, InstanceID: testInst, DBName: sibling}})
+		must(db.SaveDDLEvent(store.DDLEvent{TenantID: ten.ID, Kind: "map", TestID: table.ID, Source: source, Targets: []string{dstB.ID}}))
+		if _, err = h.checkPublication(saved); err == nil {
+			t.Fatal("incomplete new mapping bypassed execution recheck")
+		}
+		view = gin.H{}
+		_, _ = h.analyzePublication(member, prod, nil, "", view)
+		if !slices.ContainsFunc(view["excluded"].([]publicationCandidate), func(x publicationCandidate) bool {
+			return x.ID == table.ID && strings.Contains(x.Reason, "映射")
+		}) {
+			t.Fatal("missing cross-shard mapping diagnostic")
 		}
 	})
 	t.Run("same name without mapping and missing revision", func(t *testing.T) {
@@ -563,6 +665,39 @@ func TestDDLChangePostgres(t *testing.T) {
 			t.Fatal("changed shard configuration accepted")
 		}
 	})
+}
+
+func TestPublicationSourceBasis(t *testing.T) {
+	targets := []store.Database{{ID: "a", DBName: "db_sc_platform_0"}, {ID: "b", DBName: "db_sc_platform_0"}}
+	const sibling = "db_sc_platform_01"
+	for _, tc := range []struct {
+		name, db, prefix, want string
+		mapped                 []string
+		groups                 map[string]string
+	}{
+		{name: "same database", db: "db_sc_platform_0", want: "同名库"},
+		{name: "sibling", db: sibling, want: historyShardBasis},
+		{name: "explicit batch", db: sibling, prefix: "db_sc_platform_", want: "分库前缀"},
+		{name: "different batch", db: sibling, prefix: "unrelated_"},
+		{name: "other family", db: "db_sc_order_1"},
+		{name: "non-numeric", db: "db_sc_platform_log"},
+		{name: "other separator", db: "db_sc_platform1"},
+		{name: "date", db: "db_sc_platform_20261221"},
+		{name: "partial map", db: sibling, mapped: []string{"a"}},
+		{name: "manual", db: sibling, mapped: []string{"a", "b"}, want: "人工映射"},
+		{name: "source mapped", db: sibling, groups: map[string]string{"test": "g"}},
+		{name: "target mapped", db: sibling, groups: map[string]string{"b": "g"}},
+		{name: "conflict", db: sibling, groups: map[string]string{"test": "g", "a": "g", "b": "other"}},
+		{name: "logical", db: sibling, groups: map[string]string{"test": "g", "a": "g", "b": "g"}, want: "逻辑库"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			src := store.Database{ID: "test", DBName: tc.db}
+			got, ok := publicationSourceBasis(src, targets, tc.groups, tc.mapped, tc.prefix)
+			if ok != (tc.want != "") || ok && got != tc.want {
+				t.Fatalf("got %q, allowed=%v, want %q", got, ok, tc.want)
+			}
+		})
+	}
 }
 
 func TestDDLChangePlanScope(t *testing.T) {

@@ -37,6 +37,34 @@ func TestPublicationAnalysis(t *testing.T) {
 	}
 }
 
+func TestPublicationScoreCountsLogicalCoverage(t *testing.T) {
+	parse := func(s string) []Part {
+		t.Helper()
+		p, err := Proof(s)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	const index = "CREATE INDEX idx ON t(id);"
+	const tables = "CREATE TABLE orders_0(id INT); CREATE TABLE orders_1(id INT);"
+	prod := parse(tables + index)
+	cfg := Shards{Table: true, TablePrefix: "orders_"}
+	score := Scorer(prod, cfg)
+	for _, parts := range [][]Part{parse(index), parse(index + index), parse(tables), parse(tables + index)} {
+		percent, matched, production := score(parts, Shards{})
+		a, err := Analyze([]Source{{ID: "test", Parts: parts}}, nil, prod, cfg)
+		if err != nil || production != 2 || matched != a.Matched || percent != a.Matched*100/a.Tests {
+			t.Fatal(percent, matched, production, a, err)
+		}
+	}
+	used := parse(index)
+	used[0].Used = true
+	if percent, matched, production := score(used, Shards{}); percent != 0 || matched != 0 || production != 2 {
+		t.Fatal("already published SQL counted")
+	}
+}
+
 func TestPublicationDrift(t *testing.T) {
 	parse := func(s string) []Part {
 		p, e := Proof(s)

@@ -272,15 +272,17 @@ func sourceConfig(parts []Part, test, prod Shards) Shards {
 }
 
 // Build the production index once per preview, independent of history size.
-func Scorer(prod []Part, d Shards) func([]Part, Shards) int {
+func Scorer(prod []Part, d Shards) func([]Part, Shards) (score, matched, production int) {
 	keys := map[string]int{}
-	for _, u := range units(prod, d, nil) {
+	dest := units(prod, d, nil)
+	for _, u := range dest {
 		keys[u.key]++
 	}
-	return func(test []Part, s Shards) int {
+	count := len(dest)
+	return func(test []Part, s Shards) (int, int, int) {
 		a := units(test, sourceConfig(test, s, d), nil)
 		if len(a) == 0 {
-			return 0
+			return 0, 0, count
 		}
 		seen := map[string]int{}
 		n := 0
@@ -290,6 +292,6 @@ func Scorer(prod []Part, d Shards) func([]Part, Shards) int {
 				n++
 			}
 		}
-		return n * 100 / len(a)
+		return n * 100 / len(a), n, count
 	}
 }

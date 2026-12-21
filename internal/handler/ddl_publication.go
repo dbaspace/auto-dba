@@ -2,6 +2,7 @@ package handler
 
 import (
 	"auto-dba/internal/cdc"
+	"auto-dba/internal/dbmig"
 	"auto-dba/internal/ddlmatch"
 	"auto-dba/internal/ddlsvc"
 	"auto-dba/internal/middleware"
@@ -19,18 +20,20 @@ import (
 )
 
 type publicationCandidate struct {
-	ID        string          `json:"id"`
-	No        string          `json:"no"`
-	User      string          `json:"user"`
-	DB        string          `json:"db"`
-	At        string          `json:"at"`
-	Parts     []ddlmatch.Part `json:"parts"`
-	ticket    store.ReleaseDDL
-	Score     int    `json:"score"`
-	Mine      bool   `json:"mine"`
-	Basis     string `json:"basis"`
-	Reason    string `json:"reason,omitempty"`
-	Published bool   `json:"published,omitempty"`
+	ID         string          `json:"id"`
+	No         string          `json:"no"`
+	User       string          `json:"user"`
+	DB         string          `json:"db"`
+	At         string          `json:"at"`
+	Parts      []ddlmatch.Part `json:"parts"`
+	ticket     store.ReleaseDDL
+	Score      int    `json:"score"`
+	Matched    int    `json:"matched"`
+	Production int    `json:"production"`
+	Mine       bool   `json:"mine"`
+	Basis      string `json:"basis"`
+	Reason     string `json:"reason,omitempty"`
+	Published  bool   `json:"published,omitempty"`
 }
 
 func (h *TicketHandler) productionDDL(it *store.Issue) (bool, error) {
@@ -177,6 +180,10 @@ func (h *TicketHandler) analyzePublication(c *gin.Context, it *store.Issue, ids 
 		return nil, err
 	}
 	var excluded []publicationCandidate
+	lookup := ""
+	if preview != nil {
+		lookup = strings.TrimSpace(c.Query("ticket_no"))
+	}
 	reject := func(t store.ReleaseDDL, reason string, published bool) {
 		if preview != nil {
 			excluded = append(excluded, publicationCandidate{ID: t.ID, No: t.TicketNo, User: t.Submitter, DB: t.DBName, At: times[t.ID], Mine: t.Submitter == user, Basis: basis[t.DatabaseID], Reason: reason, Published: published})
@@ -188,15 +195,29 @@ func (h *TicketHandler) analyzePublication(c *gin.Context, it *store.Issue, ids 
 		if env(&meta) != ticketenv.CodeTest || !admin && !grants[t.DatabaseID] && (user == "" || t.Submitter != user && !assigneeIs(t.AssignedTo, user)) {
 			return
 		}
+		// An exact lookup only adds diagnostics for an already visible test ticket.
+		requested := lookup != "" && strings.EqualFold(lookup, t.TicketNo)
 		if !ok || t.InstanceID != d.InstanceID || t.DBName != d.DBName {
-			if preview != nil && t.DBName == it.DBName {
-				reject(t, "登记库或逻辑库映射不匹配", false)
+			if preview == nil || !requested && t.DBName != it.DBName && !sameHistoryShard(t.DBName, it.DBName) {
+				return
+			}
+			switch {
+			case !ok && basis[t.DatabaseID] == "人工映射":
+				reject(t, "人工映射未覆盖全部已选生产库", false)
+			case !ok && basis[t.DatabaseID] == "逻辑库":
+				reject(t, "测试库与已选生产库未全部归入同一逻辑库", false)
+			case !ok && basis[t.DatabaseID] == "库名":
+				reject(t, "库名或分库前缀不匹配，且没有可用映射", false)
+			default:
+				reject(t, "工单记录与当前登记库不一致，请核对测试实例和库名", false)
 			}
 			return
 		}
 		if t.Status != store.StatusExecuted {
 			if t.Status == store.StatusFailed {
 				reject(t, "测试执行失败", false)
+			} else if requested {
+				reject(t, "测试工单尚未成功执行", false)
 			}
 			return
 		}
@@ -318,7 +339,7 @@ func (h *TicketHandler) analyzePublication(c *gin.Context, it *store.Issue, ids 
 	for i, t := range items {
 		configs[t.ID] = ddlmatch.Config(t.ticket.NeedRollback)
 		if preview != nil && parseErr == nil {
-			items[i].Score = score(t.Parts, configs[t.ID])
+			items[i].Score, items[i].Matched, items[i].Production = score(t.Parts, configs[t.ID])
 		}
 	}
 	if preview != nil && !cfg.Table {
@@ -331,7 +352,7 @@ func (h *TicketHandler) analyzePublication(c *gin.Context, it *store.Issue, ids 
 	var warnings []string
 	for _, t := range items {
 		if slices.Contains(ids, t.ID) {
-			warnings = publicationWarnings(warnings, t.No, t.ticket.BizServiceID, it.BizServiceID, basis[t.ticket.DatabaseID])
+			warnings = publicationWarnings(warnings, t.No, t.ticket.BizServiceID, it.BizServiceID, basis[t.ticket.DatabaseID], t.DB, it.DBName)
 			sources = append(sources, ddlmatch.Source{ID: t.ID, Parts: t.Parts})
 		}
 	}
@@ -467,8 +488,12 @@ func (h *TicketHandler) checkPublication(it *store.Issue) (map[string]bool, erro
 		if strict && serviceDiff(t.BizServiceID, it.BizServiceID) {
 			return nil, store.ErrChangeConflict
 		}
+		if basis[t.DatabaseID] == historyShardBasis && e.Publication.Rule != "logical-v2" {
+			// Older links have no signed-off analysis for an inferred shard match.
+			return nil, store.ErrChangeConflict
+		}
 		if e.Publication.Rule == "logical-v2" {
-			warnings = publicationWarnings(warnings, t.TicketNo, t.BizServiceID, it.BizServiceID, basis[t.DatabaseID])
+			warnings = publicationWarnings(warnings, t.TicketNo, t.BizServiceID, it.BizServiceID, basis[t.DatabaseID], t.DBName, it.DBName)
 			parts, err := ddlmatch.Proof(t.SQLContent)
 			if err != nil {
 				return nil, err
@@ -513,6 +538,49 @@ func (h *TicketHandler) checkPublication(it *store.Issue) (map[string]bool, erro
 	return frozen, nil
 }
 
+const historyShardBasis = "同前缀分库"
+
+// Use the schema comparison naming rules only to find historical evidence.
+// Never pass a derived prefix to publicationTargets or the execution planner.
+func sameHistoryShard(a, b string) bool {
+	left, shard := dbmig.ShardLogicalName(a)
+	if !shard || left == "_" {
+		return false
+	}
+	right, shard := dbmig.ShardLogicalName(b)
+	return shard && left == right
+}
+
+func publicationSourceBasis(d store.Database, targets []store.Database, groups map[string]string, mapped []string, prefix string) (string, bool) {
+	if len(targets) == 0 {
+		return "", false
+	}
+	method := "同名库"
+	for _, target := range targets {
+		switch {
+		case len(mapped) > 0:
+			if !slices.Contains(mapped, target.ID) {
+				return "人工映射", false
+			}
+			method = "人工映射"
+		case groups[d.ID] != "" || groups[target.ID] != "":
+			if groups[d.ID] != groups[target.ID] {
+				return "逻辑库", false
+			}
+			method = "逻辑库"
+		case prefix != "" && cdc.MatchNumericShardName(d.DBName, prefix):
+			method = "分库前缀"
+		case d.DBName == target.DBName:
+			continue
+		case prefix == "" && sameHistoryShard(d.DBName, target.DBName):
+			method = historyShardBasis
+		default:
+			return "库名", false
+		}
+	}
+	return method, true
+}
+
 func (h *TicketHandler) publicationSources(tid, engine string, targets []store.Database, events []store.DDLEvent, prefix string) (map[string]store.Database, map[string]string, error) {
 	logical, err := h.Store.LogicalDatabases(tid)
 	if err != nil {
@@ -540,33 +608,10 @@ func (h *TicketHandler) publicationSources(tid, engine string, targets []store.D
 	allowed := map[string]store.Database{}
 	for _, d := range dbs {
 		mapped := mapping[mapKey(releaseSide{engine: strings.ToLower(engine), issue: store.ReleaseDDL{TenantID: tid, InstanceID: d.InstanceID, DBName: d.DBName}})]
-		ok := true
-		method := "同名库"
-		if len(mapped) > 0 {
-			method = "人工映射"
-		} else if groups[d.ID] != "" {
-			method = "逻辑库"
-		}
-		for _, target := range targets {
-			if len(mapped) > 0 {
-				if !slices.Contains(mapped, target.ID) {
-					ok = false
-					break
-				}
-				continue
-			}
-			if groups[d.ID] == "" && groups[target.ID] == "" && prefix != "" && cdc.MatchNumericShardName(d.DBName, prefix) {
-				method = "分库前缀"
-				continue
-			}
-			if groups[d.ID] != groups[target.ID] || groups[d.ID] == "" && d.DBName != target.DBName {
-				ok = false
-				break
-			}
-		}
+		method, ok := publicationSourceBasis(d, targets, groups, mapped, prefix)
+		basis[d.ID] = method
 		if ok {
 			allowed[d.ID] = d
-			basis[d.ID] = method
 		}
 	}
 
@@ -660,12 +705,15 @@ func (h *TicketHandler) publicationServiceStrict(tid string) (bool, error) {
 	}
 	return h.Store.StrictDDLBindings(tid)
 }
-func publicationWarnings(w []string, no, test, prod, basis string) []string {
+func publicationWarnings(w []string, no, test, prod, basis, testDB, prodDB string) []string {
 	if serviceDiff(test, prod) {
 		w = append(w, no+" 与生产工单的服务信息不同，请核对业务归属")
 	}
 	if basis == "分库前缀" {
 		w = append(w, no+" 按分库前缀匹配，请核对目标库范围")
+	}
+	if basis == historyShardBasis {
+		w = append(w, fmt.Sprintf("%s 按数字后缀匹配，请确认测试库 %s 与生产库 %s 属于同一业务。关联不会扩大生产执行范围。", no, testDB, prodDB))
 	}
 	return w
 }
