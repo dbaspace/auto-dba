@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -12,8 +13,43 @@ import (
 	"auto-dba/internal/store"
 )
 
+// Persist only the ordered paths and Kafka identifiers, never the full SHOW CREATE.
+type alterProtected struct {
+	Paths []string
+	Topic string
+	Group string
+}
+
+func protectedSettings(create string, paths []string) alterProtected {
+	s := alterProtected{Paths: paths}
+	heads := rlKafkaHeadRE.FindAllStringIndex(create, -1)
+	if len(heads) == 0 {
+		return s
+	}
+	for _, pair := range rlPairRE.FindAllStringSubmatch(create[heads[len(heads)-1][1]:], -1) {
+		switch strings.ToLower(pair[1]) {
+		case "kafka_topic":
+			s.Topic = pair[2]
+		case "property.group.id", "group.id":
+			s.Group = pair[2]
+		}
+	}
+	return s
+}
+
+func (s alterProtected) check(actual alterProtected) error {
+	if !slices.Equal(s.Paths, actual.Paths) {
+		return fmt.Errorf("JSONPaths 内容或顺序发生变化")
+	}
+	if s.Topic != actual.Topic || s.Group != actual.Group {
+		return fmt.Errorf("Kafka Topic 或消费组发生变化")
+	}
+	return nil
+}
+
 // Persist only the mapping and progress, never Kafka credentials.
 type alterRecord struct {
+	Protected                                                       *alterProtected `json:"protected,omitempty"`
 	ID, Original, Stage, Before, After, Progress, Verified, Current string
 	PausedAt                                                        time.Time
 	Owned                                                           bool
@@ -111,7 +147,7 @@ func (r *alterRun) read(ctx context.Context, p AlterRLPlan) (TargetRoutineLoad, 
 		return TargetRoutineLoad{}, err
 	}
 	job, ok := findRLJob(jobs, p.Name, true)
-	if !ok || job.JobID != p.job.JobID || job.Table != p.job.Table {
+	if !ok || job.JobID != p.job.JobID || job.Table != p.job.Table || !slices.Equal(job.Topics, p.job.Topics) {
 		return job, fmt.Errorf("%s 作业已变化", p.Name)
 	}
 	return job, nil
@@ -135,6 +171,12 @@ func (r *alterRun) pause(ctx context.Context, groups [][]AlterRLPlan) error {
 			if a == nil {
 				a = &alterRecord{ID: p.job.JobID, Original: p.job.State, Before: p.before, After: p.after, Stage: "PRECHECK", Errors: errorRows(p.job)}
 				r.jobs[p.Name] = a
+			}
+			if a.Protected == nil {
+				// Older retry records predate the path snapshot.
+				a.Protected = &p.protected
+			} else if err := a.Protected.check(p.protected); err != nil {
+				return fmt.Errorf("%s 重试前核验失败：%w", p.Name, err)
 			}
 			if a.ID != p.job.JobID || (!sameMapping(p.before, a.Before) && !sameMapping(p.before, a.After)) || !sameMapping(a.After, p.after) {
 				return fmt.Errorf("%s 作业或列映射已变化", p.Name)
@@ -342,6 +384,13 @@ func (r *alterRun) verifyMapping(ctx context.Context, p AlterRLPlan, want string
 	sql, err := ShowCreateRoutineLoad(ctx, r.db, r.target, p.Name)
 	if err != nil {
 		return err
+	}
+	paths, err := liveMappingPaths(sql)
+	if err != nil {
+		return err
+	}
+	if err = p.protected.check(protectedSettings(sql, paths)); err != nil {
+		return fmt.Errorf("%s：%w，保持暂停", p.Name, err)
 	}
 	parts, err := mappingParts(sql)
 	if err != nil {

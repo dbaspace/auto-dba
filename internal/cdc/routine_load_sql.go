@@ -208,10 +208,6 @@ func routineLoadExprsBeforeAfter(cols []pgCol, withSchema bool) ([]string, strin
 	return exprs, `\"$.after\", \"$.source\"`
 }
 
-func payloadJSON(sub string) string {
-	return fmt.Sprintf("get_json_string(payload,'%s')", sub)
-}
-
 func payloadEmptyCond(raw string) string {
 	return fmt.Sprintf("(%s IS NULL OR %s = '' OR lower(%s) = 'null')", raw, raw, raw)
 }
@@ -221,7 +217,11 @@ func payloadEmptyOrZeroCond(raw string) string {
 }
 
 func payloadExpr(c pgCol, sub string) string {
-	raw := payloadJSON(sub)
+	return payloadExprFrom(c, "payload", sub)
+}
+
+func payloadExprFrom(c pgCol, input, sub string) string {
+	raw := fmt.Sprintf("get_json_string(%s,'%s')", input, sub)
 	switch pgColKind(c) {
 	case "date":
 		inner := fmt.Sprintf("date_add('1970-01-01', INTERVAL %s DAY)", raw)

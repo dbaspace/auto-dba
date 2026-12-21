@@ -3851,7 +3851,20 @@ export default function CdcCreate() {
                                 <div className="muted">
                                   <code>{it.target_table}</code>
                                   {it.routine_loads?.length ? (
-                                    <> · Routine Load {it.routine_loads.map((rl: any) => <code key={rl.name}>{rl.name}</code>)}</>
+                                    it.routine_loads.map((rl: any) => (
+                                      <div key={rl.name} style={{ overflowWrap: 'anywhere' }}>
+                                        Routine Load <code>{rl.name}</code>
+                                        {rl.format?.jsonpaths?.length > 0 && (
+                                          <div>
+                                            保留 JSONPaths（原顺序）<code>{JSON.stringify(rl.format.jsonpaths)}</code>
+                                            {' · '}取值列 <code>{rl.format.input_column}</code>
+                                          </div>
+                                        )}
+                                        {rl.added_columns?.length ? (
+                                          <div>仅追加字段 <code>{rl.added_columns.join(', ')}</code>，保留原有映射</div>
+                                        ) : !rl.alter_sql ? <div>已有映射，无需更新</div> : null}
+                                      </div>
+                                    ))
                                   ) : it.routine_load_name ? (
                                     <> · Routine Load <code>{it.routine_load_name}</code></>
                                   ) : null}

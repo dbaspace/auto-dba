@@ -10,7 +10,7 @@ import (
 )
 
 // SHOW CREATE on StarRocks 3.2 returns the inner JSON quotes unescaped.
-var mappingPaths = regexp.MustCompile(`(?i)"jsonpaths"\s*=\s*"(\[[^\]]*\]|)"`)
+var mappingPaths = regexp.MustCompile(`(?is)"jsonpaths"\s*=\s*"(\[.*?\]|)"\s*(?:[,)]|$)`)
 
 var mappingStart = regexp.MustCompile("(?i)\\bCOLUMNS\\s*\\(")
 
@@ -94,10 +94,17 @@ func buildAlterMapping(db, name string, parts []string, in TaskMessageFormat, ad
 		}
 		k := strings.ToLower(col.Name)
 		if names[k] {
+			if !flat {
+				for _, part := range parts {
+					if !strings.Contains(part, "=") && strings.EqualFold(strings.Trim(part, "`"), k) {
+						return "", fmt.Errorf("新增字段 %s 与现有 JSONPaths 输入列冲突", col.Name)
+					}
+				}
+			}
 			continue
 		}
 		names[k] = true
-		c := pgCol{Name: col.Name, DataType: col.PGType, UDT: col.PGType}
+		c := pgCol{Name: col.Name, DataType: col.PGType, UDT: col.PGType, IsNullable: col.Nullable}
 		if flat {
 			inputs = append(inputs, c.Name)
 			assign = append(assign, unwrapAssignments([]pgCol{c})...)
@@ -106,7 +113,7 @@ func buildAlterMapping(db, name string, parts []string, in TaskMessageFormat, ad
 			if !raw && in.Mode == ModeBeforeAfter {
 				path = "$.after."
 			}
-			assign = append(assign, payloadExpr(c, path+c.Name))
+			assign = append(assign, payloadExprFrom(c, in.InputColumn, path+c.Name))
 		}
 	}
 	if len(inputs)+len(assign) == 0 {
@@ -169,10 +176,22 @@ func (p *AlterRLPlan) prepare(ctx context.Context, db *sql.DB, target, table str
 	if err != nil {
 		return err
 	}
+	p.protected = protectedSettings(create, p.Format.JSONPaths)
 	p.before = strings.Join(parts, ", ")
 	p.after = p.before
 	if stmt != "" {
-		next, _ := mappingParts(stmt)
+		next, err := mappingParts(stmt)
+		if err != nil {
+			return err
+		}
+		seen := mappingNames(parts)
+		for _, col := range selectedAlterColumns(cols) {
+			k := strings.ToLower(col.Name)
+			if !seen[k] {
+				p.AddedColumns = append(p.AddedColumns, col.Name)
+				seen[k] = true
+			}
+		}
 		p.after = strings.Join(next, ", ")
 		p.AlterSQL = stmt
 		if p.job.State != "PAUSED" {
@@ -206,7 +225,7 @@ func AlterSteps(plans []AlterRLPlan, alter, check string) ([]string, error) {
 	}
 	for _, p := range plans {
 		if p.ResumeSQL != "" {
-			steps = append(steps, "-- 核对作业 ID、分区位点及映射后恢复", p.ResumeSQL)
+			steps = append(steps, "-- 核对作业 ID、JSONPaths、原有映射、Topic、消费组和分区位点后恢复", p.ResumeSQL)
 		}
 	}
 	return steps, nil

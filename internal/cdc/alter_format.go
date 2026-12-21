@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"regexp"
 	"slices"
 	"strings"
 
@@ -14,9 +15,11 @@ import (
 // TaskMessageFormat keeps an absent schema distinct from an explicit without_schema.
 // A missing setting can only be resolved per table, against the live mapping.
 type TaskMessageFormat struct {
-	Mode       string `json:"debezium_mode,omitempty"`
-	SchemaMode string `json:"message_schema_mode,omitempty"`
-	Source     string `json:"source"`
+	Mode        string   `json:"debezium_mode,omitempty"`
+	SchemaMode  string   `json:"message_schema_mode,omitempty"`
+	Source      string   `json:"source"`
+	JSONPaths   []string `json:"jsonpaths,omitempty"`
+	InputColumn string   `json:"input_column,omitempty"`
 }
 
 func ResolveTaskMessageFormat(st *store.DB, extra map[string]string) TaskMessageFormat {
@@ -59,55 +62,74 @@ func resolveTaskFormat(extra map[string]string, lookup func(string) (string, err
 	return f
 }
 
-const (
-	payloadPaths  = `["$.payload"]`
-	envelopePaths = `["$.after","$.source"]`
-)
-
-func liveMappingPaths(create string) (string, error) {
+func liveMappingPaths(create string) ([]string, error) {
 	match := mappingPaths.FindStringSubmatch(create)
 	if match == nil {
 		if strings.Contains(strings.ToLower(create), `"jsonpaths"`) {
-			return "", fmt.Errorf("无法解析现有 jsonpaths")
+			return nil, fmt.Errorf("无法解析现有 jsonpaths")
 		}
-		return "", nil
+		return nil, nil
 	}
 	if match[1] == "" {
-		return "", nil
+		return nil, nil
 	}
 	var paths []string
-	if err := json.Unmarshal([]byte(strings.ReplaceAll(match[1], `\"`, `"`)), &paths); err != nil {
-		return "", fmt.Errorf("现有 jsonpaths 不是有效的路径数组")
-	}
-	if len(paths) == 0 {
-		return "", nil
-	}
-	b, _ := json.Marshal(paths)
-	return string(b), nil
-}
-
-// jsonpaths bind to input columns by position. An assignment named payload
-// does not make it a valid input for get_json_string(payload, ...).
-func mappingFormat(in AlterRLInput, paths string, parts []string) (TaskMessageFormat, error) {
-	f := TaskMessageFormat{Mode: in.Mode, SchemaMode: in.SchemaMode, Source: defaultStr(in.SchemaSource, "任务配置")}
-	var inputs []string
-	for _, part := range parts {
-		if !strings.Contains(part, "=") {
-			inputs = append(inputs, strings.ToLower(strings.Trim(strings.TrimSpace(part), "`")))
+	raw := match[1]
+	// SHOW CREATE may return either a JSON array or a SQL-escaped JSON array.
+	if strings.HasPrefix(strings.TrimSpace(strings.TrimPrefix(raw, "[")), `\"`) {
+		if err := json.Unmarshal([]byte(`"`+raw+`"`), &raw); err != nil {
+			return nil, fmt.Errorf("无法解析 jsonpaths 转义字符")
 		}
 	}
-	actual := defaultStr(paths, "空")
+	if err := json.Unmarshal([]byte(raw), &paths); err != nil {
+		return nil, fmt.Errorf("现有 jsonpaths 不是有效的路径数组")
+	}
+	return paths, nil
+}
+
+var readsPayload = regexp.MustCompile("(?i)\\bget_json_string\\s*\\(\\s*`?payload`?\\s*,")
+
+// JSONPaths 按位置对应 COLUMNS 中的输入列，赋值表达式不占位置。
+func mappingFormat(in AlterRLInput, paths []string, parts []string) (TaskMessageFormat, error) {
+	f := TaskMessageFormat{Mode: in.Mode, SchemaMode: in.SchemaMode, Source: defaultStr(in.SchemaSource, "任务配置")}
+	f.JSONPaths = paths
 	problem := func(reason string) (TaskMessageFormat, error) {
+		actual := "空"
+		if len(paths) > 0 {
+			b, _ := json.Marshal(paths)
+			actual = string(b)
+		}
 		return f, fmt.Errorf("父任务 %s（%s / %s，%s），实际 jsonpaths=%s：%s", defaultStr(in.ParentID, in.SourceDB), defaultStr(f.Mode, "未知模式"), defaultStr(f.SchemaMode, "未知格式"), f.Source, actual, reason)
 	}
+	var inputs, names []string
+	for _, part := range parts {
+		if strings.Contains(part, "=") {
+			continue
+		}
+		input := strings.TrimSpace(part)
+		name := strings.Trim(input, "`")
+		if len(paths) > 0 {
+			if !rlNameRE.MatchString(name) || (input != name && input != "`"+name+"`") {
+				return problem("输入列名无效：" + input)
+			}
+			if slices.Contains(names, strings.ToLower(name)) {
+				return problem("输入列名重复：" + input)
+			}
+		}
+		inputs = append(inputs, input)
+		names = append(names, strings.ToLower(name))
+	}
+	if len(paths) > 0 && len(inputs) != len(paths) {
+		return problem(fmt.Sprintf("路径数量 %d 与输入列数量 %d 不一致", len(paths), len(inputs)))
+	}
 	if f.SchemaMode == "" {
-		switch paths {
-		case payloadPaths:
+		switch {
+		case slices.Contains(f.JSONPaths, "$.payload"):
 			f.SchemaMode = "with_schema"
-		case envelopePaths:
+		case slices.Contains(f.JSONPaths, "$.after") && slices.Contains(f.JSONPaths, "$.source"):
 			f.SchemaMode = "without_schema"
-		case "":
-			if !slices.Contains(inputs, "__deleted") && !(slices.Contains(inputs, "__source_db") && slices.Contains(inputs, "__source_table")) {
+		case len(paths) == 0:
+			if !slices.Contains(names, "__deleted") && !(slices.Contains(names, "__source_db") && slices.Contains(names, "__source_table")) {
 				return problem("缺少消息格式和可核实的扁平映射，请核对 Connector")
 			}
 			f.SchemaMode = "without_schema"
@@ -120,40 +142,52 @@ func mappingFormat(in AlterRLInput, paths string, parts []string) (TaskMessageFo
 		return problem("不支持的消息格式")
 	}
 	if f.Mode == "" {
-		switch paths {
-		case envelopePaths:
-			f.Mode = ModeBeforeAfter
-		case "":
-			f.Mode = ModeAfterOnly
-		default:
+		if f.SchemaMode == "with_schema" {
 			return problem("仅凭 $.payload 无法区分 after_only 与 before_after，请核对 Debezium 模式")
+		}
+		if len(paths) == 0 {
+			f.Mode = ModeAfterOnly
+		} else {
+			f.Mode = ModeBeforeAfter
 		}
 	}
 	if f.Mode != ModeAfterOnly && f.Mode != ModeBeforeAfter {
 		return problem("不支持的 Debezium 模式")
 	}
-	want := ""
-	if f.SchemaMode == "with_schema" {
-		want = payloadPaths
-	} else if f.Mode == ModeBeforeAfter {
-		want = envelopePaths
-	}
-	if paths != want {
-		return problem("预期 jsonpaths=" + defaultStr(want, "空") + "，请核对消息格式和作业路径")
-	}
-	switch paths {
-	case "":
-		if len(inputs) == 0 || slices.Equal(inputs, []string{"payload"}) || slices.Equal(inputs, []string{"payload", "source_data"}) {
+	if f.SchemaMode == "without_schema" && f.Mode == ModeAfterOnly {
+		if len(paths) > 0 {
+			return problem("预期 jsonpaths=空，请核对消息格式和作业路径")
+		}
+		if len(inputs) == 0 || slices.Equal(names, []string{"payload"}) || slices.Equal(names, []string{"payload", "source_data"}) {
 			return problem("无法确认扁平输入列，请核对 COLUMNS")
 		}
-	case payloadPaths:
-		if len(inputs) != 1 || inputs[0] != "payload" {
-			return problem("预期输入列为 payload，请核对 COLUMNS")
+		return f, nil
+	}
+	root := "$.payload"
+	if f.SchemaMode == "without_schema" {
+		root = "$.after"
+	}
+	for i, path := range f.JSONPaths {
+		if path == root {
+			if f.InputColumn != "" {
+				return problem("存在多个完整 " + root + "，无法唯一定位输入列")
+			}
+			f.InputColumn = inputs[i]
+			continue
 		}
-	case envelopePaths:
-		if !slices.Equal(inputs, []string{"payload", "source_data"}) {
-			return problem("预期输入列依次为 payload、source_data，请核对 COLUMNS")
+		if strings.HasPrefix(path, root+".") || strings.HasPrefix(path, root+"[") {
+			continue
 		}
+		if root == "$.after" && (path == "$.source" || strings.HasPrefix(path, "$.source.") || path == "$.before" || strings.HasPrefix(path, "$.before.")) {
+			continue
+		}
+		return problem("路径 " + path + " 与消息格式不一致，请核对作业路径")
+	}
+	if f.InputColumn == "" {
+		return problem("缺少完整 " + root + "，无法安全追加字段")
+	}
+	if !strings.EqualFold(strings.Trim(f.InputColumn, "`"), "payload") && readsPayload.MatchString(strings.Join(parts, ", ")) {
+		return problem("现有表达式预期输入列为 payload，请核对路径与输入列是否依次对应")
 	}
 	return f, nil
 }
