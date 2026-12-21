@@ -23,7 +23,7 @@ import ResponsiveTable from '../../components/ResponsiveTable'
 import type { ColumnsType } from 'antd/es/table'
 import dayjs, { Dayjs } from 'dayjs'
 import api from '../../api/request'
-import { canPrepare, compareLines, summarize, type Release } from './ddlRelease'
+import { canPrepare, type Release } from './ddlRelease'
 import { dbLabel } from '../../utils/db'
 import { domainMatchesKeyword } from '../../utils/keywordMatch'
 import SourceOptionList from './SourceOptionList'
@@ -296,14 +296,7 @@ export default function DdlOrder() {
   const source = params.get('source') || ''
   const targetInstance = params.get('instance') || ''
   const targetDB = params.get('db') || ''
-  const continuing = params.get('continue') || ''
-  const [choice, setChoice] = useState<Release>()
-  const [candidates,setCandidates] = useState<Release[]>([])
-  const [changeName,setChangeName] = useState('')
-  const [planned,setPlanned] = useState<string[]>([])
-  const [remaining,setRemaining]=useState('')
   const [serviceFilter,filterService]=useState<string>()
-  const [reason,setReason] = useState('')
   const [origin, setOrigin] = useState<Release>()
   const [sourceError, setSourceError] = useState('')
   const [confirmedSQL, confirmSQL] = useState('')
@@ -484,7 +477,6 @@ export default function DdlOrder() {
   }
 
   function onEnvOrTypeChange(patch: Partial<FormState>) {
-    setChangeName('')
     setBizServiceIds([])
     patchForm({
       ...patch,
@@ -804,7 +796,7 @@ export default function DdlOrder() {
   }
 
   const { restoreDraft, saveNow: saveDraft, clearOnSubmitSuccess, schedulePersist } = useWorkOrderDraft({
-    type: source || continuing ? 'ddl-' + location.search : 'ddl',
+    type: source ? 'ddl-' + location.search : 'ddl',
     label: source ? '生产 DDL · ' + targetDB : 'DDL工单',
     path: '/ops/ddl' + location.search,
     getValues: () => source && !origin ? null : ({ ...formRef.current }),
@@ -831,7 +823,7 @@ export default function DdlOrder() {
       const f = formRef.current
       if (!f.data_source_ids.length || !f.db_name) {
         setServiceView(null)
-        if(!source&&!continuing)setBizServiceIds([])
+        if(!source)setBizServiceIds([])
         return
       }
       const picked = (
@@ -873,41 +865,12 @@ export default function DdlOrder() {
     form.shard_table, form.shard_table_prefix, selectedDomainSources,
   ])
 
-  useEffect(()=>{
-    if(source || continuing) return
-    setChoice(undefined)
-    setChangeName('');setNewGroup(false)
-    setCandidates([])
-    const instance=selectedDomainSources[0]?.instance_id
-    if(!instance || !form.db_name || !['prod','test'].includes(form.env))return
-    const controller=new AbortController()
-    api.get('/tickets/ddl-release-check',{silent:true,signal:controller.signal,params:{
-      candidate:form.env,instance,db:form.db_name,
-    }}).then(({data})=>{if(!controller.signal.aborted)setCandidates(data.data||[])}).catch(()=>{})
-    return ()=>controller.abort()
-  },[form.env,form.db_name,form.data_source_ids,source,continuing])
-
-  const recommendedChanges=useMemo(()=>{
-    const object=summarize(form.sql_content||'').object
-    return candidates.map(r=>{
-      const sameObject=object!=='—'&&summarize(r.sql_snippet).object===object
-      const sameService=r.change_services&&bizServiceIds.some(id=>splitServiceIds(r.change_services!).includes(id))
-      return {value:r.change?.id,label:(sameObject?'同一对象 · ':'')+r.change?.name+' · '+r.change?.id,score:(sameObject?2:0)+(sameService?1:0)}
-    }).sort((a,b)=>b.score-a.score)
-  },[candidates,form.sql_content,bizServiceIds])
-  const [newGroup,setNewGroup]=useState(false)
-  const primaryMatch=pickPrimary()
-  const matching=!source&&!continuing&&!choice&&!changeName.trim()&&!!primaryMatch.database_id&&selectedDomainSources.length===1&&!form.shard_db&&!form.shard_table&&['test','prod'].includes(form.env)&&!!form.sql_content.trim()
-  const match=useDdlMatch(matching?{
-    ...primaryMatch,sql_content:form.sql_content.trim(),need_rollback:'{}',
+  const match=useDdlMatch(form.env==='prod', {
+    ...pickPrimary(), need_rollback:JSON.stringify({data_source_ids:selectedDomainSources.map(d=>d.instance_id),shard_db:form.shard_db,shard_db_prefix:(form.shard_db_prefix||'').trim(),shard_table:form.shard_table,shard_table_prefix:(form.shard_table_prefix||'').trim(),data_sources:selectedDomainSources.map(d=>({instance_id:d.instance_id,domain:d.domain}))}),
     biz_service_id:serviceView?.required?(serviceView.locked?serviceView.service_id||joinServiceIds(bizServiceIds):joinServiceIds(bizServiceIds)):'',
-  }:undefined,form.sql_content.trim())
+  },form.sql_content,source,sql=>patchForm({sql_content:sql}),prefix=>{antdForm.setFieldsValue({shard_table_prefix:prefix});patchForm({shard_table:true,shard_table_prefix:prefix})})
   async function submit() {
-    if(match.invalid){message.warning('请填写关联依据或取消关联');return}
-    if(continuing && form.env!=='test'){message.warning('继续变更仅支持测试环境');return}
-    if(continuing&&!choice){message.warning('请重新打开变更组');return}
-    if(origin?.change && (!planned.length||!planned.includes(origin.databases?.find(db=>db.instance_id===targetInstance && db.db_name===targetDB)?.registered_id||''))){message.warning('请将当前生产库纳入发布范围');return}
-    if(origin?.change && !reason.trim()){message.warning('请填写发布依据');return}
+    if(match.invalid){message.warning('请选择可覆盖生产 SQL 的测试工单');return}
     try {
       await antdForm.validateFields()
     } catch {
@@ -975,28 +938,22 @@ export default function DdlOrder() {
       shard_table_prefix: String(f.shard_table_prefix || '').trim(),
       is_debug: f.is_debug,
     }
+    if (!(await match.confirm())) return
     setSubmitting(true)
     try {
       const { data } = await api.post(
         '/tickets',
         {
           type: 'ddl',
-          release_source: source || undefined,
-          ddl_match: matching ? match.decision : undefined,
-          change_id: (origin||choice)?.change?.id,
-          change_revision: (origin||choice)?.change?.revision,
-          change_name: !choice && form.env==='test' ? changeName.trim() || undefined : undefined,
-          change_targets: origin?.change ? planned : undefined,
-          change_reason: origin?.change ? reason : undefined,
-          change_remaining: origin?.change ? remaining : undefined,
-          release_changed: source ? confirmedSQL === sql : undefined,
+          test_ticket_ids: f.env==='prod'?match.ids:undefined,
+          ddl_confirmation:f.env==='prod'?match.confirmation:undefined,
           db_type: f.instance_type,
           instance_id: rec.instance_id,
           database_id: rec.database_id,
           db_name: rec.db_name,
           domain: rec.domain,
           sql_content: sql,
-          description: origin?.change ? [f.description,origin.change.id,reason,remaining?'剩余待发布 '+remaining:''].join('\n') : f.description,
+          description: f.description,
           assigned_to: flowStages.length ? stageAssignees[0] || '' : f.assigned_to,
           approval_assignees: flowStages.length ? stageAssignees : undefined,
           scheduled_at: f.scheduled_at || '',
@@ -1062,24 +1019,8 @@ export default function DdlOrder() {
 
   useEffect(() => {
     ;(async () => {
-      if (!source && !continuing) restoreDraft()
+      if (!source) restoreDraft()
       const domains = (await loadMeta()) || []
-      if (continuing && !source) {
-        const {data}=await api.get('/tickets/ddl-release-check',{params:{source:continuing}})
-        const r:Release=data.data?.[0]
-        if(!r?.can_create || !r.change)throw Error()
-        setChoice(r)
-        setBizServiceIds(splitServiceIds(r.change_services||''))
-        const sources=sourcesFromAccessDomains(filterAccessDomainsByGroup(domains,{
-          groupCode:'test',groups:envGroupsRef.current,dbType:r.engine,
-        })).filter(s=>s.instance_id===r.change_instance)
-        if(!restoreDraft()){
-          const next={...emptyForm(),env:'test',instance_type:r.engine,db_name:r.test_db,description:r.change.name,
-            shard_db:!!r.prefix,shard_db_prefix:r.prefix||'',data_source_ids:sources.length===1?[sources[0].key]:[]}
-          formRef.current=next
-          setForm(next)
-        }
-      }
       if (source) {
         const { data } = await api.get('/tickets/ddl-release-check', { silent: true,params:{source} })
         const row: Release | undefined = data.data?.find((r: Release) => r.test_ticket_id === source)
@@ -1089,8 +1030,6 @@ export default function DdlOrder() {
           return
         }
         setOrigin(row)
-        setRemaining(row.change?.remaining||'')
-        setPlanned(row.change?.targets || (db.registered_id ? [db.registered_id] : []))
         setBizServiceIds(splitServiceIds(row.change_services||''))
         if (!restoreDraft()) {
           const sources = sourcesFromAccessDomains(filterAccessDomainsByGroup(domains, {
@@ -1293,7 +1232,7 @@ export default function DdlOrder() {
               />
             </Form.Item>
 
-            {!!relatedServices.length && !source && !continuing && <Form.Item label="按服务筛选库">
+            {!!relatedServices.length && !source && <Form.Item label="按服务筛选库">
               <Select allowClear showSearch optionFilterProp="label" placeholder="全部可见库" options={relatedServices}
                 value={serviceFilter} onChange={v=>{filterService(v);setBizServiceIds(v?[v]:[]);void onDatabaseChange('')}}/>
             </Form.Item>}
@@ -1312,30 +1251,7 @@ export default function DdlOrder() {
               />
             </Form.Item>
 
-            {form.env==='test' && form.db_name && <Form.Item label="变更组（可选）">
-              <Select allowClear disabled={!!continuing} placeholder="独立提交或选择已有变更组" value={choice?.change?.id}
-                options={continuing&&choice?[{value:choice.change?.id,label:choice.change?.name,score:0}]:recommendedChanges}
-                onChange={id=>{const r=candidates.find(r=>r.change?.id===id);setChoice(r);setChangeName('');setNewGroup(false);if(r)setBizServiceIds(splitServiceIds(r.change_services||''))}}/>
-              {!choice && <Button type="link" onClick={()=>{setNewGroup(!newGroup);setChangeName('')}}>{newGroup?'取消新建':'+ 新建变更组'}</Button>}
-              {!choice && newGroup && <Input value={changeName} onChange={e=>setChangeName(e.target.value)} placeholder="用于多次测试、合并发布"/>}
-            </Form.Item>}
-            {match.panel && <Form.Item label="相关测试工单">{match.panel}</Form.Item>}
-            {form.env==='prod' && !source && !!candidates.length && <Form.Item label="可关联的测试变更">
-              {candidates.map(r=><Button type="link" key={r.test_ticket_id} onClick={()=>navigate('/ops/ddl?'+new URLSearchParams({
-                source:r.test_ticket_id,instance:selectedDomainSources[0].instance_id,db:form.db_name,
-              }))}>从 {r.change?.name} 创建生产工单</Button>)}
-            </Form.Item>}
-            {origin?.change && <Form.Item label={'发布范围 · '+origin.change.name} required extra="范围用于统计，当前工单仅执行所选单库。其他库需逐库提交。">
-              <Select mode="multiple" disabled={!!origin.change.targets?.length} value={planned} onChange={setPlanned}
-                options={origin.databases?.filter(d=>d.registered_id).map(d=>({value:d.registered_id,label:[d.env,d.instance_name,d.db_name].join(' / ')}))}/>
-              <Input.TextArea value={reason} onChange={e=>setReason(e.target.value)} placeholder="填写测试结果及 SQL 整理依据"/>
-              {!origin.change.targets?.length && <Input.TextArea value={remaining} onChange={e=>setRemaining(e.target.value)} placeholder="若仅发布部分 SQL，填写剩余工单号、语句和待发布内容"/>}
-              <details><summary>查看测试 SQL（{origin.test_tickets.length} 张工单）</summary>
-                <pre style={{whiteSpace:'pre-wrap',overflowWrap:'anywhere'}}>{origin.sql_snippet}</pre></details>
-              {form.sql_content.trim()!==origin.sql_snippet && <details><summary>查看 SQL 差异（− 测试，+ 生产）</summary>
-                <pre style={{whiteSpace:'pre-wrap',overflowWrap:'anywhere'}}>{compareLines(origin.sql_snippet,form.sql_content.trim())}</pre>
-                <Alert type="warning" message="请核对字段、约束、索引及数据转换风险。文本对比不能证明最终结构一致。"/></details>}
-            </Form.Item>}
+            {form.env==='prod' && <Form.Item required label="关联测试工单">{match.panel}</Form.Item>}
             {serviceView?.required && (
               <Form.Item label="服务" required extra={serviceView.message || '只列出已授权给该库所属租户、并且在用的服务'}>
                 <ServicePick
@@ -1518,7 +1434,7 @@ export default function DdlOrder() {
                     <Button
                       type="primary"
                       loading={submitting}
-                      disabled={ticketFreeze.enabled || !submitAllowed || !!source && (!origin || !!sourceError)}
+                      disabled={ticketFreeze.enabled || match.invalid || !submitAllowed || !!source && (!origin || !!sourceError)}
                       onClick={submit}
                     >
                       提交

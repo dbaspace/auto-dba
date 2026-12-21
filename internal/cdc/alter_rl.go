@@ -17,6 +17,7 @@ type AlterRLInput struct {
 	Brokers      string
 	Mode         string
 	SchemaMode   string
+	SchemaSource string
 	Conc         int
 	SourceTables []string
 	// BoundName 平台为该目标表绑定的作业名，优先于规则名。
@@ -25,18 +26,19 @@ type AlterRLInput struct {
 
 // AlterRLPlan 解析后的一个 Routine Load。多个分库解析到同一个名字时合并为一个，topic 取并集。
 type AlterRLPlan struct {
-	Name      string   `json:"name"`
-	ParentID  string   `json:"parent_id"`
-	ParentIDs []string `json:"parent_ids,omitempty"`
-	SourceDB  string   `json:"source_db"`
-	SourceDBs []string `json:"source_dbs,omitempty"`
-	Topics    []string `json:"topics,omitempty"`
+	Name      string            `json:"name"`
+	ParentID  string            `json:"parent_id"`
+	ParentIDs []string          `json:"parent_ids,omitempty"`
+	SourceDB  string            `json:"source_db"`
+	SourceDBs []string          `json:"source_dbs,omitempty"`
+	Topics    []string          `json:"topics,omitempty"`
 	Found     bool              `json:"found"`
 	PauseSQL  string            `json:"pause_sql"`
 	StopSQL   string            `json:"stop_sql"`
 	CreateSQL string            `json:"create_sql"`
 	AlterSQL  string            `json:"alter_sql,omitempty"`
 	ResumeSQL string            `json:"resume_sql,omitempty"`
+	Format    TaskMessageFormat `json:"format,omitempty"`
 	Problem   string            `json:"problem,omitempty"`
 	job       TargetRoutineLoad `json:"-"`
 	before    string
@@ -77,7 +79,7 @@ func PlanAlterRoutineLoads(ctx context.Context, db *sql.DB, targetDB, table stri
 	var plans []AlterRLPlan
 	var warns []string
 	byName := map[string]int{}
-	firstIn := map[string]AlterRLInput{}
+	membersByName := map[string][]AlterRLInput{}
 	var jobs []TargetRoutineLoad
 	var listErr error
 	if db != nil {
@@ -118,13 +120,14 @@ func PlanAlterRoutineLoads(ctx context.Context, db *sql.DB, targetDB, table stri
 			p := &plans[i]
 			p.ParentIDs = append(p.ParentIDs, in.ParentID)
 			p.SourceDBs = append(p.SourceDBs, in.SourceDB)
+			membersByName[key] = append(membersByName[key], in)
 			if topic != "" && !containsFold(p.Topics, topic) {
 				p.Topics = append(p.Topics, topic)
 			}
 			continue
 		}
 		byName[key] = len(plans)
-		firstIn[key] = in
+		membersByName[key] = append(membersByName[key], in)
 		p := AlterRLPlan{
 			Name: name, ParentID: in.ParentID, ParentIDs: []string{in.ParentID},
 			SourceDB: in.SourceDB, SourceDBs: []string{in.SourceDB}, Found: found,
@@ -137,7 +140,7 @@ func PlanAlterRoutineLoads(ctx context.Context, db *sql.DB, targetDB, table stri
 	}
 	for i := range plans {
 		p := &plans[i]
-		in := firstIn[strings.ToLower(p.Name)]
+		members := membersByName[strings.ToLower(p.Name)]
 		if len(p.ParentIDs) > 1 {
 			warns = append(warns, fmt.Sprintf("%s 被 %d 个分库共用，原地更新时合并消费 %d 个 topic", p.Name, len(p.ParentIDs), len(p.Topics)))
 		}
@@ -145,7 +148,7 @@ func PlanAlterRoutineLoads(ctx context.Context, db *sql.DB, targetDB, table stri
 			p.Problem = "未核实目标端作业"
 			continue
 		}
-		if err := p.prepare(ctx, db, targetDB, table, jobs, in, addCols); err != nil {
+		if err := p.prepare(ctx, db, targetDB, table, jobs, members, addCols); err != nil {
 			p.Problem = err.Error()
 		}
 	}
