@@ -1,3 +1,4 @@
+import { grantResourceName, type GrantLabels } from './grantLabels'
 import React, { useEffect, useMemo, useRef, useState } from 'react'
 import {
   AutoComplete,
@@ -79,10 +80,10 @@ type Member = {
   status: string
 }
 
-type GrantResourceOpt = { id: string; label: string }
-
+type GrantResourceOpt = { id: string; label: string; disabled?: boolean }
 const GRANT_TYPES = [
   { value: 'instance', label: '实例' },
+  { value: 'biz_service', label: '业务服务' },
   { value: 'database', label: '已登记库' },
   { value: 'domain', label: '域名' },
   { value: 'sr_cluster', label: 'SR集群' },
@@ -109,7 +110,9 @@ export default function Tenants() {
   const [grants, setGrants] = useState<any[]>([])
   const [audits, setAudits] = useState<any[]>([])
   const [grantResources, setGrantResources] = useState<GrantResourceOpt[]>([])
-  const [grantLabelMap, setGrantLabelMap] = useState<Record<string, string>>({})
+  const [grantLabelMap, setGrantLabelMap] = useState<GrantLabels>({})
+  const grantSession = useRef(0)
+  const resourceRequest = useRef(0)
   const [grantResLoading, setGrantResLoading] = useState(false)
   const [grantResSearch, setGrantResSearch] = useState('')
   const [grantListQ, setGrantListQ] = useState('')
@@ -128,6 +131,7 @@ export default function Tenants() {
   const [form] = Form.useForm()
   const [memberForm] = Form.useForm()
   const memberOptsLoaded = useRef(false)
+  const isService = Form.useWatch('resource_type', grantForm) === 'biz_service'
   const grantTargetMode = Form.useWatch('grant_target_mode', grantForm)
   const grantSelectedIds = Form.useWatch('resource_ids', grantForm) as string[] | undefined
 
@@ -176,7 +180,7 @@ export default function Tenants() {
     if (!kw) return grants
     return grants.filter((row) => {
       const typeLabel = (GRANT_TYPES.find((t) => t.value === row.resource_type)?.label || row.resource_type || '').toLowerCase()
-      const resource = (grantLabelMap[row.resource_id] || row.resource_id || '').toLowerCase()
+      const resource = grantResourceName(grantLabelMap, row.resource_type, row.resource_id).toLowerCase()
       let target = ''
       if (row.to_user_id) {
         target = userLabelById[row.to_user_id] || row.to_user_id
@@ -302,47 +306,39 @@ export default function Tenants() {
     load()
   }
 
-  async function loadGrantResources(tenantId: string, type: string) {
-    if (!tenantId || !type) {
+  async function loadGrantResources(tenantId: string, type: string, background = false) {
+    const session = grantSession.current
+    if (!background) {
+      resourceRequest.current++
       setGrantResources([])
-      return
+      setGrantResLoading(true)
     }
-    setGrantResLoading(true)
+    const request = resourceRequest.current
     try {
-      const { data } = await api.get(`/tenants/${tenantId}/grant-resources`, { params: { type } })
+      const { data } = await api.get(`/tenants/${tenantId}/grant-resources`, { params: { type }, silent: true })
+      if (session !== grantSession.current) return
       const opts: GrantResourceOpt[] = data.data || []
-      setGrantResources(opts)
-      setGrantLabelMap((prev) => {
-        const next = { ...prev }
-        for (const r of opts) next[r.id] = r.label
-        return next
-      })
+      const labels = new Map(opts.map(r => [r.id, r.label]))
+      setGrantLabelMap(prev => ({ ...prev, [type]: labels }))
+      if (!background && request === resourceRequest.current) setGrantResources(opts.filter(r => !r.disabled))
     } catch (e: any) {
-      setGrantResources([])
-      message.error(e?.response?.data?.message || '加载可授权资源失败')
+      if (session !== grantSession.current) return
+      setGrantLabelMap(prev => ({ ...prev, [type]: prev[type] ?? null }))
+      if (!background && request === resourceRequest.current) message.error(e?.response?.data?.message || '加载可授权资源失败')
     } finally {
-      setGrantResLoading(false)
+      if (!background && session === grantSession.current && request === resourceRequest.current) setGrantResLoading(false)
     }
   }
 
-  async function warmGrantLabels(tenantId: string, rows: { resource_type?: string }[]) {
-    const types = [...new Set(rows.map((g) => g.resource_type).filter(Boolean))] as string[]
-    for (const typ of types) {
-      try {
-        const { data } = await api.get(`/tenants/${tenantId}/grant-resources`, { params: { type: typ } })
-        const opts: GrantResourceOpt[] = data.data || []
-        setGrantLabelMap((prev) => {
-          const next = { ...prev }
-          for (const r of opts) next[r.id] = r.label
-          return next
-        })
-      } catch {
-        /* ignore */
-      }
-    }
+  async function warmGrantLabels(tenantId: string, rows: { resource_type: string }[], loaded: string) {
+    const types = GRANT_TYPES.filter(t => t.value !== loaded && rows.some(row => row.resource_type === t.value))
+    await Promise.all(types.map(t => loadGrantResources(tenantId, t.value, true)))
   }
 
   async function openGrants(t: Tenant) {
+    const session = ++grantSession.current
+    setGrants([])
+    setGrantResources([])
     setCurrent(t)
     setGrantOpen(true)
     setGrantLabelMap({})
@@ -357,18 +353,20 @@ export default function Tenants() {
       to_user_id: undefined,
       permission: 'read',
     })
+    void loadGrantResources(t.id, 'instance')
     const [, grantsRes] = await Promise.all([
       ensureUsersAndRoles(),
       api.get(`/tenants/${t.id}/grants`),
     ])
+    if (session !== grantSession.current) return
     const rows = grantsRes.data.data || []
     setGrants(rows)
-    await loadGrantResources(t.id, 'instance')
-    await warmGrantLabels(t.id, rows)
+    await warmGrantLabels(t.id, rows, 'instance')
   }
 
   async function saveGrant() {
     if (!current) return
+    const session = grantSession.current
     const v = await grantForm.validateFields()
     const ids = (Array.isArray(v.resource_ids) ? v.resource_ids : []).map((x: string) => String(x || '').trim()).filter(Boolean)
     if (!ids.length) {
@@ -389,6 +387,7 @@ export default function Tenants() {
     }
     try {
       const { data } = await api.post(`/tenants/${current.id}/grants/batch`, payload)
+      if (session !== grantSession.current) return
       const created = Number(data.created || 0)
       const skipped = Number(data.skipped || 0)
       const failed = Array.isArray(data.failed) ? data.failed : []
@@ -412,9 +411,9 @@ export default function Tenants() {
         permission: 'read',
       })
       const listRes = await api.get(`/tenants/${current.id}/grants`)
+      if (session !== grantSession.current) return
       setGrants(listRes.data.data || [])
-      await loadGrantResources(current.id, typ)
-      await warmGrantLabels(current.id, listRes.data.data || [])
+      await warmGrantLabels(current.id, listRes.data.data || [], typ)
     } catch (e: any) {
       message.error(e?.response?.data?.message || '批量授权失败')
     }
@@ -422,6 +421,7 @@ export default function Tenants() {
 
   async function revokeSelectedGrants() {
     if (!current || !grantSelectedKeys.length) return
+    const session = grantSession.current
     const ids = grantSelectedKeys.map(String)
     Modal.confirm({
       title: '撤销授权',
@@ -439,7 +439,7 @@ export default function Tenants() {
         }
         setGrantSelectedKeys([])
         const listRes = await api.get(`/tenants/${current.id}/grants`)
-        setGrants(listRes.data.data || [])
+        if (session === grantSession.current) setGrants(listRes.data.data || [])
       },
     })
   }
@@ -902,6 +902,7 @@ export default function Tenants() {
         title={`跨租户授权 · ${current?.name || ''}`}
         open={grantOpen}
         onCancel={() => {
+          grantSession.current++
           setGrantOpen(false)
           setGrantResources([])
           setGrantLabelMap({})
@@ -915,7 +916,7 @@ export default function Tenants() {
         destroyOnClose
       >
         <p style={{ marginBottom: 12, color: '#6b7280', fontSize: 13 }}>
-          从「{current?.name || '资源方租户'}」选出资源，授权给目标租户或指定用户只读使用（授权仅控制可见与使用，不授予工单审批权；审批人须为资源所属租户成员）。若用户所属租户已有该资源授权，再授权给该用户会自动跳过。下方表格为已创建的授权记录。
+          从「{current?.name || '资源方租户'}」选出资源，授权给目标租户或指定用户只读使用（授权仅控制可见与使用，不授予工单审批权；审批人须为资源所属租户成员）。若用户所属租户已有该资源授权，再授权给该用户会自动跳过。业务服务仅支持授权给租户。下方表格为已创建的授权记录。
         </p>
         <Form
           form={grantForm}
@@ -935,7 +936,7 @@ export default function Tenants() {
               style={{ width: 120 }}
               options={[
                 { value: 'tenant', label: '目标租户' },
-                { value: 'user', label: '指定用户' },
+                { value: 'user', label: '指定用户', disabled: isService },
               ]}
               onChange={(mode) => {
                 grantForm.setFieldsValue({
@@ -952,7 +953,10 @@ export default function Tenants() {
               style={{ width: 120 }}
               options={GRANT_TYPES}
               onChange={(typ) => {
-                grantForm.setFieldsValue({ resource_ids: [] })
+                grantForm.setFieldsValue({
+                  resource_ids: [],
+                  ...(typ === 'biz_service' ? { grant_target_mode: 'tenant', to_user_id: undefined, permission: 'read' } : {}),
+                })
                 setGrantResSearch('')
                 if (current) void loadGrantResources(current.id, typ)
               }}
@@ -1064,7 +1068,7 @@ export default function Tenants() {
           <Button type="primary" htmlType="submit">
             授权
           </Button>
-          <Button type="button" danger disabled={!grantSelectedKeys.length} onClick={() => void revokeSelectedGrants()}>
+          <Button htmlType="button" danger disabled={!grantSelectedKeys.length} onClick={() => void revokeSelectedGrants()}>
             {grantSelectedKeys.length ? `撤销（${grantSelectedKeys.length}）` : '撤销'}
           </Button>
         </Form>
@@ -1108,7 +1112,7 @@ export default function Tenants() {
               title: '资源',
               dataIndex: 'resource_id',
               ellipsis: true,
-              render: (id: string) => grantLabelMap[id] || id,
+              render: (id: string, row) => grantResourceName(grantLabelMap, row.resource_type, id),
             },
             {
               title: '授权对象',

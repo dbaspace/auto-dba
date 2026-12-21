@@ -349,9 +349,6 @@ func insertBizRuntime(d *DB, tx *sql.Tx, rt *BizServiceRuntime, now string) erro
 
 func (d *DB) DeleteBizService(id, tenantID string) error {
 	return d.withTx(func(tx *sql.Tx) error {
-		if _, err := d.txExec(tx, `DELETE FROM tbl_tenant_grants WHERE resource_type=? AND resource_id=?`, ResourceTypeBizService, id); err != nil {
-			return err
-		}
 		if _, err := d.txExec(tx, `DELETE FROM tbl_biz_service_runtimes WHERE service_id=? AND tenant_id=?`, id, tenantID); err != nil {
 			return err
 		}
@@ -363,7 +360,11 @@ func (d *DB) DeleteBizService(id, tenantID string) error {
 		if n == 0 {
 			return sql.ErrNoRows
 		}
-		return nil
+		// Preserve the owner’s history, but invalidate every live grant atomically.
+		now := time.Now().UTC().Format(time.RFC3339)
+		_, err = d.txExec(tx, `UPDATE tbl_tenant_grants SET expires_at=? WHERE resource_type=? AND resource_id=?
+ AND (expires_at IS NULL OR expires_at='' OR expires_at>?)`, now, ResourceTypeBizService, id, now)
+		return err
 	})
 }
 

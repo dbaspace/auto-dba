@@ -826,6 +826,10 @@ func (d *DB) CreateTenantGrant(g *TenantGrant) error {
 	if g.ToTenantID == "" && g.ToUserID == "" {
 		return errors.New("to_tenant_id 或 to_user_id 至少其一")
 	}
+	if g.ResourceType == ResourceTypeBizService {
+		_, err := d.CreateBizServiceGrant(g)
+		return err
+	}
 	if g.Permission != "write" {
 		g.Permission = "read"
 	}
@@ -1246,4 +1250,43 @@ func (d *DB) PickLoginTenant(userID, preferredTenantID string) (*Tenant, []Tenan
 		}
 	}
 	return nil, list, nil
+}
+
+// CreateBizServiceGrant serializes grants for one service across both UI entry points.
+// The returned flag distinguishes a new grant from an existing active grant.
+func (d *DB) CreateBizServiceGrant(g *TenantGrant) (bool, error) {
+	if g == nil || g.ResourceType != ResourceTypeBizService || g.FromTenantID == "" || g.ToTenantID == "" || g.ToUserID != "" || g.FromTenantID == g.ToTenantID || (g.Permission != "" && g.Permission != "read") {
+		return false, errors.New("业务服务仅支持向其他租户授予只读权限")
+	}
+	g.Permission = "read"
+	created := false
+	err := d.withTx(func(tx *sql.Tx) error {
+		var id string
+		err := tx.QueryRow(d.rewrite(`SELECT id FROM tbl_biz_services WHERE id=? AND tenant_id=? AND status=? FOR UPDATE`), g.ResourceID, g.FromTenantID, BizServiceActive).Scan(&id)
+		if errors.Is(err, sql.ErrNoRows) {
+			return errors.New("服务不属于资源方租户或已失效")
+		}
+		if err != nil {
+			return err
+		}
+		err = tx.QueryRow(d.rewrite(`SELECT id FROM tbl_tenants WHERE id=? AND status=? FOR SHARE`), g.ToTenantID, TenantStatusActive).Scan(&id)
+		if errors.Is(err, sql.ErrNoRows) {
+			return errors.New("目标租户不存在或已停用")
+		}
+		if err != nil {
+			return err
+		}
+		now := time.Now().UTC().Format(time.RFC3339)
+		err = tx.QueryRow(d.rewrite(`SELECT id,created_at,COALESCE(created_by,''),COALESCE(expires_at,''),permission FROM tbl_tenant_grants
+ WHERE resource_type=? AND resource_id=? AND from_tenant_id=? AND to_tenant_id=? AND COALESCE(to_user_id,'')=''
+ AND (expires_at IS NULL OR expires_at='' OR expires_at>?) LIMIT 1`), g.ResourceType, g.ResourceID, g.FromTenantID, g.ToTenantID, now).Scan(&g.ID, &g.CreatedAt, &g.CreatedBy, &g.ExpiresAt, &g.Permission)
+		if !errors.Is(err, sql.ErrNoRows) {
+			return err
+		}
+		g.ID, g.CreatedAt = uuid.NewString(), now
+		_, err = d.txExec(tx, `INSERT INTO tbl_tenant_grants(id,from_tenant_id,to_tenant_id,resource_type,resource_id,permission,created_by,created_at,expires_at) VALUES(?,?,?,?,?,?,?,?,?)`, g.ID, g.FromTenantID, g.ToTenantID, g.ResourceType, g.ResourceID, g.Permission, g.CreatedBy, now, nullIfEmpty(g.ExpiresAt))
+		created = err == nil
+		return err
+	})
+	return created && err == nil, err
 }

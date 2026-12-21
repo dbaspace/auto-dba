@@ -295,7 +295,7 @@ func (h *TenantHandler) ListGrants(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{"data": list})
 }
 
-// ListGrantResources GET /tenants/:id/grant-resources?type=instance|database|domain|sr_cluster|db_deploy_cluster
+// ListGrantResources GET /tenants/:id/grant-resources?type=instance|database|domain|sr_cluster|db_deploy_cluster|connector|biz_service
 func (h *TenantHandler) ListGrantResources(c *gin.Context) {
 	typ := strings.TrimSpace(c.Query("type"))
 	if typ == "" {
@@ -321,6 +321,20 @@ func (h *TenantHandler) CreateGrant(c *gin.Context) {
 	}
 	g.FromTenantID = c.Param("id")
 	g.CreatedBy = middleware.Username(c)
+	if strings.TrimSpace(g.ResourceType) == store.ResourceTypeBizService {
+		g.ResourceType = store.ResourceTypeBizService
+		g.ResourceID = strings.TrimSpace(g.ResourceID)
+		added, err := h.Store.CreateBizServiceGrant(&g)
+		if err != nil {
+			c.JSON(400, gin.H{"message": err.Error()})
+			return
+		}
+		if added {
+			_ = h.Store.AppendTenantAudit(g.FromTenantID, middleware.UserID(c), "grant.create", g.ResourceType+":"+g.ResourceID)
+		}
+		c.JSON(200, gin.H{"data": g, "skipped": !added})
+		return
+	}
 	existed, _ := h.Store.FindActiveTenantGrant(g.ToTenantID, g.ToUserID, g.ResourceType, g.ResourceID)
 	if err := h.Store.CreateTenantGrant(&g); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"message": err.Error()})
@@ -386,6 +400,10 @@ func (h *TenantHandler) CreateGrantBatch(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"message": "to_tenant_id 与 to_user_id 须恰好其一"})
 		return
 	}
+	if typ == store.ResourceTypeBizService && (hasUser || (strings.TrimSpace(req.Permission) != "" && !strings.EqualFold(strings.TrimSpace(req.Permission), "read"))) {
+		c.JSON(400, gin.H{"message": "业务服务仅支持向其他租户授予只读权限"})
+		return
+	}
 	if hasTenant && fromID == toTenantID {
 		c.JSON(http.StatusBadRequest, gin.H{"message": "目标租户不能与资源方相同"})
 		return
@@ -422,7 +440,20 @@ func (h *TenantHandler) CreateGrantBatch(c *gin.Context) {
 	for _, rid := range ids {
 		var covered bool
 		var err error
-		if hasTenant {
+		g := store.TenantGrant{
+			FromTenantID: fromID,
+			ToTenantID:   toTenantID,
+			ToUserID:     toUserID,
+			ResourceType: typ,
+			ResourceID:   rid,
+			Permission:   perm,
+			CreatedBy:    createdBy,
+		}
+		if typ == store.ResourceTypeBizService {
+			var added bool
+			added, err = h.Store.CreateBizServiceGrant(&g)
+			covered = !added
+		} else if hasTenant {
 			var existing *store.TenantGrant
 			existing, err = h.Store.FindActiveTenantGrant(toTenantID, "", typ, rid)
 			covered = existing != nil
@@ -434,25 +465,15 @@ func (h *TenantHandler) CreateGrantBatch(c *gin.Context) {
 				covered, err = h.userCoveredByTenantGrant(toUserID, typ, rid)
 			}
 		}
+		if typ != store.ResourceTypeBizService && err == nil && !covered {
+			err = h.Store.CreateTenantGrant(&g)
+		}
 		if err != nil {
 			failed = append(failed, batchGrantFail{ID: rid, Message: err.Error()})
 			continue
 		}
 		if covered {
 			skipped++
-			continue
-		}
-		g := store.TenantGrant{
-			FromTenantID: fromID,
-			ToTenantID:   toTenantID,
-			ToUserID:     toUserID,
-			ResourceType: typ,
-			ResourceID:   rid,
-			Permission:   perm,
-			CreatedBy:    createdBy,
-		}
-		if err := h.Store.CreateTenantGrant(&g); err != nil {
-			failed = append(failed, batchGrantFail{ID: rid, Message: err.Error()})
 			continue
 		}
 		detail := typ + ":" + rid
@@ -496,7 +517,16 @@ func uniqueTrimmedGrantIDs(ids []string) []string {
 }
 
 func (h *TenantHandler) DeleteGrant(c *gin.Context) {
-	if err := h.Store.DeleteTenantGrant(c.Param("grantId")); err != nil {
+	g, err := h.Store.GetTenantGrant(c.Param("grantId"))
+	if err != nil {
+		c.JSON(500, gin.H{"message": err.Error()})
+		return
+	}
+	if g == nil || g.FromTenantID != c.Param("id") {
+		c.JSON(404, gin.H{"message": "当前资源方租户无此授权"})
+		return
+	}
+	if err := h.Store.DeleteTenantGrant(g.ID); err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"message": err.Error()})
 		return
 	}

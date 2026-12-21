@@ -522,16 +522,7 @@ func (h *BizServiceHandler) BatchGrant(c *gin.Context) {
 			failed = append(failed, svc.Name+"还没有所属租户")
 			continue
 		}
-		existing, err := h.K8s.Store.FindActiveTenantGrant(to, "", store.ResourceTypeBizService, svc.ID)
-		if err != nil {
-			c.JSON(http.StatusInternalServerError, gin.H{"message": err.Error()})
-			return
-		}
-		if existing != nil {
-			skipped++
-			continue
-		}
-		err = h.K8s.Store.CreateTenantGrant(&store.TenantGrant{
+		added, err := h.K8s.Store.CreateBizServiceGrant(&store.TenantGrant{
 			FromTenantID: svc.TenantID,
 			ToTenantID:   to,
 			ResourceType: store.ResourceTypeBizService,
@@ -540,8 +531,12 @@ func (h *BizServiceHandler) BatchGrant(c *gin.Context) {
 			CreatedBy:    middleware.UserID(c),
 		})
 		if err != nil {
-			c.JSON(http.StatusInternalServerError, gin.H{"message": err.Error()})
-			return
+			failed = append(failed, svc.Name+"："+err.Error())
+			continue
+		}
+		if !added {
+			skipped++
+			continue
 		}
 		created++
 	}

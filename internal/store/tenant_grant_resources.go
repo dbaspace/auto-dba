@@ -7,8 +7,9 @@ import (
 
 // GrantResourceOption 跨租户授权资源下拉项。
 type GrantResourceOption struct {
-	ID    string `json:"id"`
-	Label string `json:"label"`
+	ID       string `json:"id"`
+	Label    string `json:"label"`
+	Disabled bool   `json:"disabled,omitempty"`
 }
 
 // ListGrantResources 列出资源方租户下可授权资源（供租户管理授权弹窗）。
@@ -19,6 +20,29 @@ func (d *DB) ListGrantResources(tenantID, resourceType string) ([]GrantResourceO
 		return nil, fmt.Errorf("租户必填")
 	}
 	switch resourceType {
+	case ResourceTypeBizService:
+		rows, err := d.Query(`SELECT id,name,code,status FROM tbl_biz_services WHERE tenant_id=? ORDER BY name,code,id`, tenantID)
+		if err != nil {
+			return nil, err
+		}
+		defer rows.Close()
+		var out []GrantResourceOption
+		for rows.Next() {
+			var r GrantResourceOption
+			var code, status string
+			if err := rows.Scan(&r.ID, &r.Label, &code, &status); err != nil {
+				return nil, err
+			}
+			if code != "" && code != r.Label {
+				r.Label += "（" + code + "）"
+			}
+			if status != BizServiceActive {
+				r.Disabled = true
+				r.Label += " · 已停用"
+			}
+			out = append(out, r)
+		}
+		return out, rows.Err()
 	case "instance":
 		list, err := d.ListInstancesInTenant(tenantID, "", "")
 		if err != nil {
