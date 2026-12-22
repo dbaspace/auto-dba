@@ -269,7 +269,7 @@ func TestDDLChangePostgres(t *testing.T) {
 	}
 	must(db.MarkVersionLand(test.ID, 1))
 	must(db.InsertDBRevision(test, a.InstanceID, a.ID, a.DBName, test.VersionLogicalSHA))
-	t.Run("own test ticket in production picker", func(t *testing.T) {
+	t.Run("same tenant picker before entering SQL", func(t *testing.T) {
 		// The picker loads before SQL is filled. No admin role, review assignment or explicit grant.
 		for _, name := range []string{test.Submitter, "unrelated-user"} {
 			w := httptest.NewRecorder()
@@ -291,11 +291,16 @@ func TestDDLChangePostgres(t *testing.T) {
 			if err := json.Unmarshal(w.Body.Bytes(), &result); err != nil || w.Code != 200 {
 				t.Fatalf("picker response %d: %v", w.Code, err)
 			}
-			visible := slices.ContainsFunc(result.Items, func(item publicationCandidate) bool {
+			i := slices.IndexFunc(result.Items, func(item publicationCandidate) bool {
 				return item.ID == test.ID && item.No == test.TicketNo
 			})
-			if visible != (name == test.Submitter) {
-				t.Fatalf("user %q visibility %v: %s", name, visible, result.Message)
+			if i < 0 {
+				t.Fatalf("user %q missing test ticket: %s", name, result.Message)
+			}
+			item, own := result.Items[i], name == test.Submitter
+			if item.Mine != own || item.SummaryOnly == own || (len(item.Parts) > 0) != own ||
+				item.User != test.Submitter || item.Available != 1 || item.Total != 1 || strings.Contains(w.Body.String(), sql) != own {
+				t.Fatalf("incorrect SQL visibility for %q: %+v", name, item)
 			}
 		}
 	})
@@ -536,10 +541,11 @@ func TestDDLChangePostgres(t *testing.T) {
 		}
 		member.Set(middleware.CtxUsername, "other")
 		items, _ = h.analyzePublication(member, prod, nil, "", view)
-		if len(items) != 0 || len(view["excluded"].([]publicationCandidate)) != 0 {
-			t.Fatal("lookup bypassed ticket visibility")
+		if len(items) != 2 || len(view["excluded"].([]publicationCandidate)) != 0 ||
+			slices.ContainsFunc(items, func(t publicationCandidate) bool { return !t.SummaryOnly || len(t.Parts) != 0 || t.Score != 100 }) {
+			t.Fatal("shared picker should show matching shard summaries only", items)
 		}
-		member.Set(middleware.CtxUsername, table.Submitter)
+		prod.Submitter = "other"
 		member.Request = httptest.NewRequest("POST", "/tickets/ddl-match", nil)
 		ids := []string{index.ID, table.ID}
 		view = gin.H{}
@@ -625,6 +631,243 @@ func TestDDLChangePostgres(t *testing.T) {
 			t.Fatal("missing diagnostic")
 		}
 	})
+	t.Run("select DDL service before test history", func(t *testing.T) {
+		_, err := db.Exec("UPDATE tbl_tenants SET ddl_require_service=1 WHERE id=?", ten.ID)
+		must(err)
+		defer db.Exec("UPDATE tbl_tenants SET ddl_require_service=0 WHERE id=?", ten.ID)
+		src := &store.Database{TenantID: ten.ID, InstanceID: a.InstanceID, DBName: "db_pick_1"}
+		dst := &store.Database{TenantID: ten.ID, InstanceID: b.InstanceID, DBName: "db_pick_0"}
+		must(db.CreateDatabase(src))
+		must(db.CreateDatabase(dst))
+		second := makeService("second")
+		both := second + "," + unbound
+		const sql = "ALTER TABLE picker ADD price INT;"
+		land := func(svc, sql string) *store.Issue {
+			hist := issue(src, sql)
+			hist.BizServiceID = svc
+			must(db.CreateIssue(hist))
+			must(db.MarkVersionLand(hist.ID, 1))
+			must(db.InsertDBRevision(hist, src.InstanceID, src.ID, src.DBName, hist.VersionLogicalSHA))
+			return hist
+		}
+		hist := land(both, sql)
+		noService := land("", "ALTER TABLE picker ADD unit INT;")
+		revoked := land(service, "ALTER TABLE picker ADD total INT;")
+		req := ticketSubmitReq{Type: store.IssueTypeDDL, InstanceID: dst.InstanceID, DatabaseID: dst.ID, DBName: dst.DBName, SQLContent: sql, NeedRollback: "{}"}
+		uid := uuid.NewString()
+		member := func(w *httptest.ResponseRecorder, tenant, user, query string) *gin.Context {
+			body, err := json.Marshal(req)
+			must(err)
+			ctx, _ := gin.CreateTestContext(w)
+			ctx.Set(middleware.CtxTenantID, tenant)
+			ctx.Set(middleware.CtxUserID, uid)
+			ctx.Set(middleware.CtxUsername, user)
+			ctx.Set(middleware.CtxRole, "member")
+			ctx.Request = httptest.NewRequest("POST", "/tickets/ddl-service?"+query, strings.NewReader(string(body)))
+			return ctx
+		}
+		lookup := func(tenant, user, query string) ddlServiceLookup {
+			t.Helper()
+			w := httptest.NewRecorder()
+			h.DDLServiceRequirement(member(w, tenant, user, query))
+			var reply struct{ Data ddlServiceLookup }
+			if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &reply) != nil ||
+				strings.Contains(w.Body.String(), "ALTER TABLE") || strings.Contains(w.Body.String(), "confirmation") {
+				t.Fatalf("unexpected service hint: %s", w.Body.String())
+			}
+			return reply.Data
+		}
+		ctx := member(httptest.NewRecorder(), ten.ID, "u", "")
+		prod := issue(dst, sql)
+		ids := []string{hist.ID}
+		if _, err := h.analyzePublication(ctx, prod, ids, "", gin.H{}); err == nil || !strings.Contains(err.Error(), "请先选择") {
+			t.Fatal("missing service must be reported before comparing tickets", err)
+		}
+		if _, err := h.ddlServiceSaveID(req); err == nil {
+			t.Fatal("submission accepted missing service")
+		}
+		exact := "ticket_no=" + strings.ToLower(hist.TicketNo)
+		for _, q := range []string{exact, "recommend=1"} {
+			r := lookup(ten.ID, "u", q)
+			if r.Ticket == nil || r.Ticket.ID != hist.ID || r.Ticket.DB != src.DBName || r.Ticket.At == "" ||
+				serviceDiff(r.Ticket.ServiceID, both) || !strings.Contains(r.Ticket.ServiceName, key+"second") || !strings.Contains(r.Ticket.ServiceName, key+"other") {
+				t.Fatalf("missing service set for %s: %+v", q, r)
+			}
+			if lookup(ten.ID, "stranger", q).Ticket != nil || lookup(provider.ID, "u", q).Ticket != nil {
+				t.Fatal("ticket visibility bypass")
+			}
+		}
+		prod.BizServiceID = unbound
+		v := gin.H{}
+		if _, err := h.analyzePublication(ctx, prod, ids, "", v); err == nil {
+			t.Fatal("partial service set accepted")
+		}
+		reasons := map[string]string{}
+		for _, e := range v["excluded"].([]publicationCandidate) {
+			reasons[e.ID] = e.Reason
+		}
+		if !strings.Contains(reasons[hist.ID], key+"second") || !strings.Contains(reasons[noService.ID], "未关联服务") ||
+			!strings.Contains(reasons[revoked.ID], "未授权") || strings.Contains(reasons[revoked.ID], key+"primary") {
+			t.Fatal(reasons)
+		}
+		req.BizServiceID = bizServiceIDValue(unbound + "," + second)
+		prod.BizServiceID, err = h.ddlServiceSaveID(req)
+		must(err)
+		v = gin.H{}
+		_, err = h.analyzePublication(ctx, prod, ids, "", v)
+		must(err)
+		token, _ := v["confirmation"].(string)
+		if token == "" {
+			t.Fatal("cross-shard confirmation skipped")
+		}
+		_, err = h.analyzePublication(ctx, prod, ids, token, nil)
+		must(err)
+		// A duplicate SQL hash on the same instance and DB has no independent
+		// revision. Use two distinct, executed changes in the production batch.
+		const otherSQL = "ALTER TABLE picker ADD weight INT;"
+		other := land(unbound, otherSQL)
+		req.SQLContent = sql + otherSQL
+		if r := lookup(ten.ID, "u", "ticket_no="+other.TicketNo); r.Ticket == nil || r.Ticket.ServiceID != unbound {
+			t.Fatalf("single service not found: %+v", r)
+		}
+		if lookup(ten.ID, "u", "recommend=1").Ticket != nil {
+			t.Fatal("ambiguous service recommended")
+		}
+		req.SQLContent = "DROP TABLE other_picker;"
+		if lookup(ten.ID, "u", exact).Ticket != nil {
+			t.Fatal("unrelated SQL selected")
+		}
+		req.SQLContent = ""
+		if lookup(ten.ID, "u", exact).Ticket == nil || lookup(ten.ID, "u", "ticket_no="+revoked.TicketNo).Ticket != nil {
+			t.Fatal("pre-SQL lookup did not enforce grants")
+		}
+		unverified := issue(src, "ALTER TABLE picker ADD memo TEXT;")
+		unverified.BizServiceID = unbound
+		must(db.CreateIssue(unverified))
+		if r := lookup(ten.ID, "u", "ticket_no="+unverified.TicketNo); r.Ticket != nil || !strings.Contains(r.Message, "执行明细") {
+			t.Fatal("lookup skipped execution evidence", r)
+		}
+		must(db.SaveLogicalDatabase(store.LogicalDatabase{Tenant: ten.ID}, "policy", "u", true))
+		if lookup(ten.ID, "u", exact).Ticket != nil {
+			t.Fatal("lookup ignored strict database bindings")
+		}
+		must(db.SaveLogicalDatabase(store.LogicalDatabase{Tenant: ten.ID}, "policy", "u", false))
+		req.SQLContent = sql
+		anchor := issue(dst, sql)
+		anchor.BizServiceID = unbound
+		must(db.CreateIssue(anchor))
+		locked, _, err := h.previewDDLService(req, false)
+		must(err)
+		if !locked.Locked || locked.ServiceID != unbound || lookup(ten.ID, "u", exact).Ticket != nil {
+			t.Fatal("history lookup bypassed a locked service")
+		}
+		if _, err := h.ddlServiceSaveID(req); err == nil {
+			t.Fatal("submission bypassed locked service")
+		}
+		// Prefix expansion must use the same numeric suffix rule as publication.
+		must(db.CreateDatabase(&store.Database{TenantID: ten.ID, InstanceID: b.InstanceID, DBName: "db_pick_archive"}))
+		must(db.SaveLogicalDatabase(store.LogicalDatabase{
+			Tenant: ten.ID, Engine: "mysql", Name: "db_pick", Members: []string{src.ID, dst.ID}, Services: []string{unbound},
+		}, "save", "u", false))
+		req.SQLContent = ""
+		req.NeedRollback = `{"shard_db":true,"shard_db_prefix":"db_pick_"}`
+		view, _, err := h.previewDDLService(req, false)
+		must(err)
+		if !slices.Equal(view.Suggested, []string{unbound}) {
+			t.Fatal("non-numeric database interfered with shard service suggestion", view)
+		}
+	})
+	t.Run("publish three authors without disclosing test SQL", func(t *testing.T) {
+		src := &store.Database{TenantID: ten.ID, InstanceID: a.InstanceID, DBName: "team_ddl"}
+		dst := &store.Database{TenantID: ten.ID, InstanceID: b.InstanceID, DBName: src.DBName}
+		must(db.CreateDatabase(src))
+		must(db.CreateDatabase(dst))
+		const create = "CREATE TABLE team(id INT);"
+		const alter = "ALTER TABLE team ADD COLUMN qty INT;"
+		const index = "CREATE INDEX team_qty ON team(qty);"
+		const hidden = "ALTER TABLE team ADD COLUMN unreleased_column VARCHAR(100);"
+		ids := []string{}
+		for i, sql := range []string{create, alter + hidden, index} {
+			hist := issue(src, sql)
+			hist.Submitter = []string{"alice", "bob", "carol"}[i]
+			must(db.CreateIssue(hist))
+			must(db.MarkVersionLand(hist.ID, 1))
+			must(db.InsertDBRevision(hist, src.InstanceID, src.ID, src.DBName, hist.VersionLogicalSHA))
+			ids = append(ids, hist.ID)
+		}
+		// A ticket in a different tenant can refer to the same shared database.
+		foreign := issue(src, "ALTER TABLE team ADD COLUMN outside INT;")
+		foreign.TenantID, foreign.Submitter = provider.ID, "dave"
+		must(db.CreateIssue(foreign))
+		defer db.Exec("DELETE FROM tbl_issues WHERE id=?", foreign.ID)
+		defer db.Exec("DELETE FROM tbl_issue_sql_versions WHERE issue_id=?", foreign.ID)
+		defer db.Exec("DELETE FROM tbl_db_revisions WHERE issue_id=?", foreign.ID)
+		must(db.MarkVersionLand(foreign.ID, 1))
+		must(db.InsertDBRevision(foreign, src.InstanceID, src.ID, src.DBName, foreign.VersionLogicalSHA))
+		prod := issue(dst, create+alter+index)
+		prod.Submitter, prod.Status = "dave", store.StatusPending
+		body, err := json.Marshal(ticketSubmitReq{
+			Type: store.IssueTypeDDL, InstanceID: dst.InstanceID, DatabaseID: dst.ID,
+			DBName: dst.DBName, SQLContent: prod.SQLContent, NeedRollback: "{}", TestTicketIDs: ids,
+		})
+		must(err)
+		w := httptest.NewRecorder()
+		member, _ := gin.CreateTestContext(w)
+		member.Set(middleware.CtxTenantID, ten.ID)
+		member.Set(middleware.CtxUserID, uuid.NewString())
+		member.Set(middleware.CtxUsername, prod.Submitter)
+		member.Set(middleware.CtxRole, "member")
+		member.Request = httptest.NewRequest("POST", "/tickets/ddl-match?ticket_no="+foreign.TicketNo, strings.NewReader(string(body)))
+		h.PreviewPublication(member)
+		var result struct {
+			Valid        bool
+			Items        []publicationCandidate
+			Analysis     ddlmatch.Analysis
+			Confirmation string
+		}
+		must(json.Unmarshal(w.Body.Bytes(), &result))
+		if !result.Valid || len(result.Items) != 3 || result.Analysis.Matched != 3 || result.Analysis.Tests != 4 ||
+			len(result.Analysis.Remaining) != 1 || result.Confirmation == "" {
+			t.Fatalf("failed combined preview: %s", w.Body.String())
+		}
+		for _, secret := range []string{"unreleased_column", create, alter, index, foreign.TicketNo, foreign.ID} {
+			if strings.Contains(w.Body.String(), secret) {
+				t.Fatalf("preview leaked %s", secret)
+			}
+		}
+		for _, item := range result.Items {
+			if !item.SummaryOnly || len(item.Parts) > 0 || item.Mine || item.Matched != 1 || item.Total != item.Available {
+				t.Fatal("invalid summary", item)
+			}
+		}
+		if _, err := h.analyzePublication(member, prod, append(ids, foreign.ID), result.Confirmation, nil); err == nil {
+			t.Fatal("foreign test ID accepted")
+		}
+		if _, err := h.publication(member, prod, ids); err == nil {
+			t.Fatal("missing difference confirmation")
+		}
+		if _, err := h.analyzePublication(member, issue(dst, create), ids, "", gin.H{}); err == nil || !strings.Contains(err.Error(), "关联性低") {
+			t.Fatal("minimum score bypassed", err)
+		}
+		_, err = h.analyzePublication(member, prod, ids, result.Confirmation, nil)
+		must(err)
+		if len(prod.Publications) != 3 || strings.Contains(string(prod.Publications[0].Publication.Analysis), "unreleased_column") {
+			t.Fatal("unsafe report snapshot")
+		}
+		for _, link := range prod.Publications {
+			if !link.Publication.SummaryOnly || link.Actor != "dave" || !slices.Contains(ids, link.TestID) {
+				t.Fatal("invalid publication", link)
+			}
+		}
+		must(db.CreateIssue(prod))
+		saved, err := db.GetIssue(prod.ID)
+		must(err)
+		_, err = h.checkPublication(saved)
+		must(err)
+		if _, err := h.analyzePublication(member, issue(dst, prod.SQLContent), ids, result.Confirmation, nil); err == nil {
+			t.Fatal("accepted already occupied statements")
+		}
+	})
 	t.Run("shard expansion and frozen threshold", func(t *testing.T) {
 		shards := func(n int) string {
 			var sql strings.Builder
@@ -665,6 +908,25 @@ func TestDDLChangePostgres(t *testing.T) {
 			t.Fatal("changed shard configuration accepted")
 		}
 	})
+}
+
+func TestPublicationReaderScope(t *testing.T) {
+	ticket := store.ReleaseDDL{TenantID: "team", DatabaseID: "db", Submitter: "author", AssignedTo: "reviewer"}
+	for _, tc := range []struct {
+		user string
+		read bool
+	}{
+		{"author", true}, {"reviewer", true}, {"admin", true}, {"granted", true}, {"colleague", false},
+	} {
+		reader := publicationReader{tenant: "team", user: tc.user, admin: tc.user == "admin", grants: map[string]bool{"db": tc.user == "granted"}}
+		if reader.canRead(ticket) != tc.read {
+			t.Errorf("unexpected test SQL access for %s", tc.user)
+		}
+		reader.tenant = "other"
+		if reader.canRead(ticket) {
+			t.Errorf("cross-tenant test SQL visible to %s", tc.user)
+		}
+	}
 }
 
 func TestPublicationSourceBasis(t *testing.T) {

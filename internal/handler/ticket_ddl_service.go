@@ -8,6 +8,7 @@ import (
 	"github.com/gin-gonic/gin"
 
 	"auto-dba/internal/ddlsvc"
+	"auto-dba/internal/middleware"
 	"auto-dba/internal/store"
 	"auto-dba/internal/ticketver"
 )
@@ -18,6 +19,8 @@ type ddlServiceOption struct {
 }
 
 type ddlServiceView struct {
+	// Only tenant-authorized, active names may be shown in mismatch diagnostics.
+	activeNames     map[string]string
 	Suggested       []string           `json:"suggested,omitempty"`
 	Required        bool               `json:"required"`
 	Split           bool               `json:"split"`
@@ -41,7 +44,75 @@ func (h *TicketHandler) DDLServiceRequirement(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, gin.H{"message": err.Error()})
 		return
 	}
+	if c.Query("recommend") == "1" || c.Query("ticket_no") != "" {
+		c.JSON(http.StatusOK, gin.H{"data": h.lookupDDLService(c, req, view)})
+		return
+	}
 	c.JSON(http.StatusOK, gin.H{"data": view})
+}
+
+// Only return the service set and ticket summary after the same checks as
+// the production picker. Do not expose SQL, excluded tickets or release tokens.
+type ddlServiceLookup struct {
+	Message string            `json:"message,omitempty"`
+	Ticket  *ddlServiceTicket `json:"ticket,omitempty"`
+}
+
+type ddlServiceTicket struct {
+	ID          string `json:"id"`
+	No          string `json:"no"`
+	DB          string `json:"db"`
+	At          string `json:"at"`
+	ServiceID   string `json:"service_id"`
+	ServiceName string `json:"service_name"`
+}
+
+func (h *TicketHandler) lookupDDLService(c *gin.Context, req ticketSubmitReq, view ddlServiceView) ddlServiceLookup {
+	no := strings.TrimSpace(c.Query("ticket_no"))
+	missing := ddlServiceLookup{Message: "当前租户未找到可见的测试工单，请核对工单号、环境及权限"}
+	if !view.Required || view.OwnerTenantID != middleware.TenantID(c) || view.Message != "" || req.DatabaseID == "" {
+		return missing
+	}
+	it := publicationPreviewIssue(c, req)
+	if no == "" && (it.SQLContent == "" || view.Locked || len(view.Suggested) == 1 || c.Query("recommend") != "1") {
+		return ddlServiceLookup{}
+	}
+	preview := gin.H{}
+	items, err := h.reviewPublication(c, it, nil, "", preview, &view)
+	if err != nil {
+		return ddlServiceLookup{Message: "无法核对测试工单，请确认生产库和租户权限后重试"}
+	}
+	if no != "" {
+		excluded, _ := preview["excluded"].([]publicationCandidate)
+		for _, item := range excluded {
+			if strings.EqualFold(item.No, no) {
+				return ddlServiceLookup{Message: item.Reason}
+			}
+		}
+	}
+	var out ddlServiceLookup
+	for _, item := range items {
+		if no != "" && !strings.EqualFold(item.No, no) {
+			continue
+		}
+		if it.SQLContent != "" && item.Matched == 0 {
+			if no != "" {
+				return ddlServiceLookup{Message: "当前生产 SQL 未匹配该工单的可发布语句，请核对 SQL 和分表设置"}
+			}
+			continue
+		}
+		set := ddlsvc.NormalizeServiceSet(item.ticket.BizServiceID)
+		if out.Ticket != nil && set != out.Ticket.ServiceID {
+			// Matches across different services cannot identify the intended set.
+			return ddlServiceLookup{}
+		}
+		out.Ticket = &ddlServiceTicket{ID: item.ID, No: item.No, DB: item.DB, At: item.At, ServiceID: set,
+			ServiceName: serviceSetLabel(set, func(id string) string { return view.activeNames[id] })}
+	}
+	if no != "" && out.Ticket == nil {
+		return missing
+	}
+	return out
 }
 
 func (h *TicketHandler) ddlServiceSaveID(req ticketSubmitReq) (string, error) {
@@ -105,7 +176,9 @@ func (h *TicketHandler) previewDDLService(req ticketSubmitReq, submitting bool) 
 	if err != nil {
 		return view, "", err
 	}
+	view.activeNames = make(map[string]string, len(options))
 	for _, it := range options {
+		view.activeNames[it.ID] = it.Name
 		if slices.Contains(bindings, it.ID) {
 			view.Suggested = append(view.Suggested, it.ID)
 		} else if strict {
@@ -177,6 +250,46 @@ func (h *TicketHandler) previewDDLService(req ticketSubmitReq, submitting bool) 
 	return view, "", nil
 }
 
+func (view ddlServiceView) selectionError(selected string) string {
+	if view.Message != "" {
+		return view.Message
+	}
+	if !view.Required {
+		return ""
+	}
+	if ddlsvc.NormalizeServiceSet(selected) == "" {
+		return "请先选择生产工单所属服务"
+	}
+	if view.Locked && serviceDiff(view.ServiceID, selected) {
+		return "服务与历史变更锁定的服务不一致，请刷新后重试"
+	}
+	for _, id := range ddlsvc.SplitServiceIDs(selected) {
+		if !slices.ContainsFunc(view.Services, func(s ddlServiceOption) bool { return s.ID == id }) {
+			return "所选服务不可用，请核对服务授权和逻辑库绑定"
+		}
+	}
+	return ""
+}
+
+func (view ddlServiceView) mismatchReason(test, prod string) string {
+	if ddlsvc.NormalizeServiceSet(test) == "" {
+		return "该测试工单未关联服务，请核实历史工单"
+	}
+	if ddlsvc.NormalizeServiceSet(prod) == "" {
+		if view.Required {
+			return "请先选择生产工单所属服务"
+		}
+		return "历史测试工单已关联服务，请核对租户服务策略"
+	}
+	for _, id := range append(ddlsvc.SplitServiceIDs(test), ddlsvc.SplitServiceIDs(prod)...) {
+		if view.activeNames[id] == "" {
+			return "测试工单关联的服务已停用、已删除或未授权，请核实服务绑定"
+		}
+	}
+	name := func(id string) string { return view.activeNames[id] }
+	return "测试工单服务为「" + serviceSetLabel(test, name) + "」，当前选择「" + serviceSetLabel(prod, name) + "」，请核对全部服务"
+}
+
 func (h *TicketHandler) ddlOwnerTenants(primaryInstance, dbName, needRollback string) ([]string, error) {
 	ids := ddlDataSourceIDs(needRollback, primaryInstance)
 	var out []string
@@ -198,7 +311,7 @@ func (h *TicketHandler) ddlServiceAnchors(owner string, req ticketSubmitReq) ([]
 	if err != nil || inst == nil {
 		return nil, err
 	}
-	rows, err := h.Store.ListDDLServiceRows(owner)
+	rows, err := h.Store.ListDDLServiceRows(owner, req.DBName)
 	if err != nil {
 		return nil, err
 	}
@@ -233,8 +346,12 @@ func (h *TicketHandler) knownDDLService(owner, id string) ddlsvc.Known {
 	if err != nil {
 		granted = false
 	}
+	name := ""
+	if granted {
+		name = svc.Name
+	}
 	return ddlsvc.Known{
-		Name: svc.Name, Found: true,
+		Name: name, Found: true,
 		Active: svc.Status == store.BizServiceActive, Granted: granted,
 	}
 }
@@ -307,7 +424,7 @@ func ddlServiceMessage(out ddlsvc.Outcome, noneGranted bool) string {
 	case ddlsvc.CodeAnchorRetired:
 		return "这次变更已经对应服务「" + name + "」，该服务已下线，请先恢复为在用"
 	case ddlsvc.CodeAnchorDenied:
-		return "这次变更已经对应服务「" + name + "」，该服务未授权给此租户，不能改选"
+		return "这次变更对应的服务未授权给此租户，不能改选"
 	case ddlsvc.CodeAnchorMismatch:
 		return "这次变更已经对应服务「" + name + "」，请使用同一服务"
 	case ddlsvc.CodeNeedService:

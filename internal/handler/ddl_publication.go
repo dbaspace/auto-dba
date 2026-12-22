@@ -20,20 +20,58 @@ import (
 )
 
 type publicationCandidate struct {
-	ID         string          `json:"id"`
-	No         string          `json:"no"`
-	User       string          `json:"user"`
-	DB         string          `json:"db"`
-	At         string          `json:"at"`
-	Parts      []ddlmatch.Part `json:"parts"`
-	ticket     store.ReleaseDDL
-	Score      int    `json:"score"`
-	Matched    int    `json:"matched"`
-	Production int    `json:"production"`
-	Mine       bool   `json:"mine"`
-	Basis      string `json:"basis"`
-	Reason     string `json:"reason,omitempty"`
-	Published  bool   `json:"published,omitempty"`
+	ID          string          `json:"id"`
+	No          string          `json:"no"`
+	User        string          `json:"user"`
+	DB          string          `json:"db"`
+	At          string          `json:"at"`
+	Parts       []ddlmatch.Part `json:"parts"`
+	SummaryOnly bool            `json:"summary_only,omitempty"`
+	Available   int             `json:"available"`
+	Total       int             `json:"total"`
+	proof       []ddlmatch.Part
+	ticket      store.ReleaseDDL
+	Score       int    `json:"score"`
+	Matched     int    `json:"matched"`
+	Production  int    `json:"production"`
+	Mine        bool   `json:"mine"`
+	Basis       string `json:"basis"`
+	Reason      string `json:"reason,omitempty"`
+	Published   bool   `json:"published,omitempty"`
+}
+
+// Original read scope for test SQL and service discovery. Association alone
+// must never grant access to a database or to the test ticket's SQL.
+type publicationReader struct {
+	tenant, user string
+	admin        bool
+	grants       map[string]bool
+}
+
+func (h *TicketHandler) publicationReader(c *gin.Context) (publicationReader, error) {
+	r := publicationReader{tenant: middleware.TenantID(c), user: middleware.Username(c), admin: h.changeAdmin(c)}
+	if r.admin {
+		return r, nil
+	}
+	ctx, uid := c.Request.Context(), middleware.UserID(c)
+	direct, err := h.Store.ListGrantedDatabasesContext(ctx, r.tenant, uid, "", "")
+	if err != nil {
+		return r, err
+	}
+	via, err := h.Store.ListDatabasesViaInstanceAccessContext(ctx, r.tenant, uid, "", "")
+	if err != nil {
+		return r, err
+	}
+	r.grants = make(map[string]bool, len(direct)+len(via))
+	for _, db := range append(direct, via...) {
+		r.grants[db.ID] = true
+	}
+	return r, nil
+}
+
+func (r publicationReader) canRead(t store.ReleaseDDL) bool {
+	return r.tenant != "" && t.TenantID == r.tenant && (r.admin || r.grants[t.DatabaseID] ||
+		r.user != "" && (t.Submitter == r.user || assigneeIs(t.AssignedTo, r.user)))
 }
 
 func (h *TicketHandler) productionDDL(it *store.Issue) (bool, error) {
@@ -88,13 +126,23 @@ func (h *TicketHandler) publicationTargets(it *store.Issue) ([]store.Database, s
 	}
 	return targets, engine, nil
 }
+
+func publicationPreviewIssue(c *gin.Context, req ticketSubmitReq) *store.Issue {
+	return &store.Issue{
+		IssueType: store.IssueTypeDDL,
+		TenantID:  middleware.TenantID(c), InstanceID: req.InstanceID, DatabaseID: req.DatabaseID,
+		DBName: req.DBName, SQLContent: strings.TrimSpace(req.SQLContent), Domain: req.Domain,
+		NeedRollback: req.NeedRollback, BizServiceID: string(req.BizServiceID),
+	}
+}
+
 func (h *TicketHandler) PreviewPublication(c *gin.Context) {
 	var req ticketSubmitReq
-	if c.ShouldBindJSON(&req) != nil {
+	if c.ShouldBindJSON(&req) != nil || (req.Type != "" && !strings.EqualFold(req.Type, store.IssueTypeDDL)) {
 		c.JSON(400, gin.H{"message": "请检查参数"})
 		return
 	}
-	it := &store.Issue{TenantID: middleware.TenantID(c), InstanceID: req.InstanceID, DatabaseID: req.DatabaseID, DBName: req.DBName, SQLContent: strings.TrimSpace(req.SQLContent), Domain: req.Domain, NeedRollback: req.NeedRollback, BizServiceID: string(req.BizServiceID)}
+	it := publicationPreviewIssue(c, req)
 	preview := gin.H{}
 	items, err := h.analyzePublication(c, it, req.TestTicketIDs, "", preview)
 	msg := ""
@@ -110,6 +158,12 @@ func (h *TicketHandler) publication(c *gin.Context, it *store.Issue, ids []strin
 	return h.analyzePublication(c, it, ids, "", nil)
 }
 func (h *TicketHandler) analyzePublication(c *gin.Context, it *store.Issue, ids []string, confirmation string, preview gin.H) ([]publicationCandidate, error) {
+	return h.reviewPublication(c, it, ids, confirmation, preview, nil)
+}
+
+// Service discovery is read-scoped. Only the production picker and its
+// submission check may use another member's ticket as evidence.
+func (h *TicketHandler) reviewPublication(c *gin.Context, it *store.Issue, ids []string, confirmation string, preview gin.H, discovery *ddlServiceView) ([]publicationCandidate, error) {
 	it.Publications = nil
 	it.MatchStamp = ""
 	prod, err := h.productionDDL(it)
@@ -135,6 +189,30 @@ func (h *TicketHandler) analyzePublication(c *gin.Context, it *store.Issue, ids 
 	if err != nil {
 		return nil, err
 	}
+	// Resolve the same owner policy, service locks and grants as the DDL form.
+	// Submission has already called ddlServiceSaveID with the final SQL.
+	var serviceView ddlServiceView
+	if discovery != nil {
+		serviceView = *discovery
+	} else if preview != nil {
+		serviceView, _, err = h.previewDDLService(ticketSubmitReq{
+			Type: store.IssueTypeDDL, InstanceID: it.InstanceID, DBName: it.DBName,
+			NeedRollback: it.NeedRollback, SQLContent: it.SQLContent,
+		}, false)
+		if err != nil {
+			return nil, err
+		}
+		// Match ddlServiceSaveID: discard stale optional fields, and apply
+		// a valid historical lock even if a client omitted the service.
+		if !serviceView.Required {
+			it.BizServiceID = ""
+		} else if serviceView.Locked && it.BizServiceID == "" {
+			it.BizServiceID = serviceView.ServiceID
+		}
+		if msg := serviceView.selectionError(it.BizServiceID); msg != "" {
+			return nil, errors.New(msg)
+		}
+	}
 	events, err := h.Store.DDLEvents(tid)
 	if err != nil {
 		return nil, err
@@ -147,21 +225,11 @@ func (h *TicketHandler) analyzePublication(c *gin.Context, it *store.Issue, ids 
 	if err != nil {
 		return nil, err
 	}
-	admin, user := h.changeAdmin(c), middleware.Username(c)
-	grants := map[string]bool{}
-	if !admin {
-		direct, e := h.Store.ListGrantedDatabasesContext(ctx, tid, middleware.UserID(c), "", "")
-		if e != nil {
-			return nil, e
-		}
-		via, e := h.Store.ListDatabasesViaInstanceAccessContext(ctx, tid, middleware.UserID(c), "", "")
-		if e != nil {
-			return nil, e
-		}
-		for _, d := range append(direct, via...) {
-			grants[d.ID] = true
-		}
+	reader, err := h.publicationReader(c)
+	if err != nil {
+		return nil, err
 	}
+	user := reader.user
 	env := h.tenantEnvGroup(tid)
 	intents := map[string]string{}
 	for _, e := range events {
@@ -190,15 +258,27 @@ func (h *TicketHandler) analyzePublication(c *gin.Context, it *store.Issue, ids 
 		}
 	}
 	err = h.Store.VisitBoardDDL(ctx, tid, func(t store.ReleaseDDL, meta store.Instance) {
-		states[t.ID] = t.Status
-		d, ok := allowed[t.DatabaseID]
-		if env(&meta) != ticketenv.CodeTest || !admin && !grants[t.DatabaseID] && (user == "" || t.Submitter != user && !assigneeIs(t.AssignedTo, user)) {
+		if t.TenantID != tid {
 			return
 		}
-		// An exact lookup only adds diagnostics for an already visible test ticket.
+		states[t.ID] = t.Status
+		d, ok := allowed[t.DatabaseID]
+		if env(&meta) != ticketenv.CodeTest {
+			return
+		}
+		readable := reader.canRead(t)
+		if discovery != nil && !readable {
+			return
+		}
 		requested := lookup != "" && strings.EqualFold(lookup, t.TicketNo)
+		if discovery != nil && lookup != "" && !requested {
+			return
+		}
 		if !ok || t.InstanceID != d.InstanceID || t.DBName != d.DBName {
-			if preview == nil || !requested && t.DBName != it.DBName && !sameHistoryShard(t.DBName, it.DBName) {
+			// Show binding problems for the same DB or shard family. An exact
+			// number must not disclose unrelated databases to a summary viewer.
+			related := t.DBName == it.DBName || sameHistoryShard(t.DBName, it.DBName)
+			if preview == nil || !related && !(requested && readable) {
 				return
 			}
 			switch {
@@ -229,8 +309,19 @@ func (h *TicketHandler) analyzePublication(c *gin.Context, it *store.Issue, ids 
 			reject(t, "存在特殊发布意图", false)
 			return
 		}
-		if strict && serviceDiff(t.BizServiceID, it.BizServiceID) {
-			reject(t, "服务不一致，请核实服务绑定", false)
+		if discovery != nil {
+			if ddlsvc.NormalizeServiceSet(t.BizServiceID) == "" {
+				reject(t, "该测试工单未关联服务，请核实历史工单", false)
+				return
+			}
+			if msg := serviceView.selectionError(t.BizServiceID); msg != "" {
+				reject(t, msg, false)
+				return
+			}
+		} else if strict && serviceDiff(t.BizServiceID, it.BizServiceID) {
+			if preview != nil {
+				reject(t, serviceView.mismatchReason(t.BizServiceID, it.BizServiceID), false)
+			}
 			return
 		}
 		tests = append(tests, t)
@@ -314,14 +405,30 @@ func (h *TicketHandler) analyzePublication(c *gin.Context, it *store.Issue, ids 
 			reject(t, e.Error(), false)
 			continue
 		}
+		summaryOnly := !reader.canRead(t)
+		available := 0
 		for i := range parts {
+			parts[i].SummaryOnly = summaryOnly
 			parts[i].Used = used[t.ID][i+1]
+			if !parts[i].Used {
+				available++
+			}
 		}
-		if !slices.ContainsFunc(parts, func(p ddlmatch.Part) bool { return !p.Used }) {
+		if available == 0 {
 			reject(t, "全部语句已发布", true)
 			continue
 		}
-		items = append(items, publicationCandidate{ID: t.ID, No: t.TicketNo, User: t.Submitter, DB: t.DBName, At: times[t.ID], Parts: parts, ticket: t, Mine: t.Submitter == user, Basis: publicationBasis(basis[t.DatabaseID], fallback[t.ID])})
+		item := publicationCandidate{
+			ID: t.ID, No: t.TicketNo, User: t.Submitter, DB: t.DBName, At: times[t.ID],
+			Mine: t.Submitter == user, Basis: publicationBasis(basis[t.DatabaseID], fallback[t.ID]),
+			SummaryOnly: summaryOnly, Available: available, Total: len(parts), ticket: t, proof: parts,
+		}
+		if summaryOnly {
+			item.Parts = []ddlmatch.Part{}
+		} else {
+			item.Parts = parts
+		}
+		items = append(items, item)
 	}
 	if preview != nil {
 		preview["excluded"] = excluded
@@ -339,8 +446,11 @@ func (h *TicketHandler) analyzePublication(c *gin.Context, it *store.Issue, ids 
 	for i, t := range items {
 		configs[t.ID] = ddlmatch.Config(t.ticket.NeedRollback)
 		if preview != nil && parseErr == nil {
-			items[i].Score, items[i].Matched, items[i].Production = score(t.Parts, configs[t.ID])
+			items[i].Score, items[i].Matched, items[i].Production = score(t.proof, configs[t.ID])
 		}
+	}
+	if discovery != nil {
+		return items, nil
 	}
 	if preview != nil && !cfg.Table {
 		preview["suggestion"] = ddlmatch.Suggest(prodParts)
@@ -353,7 +463,7 @@ func (h *TicketHandler) analyzePublication(c *gin.Context, it *store.Issue, ids 
 	for _, t := range items {
 		if slices.Contains(ids, t.ID) {
 			warnings = publicationWarnings(warnings, t.No, t.ticket.BizServiceID, it.BizServiceID, basis[t.ticket.DatabaseID], t.DB, it.DBName)
-			sources = append(sources, ddlmatch.Source{ID: t.ID, Parts: t.Parts})
+			sources = append(sources, ddlmatch.Source{ID: t.ID, Parts: t.proof})
 		}
 	}
 	if len(sources) != len(ids) {
@@ -379,8 +489,11 @@ func (h *TicketHandler) analyzePublication(c *gin.Context, it *store.Issue, ids 
 		if len(hits[t.ID]) == 0 {
 			continue
 		}
-		link := &store.Publication{TestVersion: t.ticket.CurrentVersionNo, Total: len(t.Parts), TestHash: changeKey(releaseSide{issue: t.ticket})}
-		for _, part := range t.Parts {
+		link := &store.Publication{
+			TestVersion: t.ticket.CurrentVersionNo, Total: t.Total, TestHash: changeKey(releaseSide{issue: t.ticket}),
+			SummaryOnly: t.SummaryOnly,
+		}
+		for _, part := range t.proof {
 			if part.Used {
 				link.Used = append(link.Used, part.Ord)
 			}
@@ -497,6 +610,9 @@ func (h *TicketHandler) checkPublication(it *store.Issue) (map[string]bool, erro
 			parts, err := ddlmatch.Proof(t.SQLContent)
 			if err != nil {
 				return nil, err
+			}
+			for i := range parts {
+				parts[i].SummaryOnly = e.Publication.SummaryOnly
 			}
 			for _, n := range e.Publication.Used {
 				if n < 1 || n > len(parts) {

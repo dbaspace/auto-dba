@@ -1,4 +1,5 @@
 import {useDdlMatch} from './DdlMatch'
+import DdlServiceHistory from './DdlServiceHistory'
 import React, { useEffect, useMemo, useRef, useState } from 'react'
 import { useLocation, useNavigate } from 'react-router-dom'
 import {
@@ -22,7 +23,8 @@ import CheckResultFilterBar from '../../components/CheckResultFilterBar'
 import ResponsiveTable from '../../components/ResponsiveTable'
 import type { ColumnsType } from 'antd/es/table'
 import dayjs, { Dayjs } from 'dayjs'
-import api from '../../api/request'
+import api, { getAuthEpoch } from '../../api/request'
+import { resolveService, serviceBlock, splitServiceIds, type ServiceView } from './ddlService'
 import { canPrepare, type Release } from './ddlRelease'
 import { dbLabel } from '../../utils/db'
 import { domainMatchesKeyword } from '../../utils/keywordMatch'
@@ -145,14 +147,6 @@ function levelLabel(lv: string): string {
   if (x === 'WARN' || x === 'WARNING') return '警告'
   if (x === 'INFO' || x === 'OK') return '通过'
   return lv || '—'
-}
-
-function splitServiceIds(raw: string): string[] {
-  return [...new Set(String(raw || '').split(',').map((it) => it.trim()).filter(Boolean))].sort()
-}
-
-function joinServiceIds(ids: string[]): string {
-  return splitServiceIds(ids.join(',')).join(',')
 }
 
 function ServicePick({
@@ -332,17 +326,9 @@ export default function DdlOrder() {
   const [reviewerLoading, setReviewerLoading] = useState(false)
   const [checkLoading, setCheckLoading] = useState(false)
   const [submitting, setSubmitting] = useState(false)
-  const [bizServiceIds, setBizServiceIds] = useState<string[]>([])
-  const [serviceView, setServiceView] = useState<{
-    suggested?: string[]
-    required?: boolean
-    split?: boolean
-    locked?: boolean
-    message?: string
-    service_id?: string
-    service_name?: string
-    services?: { id: string; name: string }[]
-  } | null>(null)
+  const [pickedService, setPickedService] = useState<{ scope: string; ids: string[] }>()
+  const [serviceResult, setServiceResult] = useState<{ key: string; scope: string; view?: ServiceView }>()
+  const [serviceRetry, retryService] = useState(0)
   const [structureLoading, setStructureLoading] = useState(false)
   const [structureRows, setStructureRows] = useState<{ name: string }[]>([])
   const [structureHint, setStructureHint] = useState('')
@@ -477,7 +463,7 @@ export default function DdlOrder() {
   }
 
   function onEnvOrTypeChange(patch: Partial<FormState>) {
-    setBizServiceIds([])
+    setPickedService(undefined)
     patchForm({
       ...patch,
       data_source_ids: [],
@@ -496,6 +482,7 @@ export default function DdlOrder() {
   }
 
   async function onDataSourcesChange(ids: string[]) {
+    setPickedService(undefined)
     patchForm({ data_source_ids: ids, db_name: '', assigned_to: '' })
     setApprovers([])
     resetCheck()
@@ -530,6 +517,7 @@ export default function DdlOrder() {
   }
 
   async function onDatabaseChange(v: string) {
+    setPickedService(undefined)
     patchForm({ db_name: v, assigned_to: '' })
     resetCheck()
     // dbRecords 已在选数据源时加载；显式传入避免闭包陈旧
@@ -817,59 +805,64 @@ export default function DdlOrder() {
     schedulePersist()
   }, [form, schedulePersist])
 
+  const target = {
+    ...pickPrimary(),
+    need_rollback: JSON.stringify({
+      data_source_ids: [...new Set(selectedDomainSources.map((d) => d.instance_id))],
+      data_sources: selectedDomainSources.map(({ instance_id, domain }) => ({ instance_id, domain })),
+      shard_db: form.shard_db,
+      shard_db_prefix: (form.shard_db_prefix || '').trim(),
+      shard_table: form.shard_table,
+      shard_table_prefix: (form.shard_table_prefix || '').trim(),
+    }),
+  }
+  const authEpoch = getAuthEpoch()
+  const serviceScope = JSON.stringify([authEpoch, form.env, target, source])
+  const pickScope = JSON.stringify([authEpoch, form.env, form.data_source_ids, target.database_id, target.db_name, source])
+  const serviceSQL = (form.sql_content || '').trim()
+  const serviceKey = JSON.stringify([serviceScope, serviceSQL, serviceRetry])
+  const hasTarget = !!target.instance_id && !!target.db_name
+  const currentService = hasTarget && serviceResult?.key === serviceKey ? serviceResult : undefined
+  const serviceView = serviceResult?.scope === serviceScope ? serviceResult.view : undefined
+  const serviceFailed = !!currentService && !currentService.view
+  const picked = pickedService?.scope === pickScope ? pickedService.ids
+    : source && origin?.change_services ? splitServiceIds(origin.change_services) : undefined
+  const { id: serviceID, hint: serviceHint } = resolveService(serviceView, picked, serviceFilter)
+  const prefixHint = form.shard_db && !form.shard_db_prefix?.trim() ? '请先填写分库前缀'
+    : form.shard_table && !form.shard_table_prefix?.trim() ? '请先填写分表前缀' : ''
+  const blocked = hasTarget ? prefixHint || serviceBlock(currentService?.view, serviceID, serviceFailed) : ''
   useEffect(() => {
-    let active=true
-    const timer = window.setTimeout(() => {
-      const f = formRef.current
-      if (!f.data_source_ids.length || !f.db_name) {
-        setServiceView(null)
-        if(!source)setBizServiceIds([])
-        return
+    if (!hasTarget || prefixHint) {
+      setServiceResult(undefined)
+      return
+    }
+    const ctrl = new AbortController()
+    const timer = window.setTimeout(async () => {
+      try {
+        const { data } = await api.post<{ data: ServiceView }>('/tickets/ddl-service',
+          { ...target, type: 'ddl', sql_content: serviceSQL },
+          { silent: true, signal: ctrl.signal })
+        if (ctrl.signal.aborted || authEpoch !== getAuthEpoch()) return
+        const view = data.data
+        if (typeof view?.required !== 'boolean') throw new Error('服务配置无效')
+        setServiceResult({ key: serviceKey, scope: serviceScope, view })
+      } catch {
+        if (!ctrl.signal.aborted && authEpoch === getAuthEpoch()) setServiceResult({ key: serviceKey, scope: serviceScope })
       }
-      const picked = (
-        selectedDomainSources.length
-          ? selectedDomainSources
-          : (f.data_source_ids.map((k) => parseSourceKey(k)).filter(Boolean) as { instance_id: string; domain: string }[])
-      ).map((p) => ({ instance_id: p.instance_id, domain: p.domain }))
-      const instanceIds = [...new Set(picked.map((d) => d.instance_id))]
-      const primary = picked[0]
-      api.post('/tickets/ddl-service', {
-        type: 'ddl',
-        instance_id: primary?.instance_id || '',
-        db_name: f.db_name,
-        sql_content: String(f.sql_content || ''),
-        need_rollback: JSON.stringify({
-          data_source_ids: instanceIds,
-          data_sources: picked,
-          domain: primary?.domain || '',
-          shard_db: f.shard_db,
-          shard_db_prefix: String(f.shard_db_prefix || '').trim(),
-          shard_table: f.shard_table,
-          shard_table_prefix: String(f.shard_table_prefix || '').trim(),
-        }),
-      }, { silent: true }).then(({ data }) => {
-        if(!active)return
-        const view = data.data || null
-        setServiceView(view)
-        if (view?.locked && view.service_id) setBizServiceIds(splitServiceIds(view.service_id))
-        else if (!view?.required) setBizServiceIds([])
-        else setBizServiceIds(old=>{
-          const keep=old.filter(id=>view.services?.some((s:{id:string})=>s.id===id))
-          return keep.length?keep:serviceFilter && view.suggested?.includes(serviceFilter)?[serviceFilter]:view.suggested?.length===1?view.suggested:[]
-        })
-      }).catch(() => {if(active)setServiceView(null)})
-    }, 400)
-    return () => {active=false;window.clearTimeout(timer)}
-  }, [
-    form.data_source_ids, form.db_name, form.sql_content, form.shard_db, form.shard_db_prefix,
-    form.shard_table, form.shard_table_prefix, selectedDomainSources,
-  ])
+    }, 250)
+    return () => { ctrl.abort(); window.clearTimeout(timer) }
+  }, [serviceKey, hasTarget, prefixHint])
 
-  const match=useDdlMatch(form.env==='prod', {
-    ...pickPrimary(), need_rollback:JSON.stringify({data_source_ids:selectedDomainSources.map(d=>d.instance_id),shard_db:form.shard_db,shard_db_prefix:(form.shard_db_prefix||'').trim(),shard_table:form.shard_table,shard_table_prefix:(form.shard_table_prefix||'').trim(),data_sources:selectedDomainSources.map(d=>({instance_id:d.instance_id,domain:d.domain}))}),
-    biz_service_id:serviceView?.required?(serviceView.locked?serviceView.service_id||joinServiceIds(bizServiceIds):joinServiceIds(bizServiceIds)):'',
-  },form.sql_content,source,sql=>patchForm({sql_content:sql}),prefix=>{antdForm.setFieldsValue({shard_table_prefix:prefix});patchForm({shard_table:true,shard_table_prefix:prefix})})
+  const match = useDdlMatch(
+    form.env === 'prod', { ...target, biz_service_id: serviceID }, blocked,
+    form.sql_content, source, (sql) => patchForm({ sql_content: sql }),
+    (prefix) => {
+      antdForm.setFieldsValue({ shard_table_prefix: prefix })
+      patchForm({ shard_table: true, shard_table_prefix: prefix })
+    },
+  )
   async function submit() {
+    if (blocked) { message.warning(blocked); return }
     if(match.invalid){message.warning('请选择可覆盖生产 SQL 的测试工单');return}
     try {
       await antdForm.validateFields()
@@ -893,14 +886,6 @@ export default function DdlOrder() {
     }
     if (!submitAllowed) {
       message.warning(submitDisabledReason)
-      return
-    }
-    if (serviceView?.required && serviceView.message) {
-      message.warning(serviceView.message)
-      return
-    }
-    if (serviceView?.required && !serviceView.locked && !bizServiceIds.length) {
-      message.warning('请选择服务')
       return
     }
     const rec = pickPrimary()
@@ -939,6 +924,10 @@ export default function DdlOrder() {
       is_debug: f.is_debug,
     }
     if (!(await match.confirm())) return
+    if (authEpoch !== getAuthEpoch()) {
+      message.warning('租户会话已变更，请重新选择数据库和服务')
+      return
+    }
     setSubmitting(true)
     try {
       const { data } = await api.post(
@@ -958,7 +947,7 @@ export default function DdlOrder() {
           approval_assignees: flowStages.length ? stageAssignees : undefined,
           scheduled_at: f.scheduled_at || '',
           need_rollback: JSON.stringify(extra),
-          biz_service_id: serviceView?.required ? (serviceView.locked ? serviceView.service_id || joinServiceIds(bizServiceIds) : joinServiceIds(bizServiceIds)) : '',
+          biz_service_id: serviceID,
         },
         { silent: true },
       )
@@ -1030,7 +1019,6 @@ export default function DdlOrder() {
           return
         }
         setOrigin(row)
-        setBizServiceIds(splitServiceIds(row.change_services||''))
         if (!restoreDraft()) {
           const sources = sourcesFromAccessDomains(filterAccessDomainsByGroup(domains, {
             groupCode: 'prod', groups: envGroupsRef.current, dbType: row.engine,
@@ -1234,7 +1222,7 @@ export default function DdlOrder() {
 
             {!!relatedServices.length && !source && <Form.Item label="按服务筛选库">
               <Select allowClear showSearch optionFilterProp="label" placeholder="全部可见库" options={relatedServices}
-                value={serviceFilter} onChange={v=>{filterService(v);setBizServiceIds(v?[v]:[]);void onDatabaseChange('')}}/>
+                value={serviceFilter} onChange={v=>{filterService(v);void onDatabaseChange('')}}/>
             </Form.Item>}
             <Form.Item label="数据库" name="db_name" rules={[{ required: true, message: '请选择数据库' }]}>
               <Select
@@ -1250,18 +1238,6 @@ export default function DdlOrder() {
                 options={dbNameOptions.map((d) => ({ value: d.value, label: d.label, search: d.value }))}
               />
             </Form.Item>
-
-            {form.env==='prod' && <Form.Item required label="关联测试工单">{match.panel}</Form.Item>}
-            {serviceView?.required && (
-              <Form.Item label="服务" required extra={serviceView.message || '只列出已授权给该库所属租户、并且在用的服务'}>
-                <ServicePick
-                  locked={!!serviceView.locked}
-                  services={(serviceView.services || []).map(s=>serviceView.suggested?.includes(s.id)?{...s,name:s.name+'（关联库）'}:s)}
-                  selected={serviceView.locked ? splitServiceIds(serviceView.service_id || '') : bizServiceIds}
-                  onChange={setBizServiceIds}
-                />
-              </Form.Item>
-            )}
 
             {!isStarRocks && (
               <>
@@ -1347,6 +1323,34 @@ export default function DdlOrder() {
                 )}
               </>
             )}
+
+            {serviceFailed && (
+              <Alert type="error" message="服务配置加载失败" action={
+                <Button size="small" onClick={() => retryService((n) => n + 1)}>重试</Button>
+              } />
+            )}
+            {serviceView?.required && (
+              <Form.Item label="服务" required extra={serviceView.message || serviceHint || '只列出已授权给该库所属租户、并且在用的服务'}>
+                <ServicePick
+                  locked={!currentService || !!serviceView.locked || !!serviceView.message}
+                  services={(serviceView.services || []).map(s=>serviceView.suggested?.includes(s.id)?{...s,name:s.name+'（关联库）'}:s)}
+                  selected={splitServiceIds(serviceID)}
+                  onChange={(ids) => setPickedService({ scope: pickScope, ids })}
+                />
+                {form.env === 'prod' && !source && currentService?.view && !serviceView.locked && !serviceView.message && target.database_id && (
+                  <DdlServiceHistory key={serviceID}
+                    request={{ ...target, sql_content: serviceSQL }} selection={serviceID} view={serviceView}
+                    selectedTickets={match.ids}
+                    apply={(ids, ticket) => {
+                      setPickedService({ scope: pickScope, ids })
+                      if (ticket) match.selectHistory(ticket, serviceID !== ids.join(','))
+                    }}
+                  />
+                )}
+              </Form.Item>
+            )}
+
+            {form.env==='prod' && <Form.Item required label="关联测试工单">{match.panel}</Form.Item>}
 
             {flowStages.length ? (
               <Form.Item label="审批流程">
@@ -1434,7 +1438,7 @@ export default function DdlOrder() {
                     <Button
                       type="primary"
                       loading={submitting}
-                      disabled={ticketFreeze.enabled || match.invalid || !submitAllowed || !!source && (!origin || !!sourceError)}
+                      disabled={ticketFreeze.enabled || !!blocked || match.invalid || !submitAllowed || !!source && (!origin || !!sourceError)}
                       onClick={submit}
                     >
                       提交

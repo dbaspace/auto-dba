@@ -220,7 +220,12 @@ func Analyze(src []Source, config map[string]Shards, prod []Part, s Shards) (Ana
 			}
 			q := avail[u.key]
 			if len(q) == 0 {
-				a.Remaining = append(a.Remaining, x.ID+" · "+u.parts[0].SQL)
+				part := u.parts[0]
+				text := part.SQL
+				if part.SummaryOnly {
+					text = fmt.Sprintf("第 %d 条测试 SQL（仅显示摘要）", part.Ord)
+				}
+				a.Remaining = append(a.Remaining, x.ID+" · "+text)
 				continue
 			}
 			j := q[0]

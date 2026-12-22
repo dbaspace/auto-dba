@@ -18,6 +18,8 @@ type Part struct {
 	Key  string `json:"-"`
 	Ord  int    `json:"ord"`
 	Used bool   `json:"used"`
+	// Use the original comparison key, but omit this source's SQL from reports.
+	SummaryOnly bool `json:"-"`
 }
 
 func Proof(raw string) ([]Part, error) {

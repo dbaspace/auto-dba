@@ -1,6 +1,6 @@
 import { publicationSQL, summarize } from './ddlRelease'
-import { useEffect, useState } from 'react'
-import { Alert, Button, Input, Modal, Select, Space, Table, Tabs } from 'antd'
+import { useEffect, useRef, useState } from 'react'
+import { Alert, Button, Input, Modal, Select, Space, Table, Tabs, message } from 'antd'
 import api, { getAuthEpoch } from '../../api/request'
 
 type Candidate = {
@@ -16,7 +16,10 @@ type Candidate = {
   user: string
   db: string
   at: string
-  parts: { sql: string; used: boolean; ord: number }[]
+  summary_only?: boolean
+  available?: number
+  total?: number
+  parts: { sql: string; used: boolean; ord: number }[] | null
 }
 export type Analysis = {
   Minimum: number
@@ -93,18 +96,26 @@ type Result = {
   message: string
 }
 
-export function historyRows(items: Candidate[], excluded: Candidate[], query: string) {
-  const matches = (t: Candidate) =>
-    !query ||
-    [t.no, t.db, t.user].some((value) => value.toLowerCase().includes(query)) ||
-    t.parts?.some((p) => p.sql.toLowerCase().includes(query))
-  const visible = items.filter(matches).sort(
-    (a, b) => Number(b.mine) - Number(a.mine) || b.score - a.score || b.matched - a.matched || b.at.localeCompare(a.at),
-  )
-  const unavailable = excluded.filter((t) => !t.published && matches(t))
-  const released = excluded.filter((t) => t.published && matches(t))
+export function historyRows(items: Candidate[], excluded: Candidate[], query: string, author = 'all') {
+  const names = [...new Set([...items, ...excluded].map((t) => t.user).filter(Boolean))].sort()
+  const authors = [
+    { value: 'all', label: '全部提交人' },
+    { value: 'mine', label: '仅看本人' },
+    ...names.map((name) => ({ value: 'user:' + name, label: name })),
+  ]
+  const matches = (t: Candidate) => {
+    if (author !== 'all' && (author === 'mine' ? !t.mine : author !== 'user:' + t.user)) return false
+    return !query ||
+      [t.no, t.db, t.user].some((value) => value.toLowerCase().includes(query)) ||
+      (!t.summary_only && t.parts?.some((p) => p.sql.toLowerCase().includes(query)))
+  }
+  const order = (a: Candidate, b: Candidate) =>
+    b.score - a.score || b.matched - a.matched || Number(b.mine) - Number(a.mine) || b.at.localeCompare(a.at)
+  const visible = items.filter(matches).sort(order)
+  const unavailable = excluded.filter((t) => !t.published && matches(t)).sort(order)
+  const released = excluded.filter((t) => t.published && matches(t)).sort(order)
   const matching = visible.filter((t) => (t.matched ?? t.score) > 0)
-  return { visible, unavailable, released, matching }
+  return { visible, unavailable, released, matching, authors }
 }
 
 export function useDdlMatch(
@@ -117,30 +128,41 @@ export function useDdlMatch(
     domain: string
     biz_service_id: string
   },
+  serviceBlock: string,
   sql: string,
   source: string,
   fill: (value: string) => void,
   applyPrefix: (name: string) => void,
 ) {
-  const scope = JSON.stringify([prod, target, source, getAuthEpoch()])
+  const { biz_service_id: service, ...database } = target
+  const epoch = getAuthEpoch()
+  const scope = JSON.stringify([prod, database, source, epoch])
+  const serviceScope = JSON.stringify([scope, service])
+  const verified = useRef<string>()
   const [ids, setIds] = useState<string[]>([])
   const [tab, setTab] = useState('available')
+  const [author, setAuthor] = useState('all')
   const [search, setSearch] = useState('')
   const [open, setOpen] = useState(false)
   const [result, setResult] = useState<Result & { scope: string; key: string }>()
   const query = search.trim().toLowerCase()
   const lookup = /^t[0-9a-f]{12}$/.test(query) ? query : ''
-  const key = JSON.stringify([scope, sql, ids, lookup])
-  const ready = prod && !!target.database_id
+  const key = JSON.stringify([serviceScope, sql, ids, lookup])
+  const ready = prod && !!target.database_id && !serviceBlock
+  useEffect(() => { setAuthor('all') }, [serviceScope])
   useEffect(() => {
-    setIds(ready && source ? [source] : [])
+    verified.current = undefined
+    setIds(prod && target.database_id && source ? [source] : [])
     setTab('available')
     setSearch('')
     setOpen(false)
     setResult(undefined)
   }, [scope])
   useEffect(() => {
-    if (!ready) return
+    if (!ready) {
+      setResult(undefined)
+      return
+    }
     const ctrl = new AbortController()
     const timer = setTimeout(async () => {
       try {
@@ -149,10 +171,22 @@ export function useDdlMatch(
           { ...target, test_ticket_ids: ids, sql_content: sql.trim() },
           { signal: ctrl.signal, silent: true, params: lookup ? { ticket_no: lookup } : undefined },
         )
-        if (!ctrl.signal.aborted) setResult({ ...data, scope, key })
+        if (ctrl.signal.aborted || getAuthEpoch() !== epoch) return
+        // Only a complete candidate scan can invalidate a previous selection.
+        if (data.excluded !== undefined) {
+          if (verified.current && verified.current !== serviceScope) {
+            const keep = ids.filter((id) => data.items?.some((t) => t.id === id))
+            if (keep.length < ids.length) {
+              setIds(keep)
+              message.warning('服务已变更，已移除 ' + (ids.length - keep.length) + ' 张不再可关联的测试工单')
+            }
+          }
+          verified.current = serviceScope
+        }
+        setResult({ ...data, scope: serviceScope, key })
       } catch {
-        if (!ctrl.signal.aborted)
-          setResult({ scope, key, items: [], message: '测试工单加载失败，请重新选择数据库', valid: false })
+        if (!ctrl.signal.aborted && getAuthEpoch() === epoch)
+          setResult({ scope: serviceScope, key, items: [], message: '测试工单加载失败，请重新选择数据库', valid: false })
       }
     }, 250)
     return () => {
@@ -160,12 +194,13 @@ export function useDdlMatch(
       ctrl.abort()
     }
   }, [key, ready])
-  const items = result?.scope === scope ? result.items || [] : []
-  const pending = result?.key !== key
+  const items = result?.scope === serviceScope ? result.items || [] : []
+  const pending = !ready || result?.key !== key
   const selected = items.filter((t) => ids.includes(t.id))
+  const summaryOnly = selected.some((t) => t.summary_only)
   const text = publicationSQL(items, ids)
-  const excluded = result?.scope === scope ? result.excluded || [] : []
-  const { visible, unavailable, released, matching } = historyRows(items, excluded, query)
+  const excluded = result?.scope === serviceScope ? result.excluded || [] : []
+  const { visible, unavailable, released, matching, authors } = historyRows(items, excluded, query, author)
   useEffect(() => {
     if (!lookup || pending) return
     const found = result?.excluded?.find((t) => t.no.toLowerCase() === lookup)
@@ -174,6 +209,7 @@ export function useDdlMatch(
   const available = tab === 'available'
   const filtered = available ? visible : tab === 'blocked' ? unavailable : released
   function emptyMessage() {
+    if (author !== 'all') return '当前提交人筛选下无匹配工单，可切换为全部提交人'
     if (query) {
       if (visible.length || unavailable.length || released.length) return '当前分类无搜索结果，请查看其他分类'
       if (result?.message?.includes('加载失败')) return result.message
@@ -189,8 +225,13 @@ export function useDdlMatch(
     fill(text)
     setOpen(false)
   }
-  const panel = !ready ? (
+  const panel = !target.database_id ? (
     '请先选择生产数据库'
+  ) : serviceBlock ? (
+    <Space direction="vertical" style={{ width: '100%' }}>
+      <Select disabled placeholder={serviceBlock} />
+      <Button disabled>选择测试工单（可多选）</Button>
+    </Space>
   ) : (
     <Space direction="vertical" style={{ width: '100%' }}>
       <Select
@@ -206,6 +247,7 @@ export function useDdlMatch(
         options={items.map((t) => ({ value: t.id, label: t.no }))}
       />
       <Button onClick={() => setOpen(true)}>选择测试工单（可多选）</Button>
+      {summaryOnly && <div>已选工单包含仅可查看摘要的记录，请自行填写生产 SQL。</div>}
       {!pending && result?.suggestion && (
         <Button type="link" onClick={() => applyPrefix(result.suggestion!)}>
           应用分表前缀 {result.suggestion}
@@ -251,10 +293,19 @@ export function useDdlMatch(
         />
         <Space direction="vertical" style={{ width: '100%', marginBottom: 12 }}>
           <Space wrap>
+            <Select
+              aria-label="筛选提交人"
+              showSearch
+              optionFilterProp="label"
+              style={{ width: 168 }}
+              options={authors}
+              value={author}
+              onChange={setAuthor}
+            />
             <Input.Search
               allowClear
               style={{ width: 360, maxWidth: '100%' }}
-              placeholder={available ? '搜索工单号、提交人、库名或 SQL' : '搜索工单号、提交人或库名'}
+              placeholder={available ? '搜索工单号、提交人、库名或可见 SQL' : '搜索工单号、提交人或库名'}
               value={search}
               onChange={(e) => setSearch(e.target.value)}
             />
@@ -267,6 +318,10 @@ export function useDdlMatch(
               </Button>
             )}
           </Space>
+          <div>可关联当前租户内不同提交人的测试工单。切换筛选条件会保留已选工单。</div>
+          {summaryOnly && (
+            <Alert type="info" message="所选工单包含仅可查看摘要的记录，可正常关联和比对。为避免遗漏，整组不自动填入 SQL。" />
+          )}
           {available && (
             <div>
               关联度按单张测试工单计算，覆盖率按生产 SQL 计算。同前缀分库需核对业务归属，关联不会扩大生产执行范围。
@@ -279,7 +334,7 @@ export function useDdlMatch(
         )}
         <Table<Candidate>
           size="small"
-          key={tab + query}
+          key={JSON.stringify([tab, query, author])}
           scroll={{ x: 1080 }}
           rowKey="id"
           loading={pending}
@@ -299,8 +354,9 @@ export function useDdlMatch(
             !available
               ? undefined
               : {
+                  rowExpandable: (t) => !t.summary_only && !!t.parts?.length,
                   expandedRowRender: (t) =>
-                    t.parts.map((p) => (
+                    t.summary_only ? null : t.parts?.map((p) => (
                       <pre key={p.ord} style={{ whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}>
                         {p.used ? '[已占用] ' : ''}
                         {p.sql}
@@ -312,11 +368,12 @@ export function useDdlMatch(
             {
               title: '测试工单',
               render: (_, t) => {
-                const first = t.parts?.find((p) => !p.used)
+                const first = !t.summary_only && t.parts?.find((p) => !p.used)
                 const change = first && summarize(first.sql)
                 return (
                   <>
                     {t.no}{t.mine ? '（本人）' : ''}
+                    {t.summary_only && <div style={{ color: '#666' }}>仅可查看摘要</div>}
                     {change && change.object !== '—' && (
                       <div style={{ color: '#666', maxWidth: 200, overflowWrap: 'anywhere' }}>
                         {change.summary.slice(0, 12)} · {change.object}
@@ -342,7 +399,8 @@ export function useDdlMatch(
             {
               title: '可发布',
               hidden: !available,
-              render: (_, t) => (!available ? '—' : t.parts.filter((p) => !p.used).length + '/' + t.parts.length),
+              render: (_, t) => !available ? '—' :
+                (t.available ?? t.parts?.filter((p) => !p.used).length ?? 0) + '/' + (t.total ?? t.parts?.length ?? 0),
             },
           ]}
         />
@@ -365,9 +423,16 @@ export function useDdlMatch(
         )
   return {
     ids,
+    selectHistory(id: string, replace: boolean) {
+      setIds((prev) => replace ? [id] : [...new Set([...prev, id])])
+      setAuthor('all')
+      setSearch('')
+      setTab('available')
+      setOpen(false)
+    },
     panel,
     confirm,
-    confirmation: result?.confirmation,
+    confirmation: pending ? undefined : result?.confirmation,
     invalid: prod && (!ready || pending || !result?.valid),
   }
 }

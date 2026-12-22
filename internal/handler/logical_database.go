@@ -1,6 +1,7 @@
 package handler
 
 import (
+	"auto-dba/internal/cdc"
 	"auto-dba/internal/ddlsvc"
 	"auto-dba/internal/middleware"
 	"auto-dba/internal/store"
@@ -257,7 +258,7 @@ func (h *TicketHandler) ddlBindings(owner string, req ticketSubmitReq) ([]string
 	for _, inst := range ddlDataSourceIDs(req.NeedRollback, req.InstanceID) {
 		found := false
 		for _, db := range dbs {
-			if db.InstanceID != inst || (prefix == "" && db.DBName != req.DBName) || (prefix != "" && !strings.HasPrefix(db.DBName, prefix)) {
+			if db.InstanceID != inst || (prefix == "" && db.DBName != req.DBName) || (prefix != "" && !cdc.MatchNumericShardName(db.DBName, prefix)) {
 				continue
 			}
 			found = true

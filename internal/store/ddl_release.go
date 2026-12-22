@@ -13,10 +13,12 @@ import (
 const PublicationKind = "publish_statements"
 
 type Publication struct {
-	Used                 []int           `json:"used,omitempty"`
-	Analysis             json.RawMessage `json:"analysis,omitempty"`
-	Confirmation         string          `json:"confirmation,omitempty"`
-	Rule                 string          `json:"rule,omitempty"`
+	Used         []int           `json:"used,omitempty"`
+	Analysis     json.RawMessage `json:"analysis,omitempty"`
+	Confirmation string          `json:"confirmation,omitempty"`
+	Rule         string          `json:"rule,omitempty"`
+	// Reproduce the submitted report when rechecking the frozen publication.
+	SummaryOnly          bool `json:"summary_only,omitempty"`
 	TestVersion, Total   int
 	Ordinals, Production []int
 	TestHash             string

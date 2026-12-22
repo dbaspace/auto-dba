@@ -200,11 +200,13 @@ export function automaticCandidate(policy:string,items?:{id:string;grade:string}
 
 // The backend returns tickets in execution order, independent of click order.
 export function publicationSQL(
-  items: { id: string; parts: { sql: string; used: boolean }[] }[],
+  items: { id: string; summary_only?: boolean; parts: { sql: string; used: boolean }[] | null }[],
   ids: string[],
 ) {
-  return items
-    .filter(t => ids.includes(t.id))
-    .flatMap(t => t.parts.filter(p => !p.used).map(p => p.sql.endsWith(';') ? p.sql : p.sql + '\n;'))
+  const selected = items.filter(t => ids.includes(t.id))
+  // A partial fill would silently drop changes from summary-only tickets.
+  if (selected.length !== ids.length || selected.some(t => t.summary_only || !t.parts?.length)) return ''
+  return selected
+    .flatMap(t => (t.parts || []).filter(p => !p.used).map(p => p.sql.endsWith(';') ? p.sql : p.sql + '\n;'))
     .join('\n')
 }

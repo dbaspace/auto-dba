@@ -56,9 +56,9 @@ type DDLServiceRow struct {
 	ServiceID          string
 }
 
-func (d *DB) ListDDLServiceRows(tenantID string) ([]DDLServiceRow, error) {
+func (d *DB) ListDDLServiceRows(tenantID, dbName string) ([]DDLServiceRow, error) {
 	rows, err := d.Query(`SELECT COALESCE(sql_content,''), COALESCE(need_rollback,''), COALESCE(biz_service_id,''),COALESCE(instance_id,''),COALESCE(db_name,'')
- FROM tbl_issues WHERE issue_type=? AND COALESCE(biz_service_id,'')<>'' AND tenant_id=?`, IssueTypeDDL, tenantID)
+ FROM tbl_issues WHERE issue_type=? AND COALESCE(biz_service_id,'')<>'' AND tenant_id=? AND db_name=?`, IssueTypeDDL, tenantID, dbName)
 	if err != nil {
 		return nil, err
 	}
