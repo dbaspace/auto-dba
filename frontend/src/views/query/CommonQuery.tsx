@@ -51,6 +51,7 @@ import { prefetchQueryCatalog, readQueryTreeCache, refreshQueryCatalog } from '.
 import { queryFavoriteKey, queryHistoryKey, queryWorkspaceKey, readQueryWorkspace, writeQueryWorkspace } from './querySession'
 import { sqlToExecute } from './sqlToExecute'
 import DbTypeIcon from '../../components/DbTypeIcon'
+import { QueryFontSize, useQueryFontSize } from './QueryFontSize'
 import SqlEditor from '../../components/SqlEditor'
 import { useQuerySuggest, type SuggestEnv } from './useQuerySuggest'
 import { newClientRequestID } from '../../utils/clientRequestId'
@@ -472,6 +473,7 @@ export default function CommonQuery() {
   const authUser = useAppSelector((s) => s.auth.user) as { id?: string; current_tenant?: { id?: string } }
   const tenantId = String(authUser?.current_tenant?.id || '')
   const userId = String(authUser?.id || '')
+  const fontSize = useQueryFontSize(userId)
   const workspaceReady = Boolean(userId && tenantId)
   const workspaceStoreKey = workspaceReady ? queryWorkspaceKey(userId, tenantId) : ''
   const favStoreKey = queryFavoriteKey(tenantId)
@@ -518,6 +520,7 @@ export default function CommonQuery() {
     apply: () => {},
   })
   const suggest = useQuerySuggest(suggestEnv, () => sqlBoxRef.current)
+  useLayoutEffect(() => suggest.onScroll(), [fontSize.size])
   const clickSelectionRef = useRef<{ start: number; end: number; text: string; sql: string; key: string } | null>(null)
   const runPointerDownRef = useRef(false)
   const selectionRestoreRef = useRef<{ start: number; end: number; sql: string } | null>(null)
@@ -2541,12 +2544,14 @@ export default function CommonQuery() {
                       <span className="env-swap" onClick={cycleEnv} title="切换到下一个环境">⇄</span>
                     ) : null}
                     <DbTypeIcon type={current?.dbType} size={16} />
-                    <span className="db-name">
+                    <span className="db-name" title={[current?.dbName, current?.tag].filter(Boolean).join(' · ')}>
                       {current?.dbName}
                       {current?.tag ? <span>({current.tag})</span> : null}
                     </span>
+                    <QueryFontSize {...fontSize} />
                   </div>
                   <SqlEditor
+                    fontSize={fontSize.size}
                     ref={sqlBoxRef}
                     flushRef={flushSqlRef}
                     deferCommit

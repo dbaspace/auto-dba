@@ -1,5 +1,6 @@
 import React, { forwardRef, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { highlightSql } from '../utils/highlightSql'
+import { caretViewport } from '../utils/textareaCaret'
 import './SqlEditor.css'
 
 const COMMIT_MS = 300
@@ -17,6 +18,7 @@ export type SqlEditorProps = {
   flushRef?: React.MutableRefObject<(() => void) | null>
   placeholder?: string
   className?: string
+  fontSize?: number
   minRows?: number
   disabled?: boolean
   onKeyDown?: React.KeyboardEventHandler<HTMLTextAreaElement>
@@ -38,6 +40,7 @@ const SqlEditor = forwardRef<HTMLTextAreaElement, SqlEditorProps>(function SqlEd
     flushRef,
     placeholder,
     className,
+    fontSize,
     minRows = 16,
     disabled,
     onKeyDown,
@@ -178,6 +181,31 @@ const SqlEditor = forwardRef<HTMLTextAreaElement, SqlEditorProps>(function SqlEd
     pre.scrollTop = ta.scrollTop
     pre.scrollLeft = ta.scrollLeft
   }, [])
+
+  // 在同一次布局中读取旧位置、调整两层字号，再按新换行恢复视口。
+  useLayoutEffect(() => {
+    const ta = localRef.current
+    const host = ta?.parentElement
+    if (!ta || !host || fontSize == null) return
+    const range = ta.scrollHeight - ta.clientHeight
+    const progress = range > 0 ? ta.scrollTop / range : 0
+    const top = ta.getBoundingClientRect().top
+    const caret = document.activeElement === ta ? caretViewport(ta) : null
+    const visible = caret && caret.top >= top && caret.top < top + ta.clientHeight
+
+    host.style.setProperty('--sql-font-size', fontSize + 'px')
+    host.style.setProperty('--sql-line-height', Math.round(fontSize * 1.6) + 'px')
+    if (progress >= 1) {
+      ta.scrollTop = ta.scrollHeight
+    } else if (visible && caret) {
+      const next = caretViewport(ta)
+      const offset = Math.min(caret.top - top, ta.clientHeight - next.lineHeight)
+      ta.scrollTop += next.top - top - offset
+    } else {
+      ta.scrollTop = progress * (ta.scrollHeight - ta.clientHeight)
+    }
+    syncScroll()
+  }, [fontSize, syncScroll])
 
   // 更新高亮或重新显示编辑器时，两层的滚动范围可能变化但不触发输入框滚动。
   useLayoutEffect(syncScroll, [syncScroll, text, syncKey])

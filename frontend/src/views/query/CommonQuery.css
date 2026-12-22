@@ -260,8 +260,20 @@
   display: flex;
   align-items: center;
   gap: 8px;
-  padding: 12px 20px;
+  padding: 10px 20px;
   flex-shrink: 0;
+}
+.db-meta .db-name {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.query-font-size {
+  display: flex;
+  flex: none;
+  margin-left: auto;
+  align-items: center;
+  gap: 4px;
 }
 .db-name { font-size: 14px; color: var(--app-text, #111827); }
 .env-tag-btn { cursor: pointer; }
@@ -338,6 +350,8 @@
   min-height: 100%;
   height: 100%;
   padding: 0 20px 12px;
+  font-size: var(--sql-font-size, 13px);
+  line-height: var(--sql-line-height, 21px);
   resize: none;
   font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
 }
