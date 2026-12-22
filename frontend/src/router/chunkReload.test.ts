@@ -7,7 +7,9 @@ import {
   handleVitePreloadError,
   isChunkLoadError,
   reloadForStaleChunkManual,
-  showStaleChunkDomFallback,
+  failedAsset,
+  newerEntry,
+  reloadOnceForStaleChunk,
   staleChunkReloadURL,
 } from './chunkReload'
 import { pageErrorKind } from './PageErrorBoundary'
@@ -144,90 +146,89 @@ describe('pageErrorKind', () => {
   })
 })
 
-describe('handleVitePreloadError', () => {
+describe('分包加载与版本检查', () => {
+  const current = '/assets/index-old.js'
+  const asset = '/assets/DdlOrder-old.js'
+  const error = new TypeError('Failed to fetch dynamically imported module: https://app.test' + asset)
+  const request = vi.fn()
+  const replace = vi.fn()
+  const dispatchEvent = vi.fn()
   beforeEach(() => {
+    vi.stubEnv('DEV', false)
     vi.stubGlobal('sessionStorage', memoryStorage())
+    vi.stubGlobal('navigator', { onLine: true })
+    vi.stubGlobal('window', {
+      location: { origin: 'https://app.test', pathname: '/', hash: '#/ops/ddl?secret=1', replace },
+      dispatchEvent: dispatchEvent.mockReturnValue(true),
+    })
+    vi.stubGlobal('document', { querySelector: () => ({ getAttribute: () => current }) })
+    vi.stubGlobal('fetch', request)
   })
   afterEach(() => {
     vi.unstubAllGlobals()
+    vi.unstubAllEnvs()
     vi.restoreAllMocks()
+    vi.resetAllMocks()
   })
 
-  it('always preventDefault; shows DOM fallback when auto reload already used', () => {
-    sessionStorage.setItem(CHUNK_RELOAD_KEY, String(Date.now()))
-    const nodes: { id: string; html: string; click?: () => void }[] = []
-    const body = {
-      appendChild(node: { id: string }) {
-        nodes.push(node as { id: string; html: string })
-        return node
-      },
-    }
-    vi.stubGlobal('document', {
-      getElementById(id: string) {
-        if (id === 'auto-dba-stale-chunk-fallback') return nodes.find((n) => n.id === id) || null
-        if (id === 'auto-dba-stale-chunk-reload') {
-          return {
-            addEventListener(_ev: string, fn: () => void) {
-              const host = nodes.find((n) => n.id === 'auto-dba-stale-chunk-fallback')
-              if (host) host.click = fn
-            },
-          }
-        }
-        return null
-      },
-      createElement(_tag: string) {
-        const el: { id: string; html: string; style: { cssText: string }; setAttribute: () => void; innerHTML: string } = {
-          id: '',
-          html: '',
-          style: { cssText: '' },
-          setAttribute() {},
-          get innerHTML() {
-            return this.html
-          },
-          set innerHTML(v: string) {
-            this.html = v
-          },
-        }
-        return el
-      },
-      body,
-    })
-    const preventDefault = vi.fn()
-    handleVitePreloadError({ preventDefault } as unknown as Event)
-    expect(preventDefault).toHaveBeenCalledTimes(1)
-    expect(nodes.some((n) => n.id === 'auto-dba-stale-chunk-fallback')).toBe(true)
-    expect(nodes[0]?.html).toContain('页面资源已更新')
+  function updated() {
+    request.mockResolvedValueOnce({ status: 404 })
+      .mockResolvedValueOnce(new Response('<script type="module" src="/assets/index-next.js"></script>'))
+      .mockResolvedValueOnce(new Response('', { headers: { 'content-type': 'application/javascript' } }))
+  }
+
+  it('keeps execution errors visible to the tab boundary without leaking route parameters', async () => {
+    const log = vi.spyOn(console, 'error').mockImplementation(() => {})
+    const payload = new ReferenceError('missing variable')
+    const event = Object.assign(new Event('vite:preloadError', { cancelable: true }), { payload })
+    handleVitePreloadError(event)
+    expect(event.defaultPrevented).toBe(false)
+    expect(log).toHaveBeenCalledWith(expect.any(String), expect.objectContaining({
+      error: 'missing variable', route: '#/ops/ddl', entry: current,
+    }))
+    expect(await reloadOnceForStaleChunk(payload)).toBe(false)
+    expect(request).not.toHaveBeenCalled()
   })
 
-  it('showStaleChunkDomFallback is idempotent', () => {
-    const appended: string[] = []
-    const existing: { id: string } | null = null
-    let created: { id: string } | null = null
-    vi.stubGlobal('document', {
-      getElementById(id: string) {
-        if (id === 'auto-dba-stale-chunk-fallback') return existing || created
-        return null
-      },
-      createElement() {
-        created = { id: '' }
-        return {
-          id: '',
-          style: { cssText: '' },
-          setAttribute() {},
-          set innerHTML(_v: string) {},
-        }
-      },
-      body: {
-        appendChild(node: { id: string }) {
-          appended.push(node.id || 'auto-dba-stale-chunk-fallback')
-          created = { id: 'auto-dba-stale-chunk-fallback' }
-          node.id = 'auto-dba-stale-chunk-fallback'
-          return node
-        },
-      },
-    })
-    showStaleChunkDomFallback()
-    showStaleChunkDomFallback()
-    expect(appended).toHaveLength(1)
+  it('recognizes Vite CSS and JS failures, excluding external addresses', () => {
+    expect(failedAsset(error)).toBe(asset)
+    const css = new Error('Unable to preload CSS for /assets/foo-bar.css?v=123')
+    expect(pageErrorKind(css)).toBe('chunk')
+    expect(failedAsset(css)).toBe('/assets/foo-bar.css')
+    expect(failedAsset('https://other.test/assets/foo.js')).toBe('')
+  })
+
+  it('does not reload on offline, temporary or same-version errors', async () => {
+    vi.stubGlobal('navigator', { onLine: false })
+    expect(await newerEntry(asset, current)).toBe('')
+    expect(request).not.toHaveBeenCalled()
+    vi.stubGlobal('navigator', { onLine: true })
+    request.mockRejectedValueOnce(new Error('network')).mockResolvedValueOnce({ status: 502 })
+      .mockResolvedValueOnce({ status: 410 }).mockResolvedValueOnce(new Response('<script src="/assets/index-old.js">'))
+    for (let i = 0; i < 3; i++) expect(await reloadOnceForStaleChunk(error)).toBe(false)
+    expect(replace).not.toHaveBeenCalled()
+  })
+
+  it('blocks HTML returned instead of the new entry', async () => {
+    request.mockResolvedValueOnce({ status: 404 })
+      .mockResolvedValueOnce(new Response('<script src="/assets/index-next.js">'))
+      .mockResolvedValueOnce(new Response('<html>', { headers: { 'content-type': 'text/html' } }))
+    expect(await reloadOnceForStaleChunk(error)).toBe(false)
+  })
+
+  it('allows pending draft storage to veto a reload', async () => {
+    updated()
+    dispatchEvent.mockReturnValueOnce(false)
+    expect(await reloadOnceForStaleChunk(error)).toBe(false)
+    expect(replace).not.toHaveBeenCalled()
+  })
+
+  it('refreshes once per confirmed target even after a slow reload', async () => {
+    updated()
+    expect(await reloadOnceForStaleChunk(error)).toBe(true)
+    sessionStorage.setItem(CHUNK_RELOAD_KEY, String(Date.now() - 60000))
+    updated()
+    expect(await reloadOnceForStaleChunk(error)).toBe(false)
+    expect(replace).toHaveBeenCalledTimes(1)
   })
 })

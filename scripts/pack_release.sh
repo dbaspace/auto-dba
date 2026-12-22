@@ -72,6 +72,13 @@ build_frontend() {
   fi
 }
 
+package_frontend() {
+  need_cmd python3
+  cp -a frontend/dist "$1/dist"
+  cp scripts/frontend_release.py "$1/"
+  python3 "$1/frontend_release.py" manifest "$1/dist"
+}
+
 build_backend() {
   need_cmd go
   echo "[pack] go build GOOS=${GOOS} GOARCH=${GOARCH}"
@@ -227,14 +234,18 @@ if [[ "$MODE" == "frontend" ]]; then
   rm -rf "$STAGE"
   mkdir -p "$STAGE"
   build_frontend
-  cp -a frontend/dist "$STAGE/dist"
+  package_frontend "$STAGE"
   if [[ -f deploy/nginx.conf.example ]]; then
     cp -a deploy/nginx.conf.example "$STAGE/"
   fi
   cat >"$STAGE/README-RELEASE.txt" <<EOF
 KeePlus 前端静态包（给 Nginx / CDN）
 ====================================
-目录 dist/ 为 Vite 构建产物。
+目录 dist/ 为 Vite 构建产物。先在所有节点执行第一步，再逐台执行第二步。
+  python3 frontend_release.py stage dist /opt/auto-dba/frontend/dist
+  python3 frontend_release.py activate dist /opt/auto-dba/frontend/dist
+  python3 frontend_release.py verify dist https://实际站点域名
+不要直接覆盖在线目录或删除旧 assets。
 
 Nginx 示例见 nginx.conf.example：
   - root 指向本包 dist/
@@ -294,7 +305,7 @@ mkdir -p "$STAGE/bin" "$STAGE/frontend" "$STAGE/config"
 build_frontend
 build_backend
 build_agents
-cp -a frontend/dist "$STAGE/frontend/dist"
+package_frontend "$STAGE/frontend"
 cp -a bin/auto-dba "$STAGE/bin/auto-dba"
 cp -a bin/keeplus "$STAGE/bin/keeplus"
 build_keeplus_downloads "$STAGE/assets/keeplus"

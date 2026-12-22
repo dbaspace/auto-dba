@@ -1255,42 +1255,7 @@ export default function CommonQuery() {
   // persist
   useEffect(() => {
     if (!workspaceReady || appliedWorkspaceKey !== workspaceStoreKey) return
-    try {
-      const payload = {
-        activeKey,
-        leftWidth,
-        editorHeight,
-        histWidth,
-        tabs: tabs.map((t) => ({
-          key: t.key,
-          dbId: t.dbId,
-          dbName: t.dbName,
-          dbType: t.dbType,
-          env: t.env,
-          instanceId: t.instanceId,
-          tag: t.tag,
-          table: t.table,
-          sql: t.sql,
-          ts: t.ts,
-          favId: t.favId || '',
-          alias: t.alias || '',
-          executedSql: t.executedSql || '',
-          error: t.error || '',
-          result: t.result && (t.result.rows?.length || 0) <= 200 ? t.result : null,
-        })),
-      }
-      try {
-        writeQueryWorkspace(userId, tenantId, JSON.stringify(payload))
-      } catch {
-        payload.tabs = payload.tabs.map((t) => ({ ...t, result: null }))
-        try { writeQueryWorkspace(userId, tenantId, JSON.stringify(payload)) } catch { /* ignore */ }
-      }
-    } catch { /* ignore */ }
-    return () => {
-      const live = sqlLiveRef.current
-      if (!live) return
-      const list = tabs.map((t) => (t.key === live.key && t.sql !== live.sql ? { ...t, sql: live.sql } : t))
-      if (list.every((t, i) => t.sql === tabs[i]?.sql)) return
+    function persist(list: TabItem[]) {
       try {
         const payload = {
           activeKey,
@@ -1319,9 +1284,28 @@ export default function CommonQuery() {
           writeQueryWorkspace(userId, tenantId, JSON.stringify(payload))
         } catch {
           payload.tabs = payload.tabs.map((t) => ({ ...t, result: null }))
-          try { writeQueryWorkspace(userId, tenantId, JSON.stringify(payload)) } catch { /* ignore */ }
+          writeQueryWorkspace(userId, tenantId, JSON.stringify(payload))
         }
-      } catch { /* ignore */ }
+        return true
+      } catch { return false }
+    }
+    persist(tabs)
+    // 页面跳转不会保证 React 执行卸载清理，刷新前同步保存尚未提交的输入。
+    function saveBeforeReload(event: Event) {
+      const sql = sqlBoxRef.current?.value
+      if (event.type === 'pagehide' && !tabs.some(t => t.key === activeKey && sql != null && sql !== t.sql)) return
+      const list = tabs.map(t => t.key === activeKey && sql != null ? { ...t, sql } : t)
+      if (!persist(list)) event.preventDefault()
+    }
+    window.addEventListener('keeplus:before-chunk-reload', saveBeforeReload)
+    window.addEventListener('pagehide', saveBeforeReload)
+    return () => {
+      window.removeEventListener('keeplus:before-chunk-reload', saveBeforeReload)
+      window.removeEventListener('pagehide', saveBeforeReload)
+      const live = sqlLiveRef.current
+      if (live && tabs.some(t => t.key === live.key && t.sql !== live.sql)) {
+        persist(tabs.map(t => t.key === live.key ? { ...t, sql: live.sql } : t))
+      }
     }
   }, [tabs, activeKey, leftWidth, editorHeight, histWidth, workspaceStoreKey, workspaceReady, appliedWorkspaceKey, userId, tenantId])
 

@@ -4,7 +4,7 @@ export const CHUNK_RELOAD_WINDOW_MS = 10_000
 
 export function isChunkLoadError(err: unknown): boolean {
   const msg = err instanceof Error ? `${err.name} ${err.message}` : String(err ?? '')
-  return /Failed to fetch dynamically imported module|error loading dynamically imported module|Importing a module script failed|ChunkLoadError/i.test(msg)
+  return /Failed to fetch dynamically imported module|error loading dynamically imported module|Importing a module script failed|Unable to preload CSS for|ChunkLoadError/i.test(msg)
 }
 
 /** 窗口内已刷新过则返回 null，否则返回要写入的时间戳。 */
@@ -27,12 +27,68 @@ function openStaleChunkDocument(): void {
   window.location.replace(staleChunkReloadURL(window.location, Date.now()))
 }
 
-export function reloadOnceForStaleChunk(): boolean {
-  if (import.meta.env.DEV) return false
-  let stamp: string | null
+function entryPath(): string {
+  return document.querySelector<HTMLScriptElement>('script[type="module"][src^="/assets/index-"]')?.getAttribute('src') || ''
+}
+
+// 只探测本应用的静态文件，日志不携带路由参数和资源查询串。
+export function failedAsset(error: unknown): string {
+  const message = error instanceof Error ? error.message : String(error ?? '')
+  const address = message.match(/(?:https?:\/\/[^\s/]+)?\/assets\/[\w.-]+\.(?:js|css)\b/i)?.[0]
+  if (!address) return ''
   try {
-    stamp = claimChunkReload(sessionStorage.getItem(CHUNK_RELOAD_KEY), Date.now())
-    if (!stamp) return false
+    const url = new URL(address, window.location.origin)
+    return url.origin === window.location.origin ? url.pathname : ''
+  } catch {
+    return ''
+  }
+}
+
+export function handleVitePreloadError(event: Event): void {
+  // 不调用 preventDefault，让 Vite 将原始异常传给 lazy 和当前页签的错误边界。
+  const error = (event as Event & { payload?: unknown }).payload
+  console.error('[KeePlus] 页面模块加载失败', {
+    entry: entryPath(), asset: failedAsset(error), route: window.location.hash.split('?')[0],
+    error: errorSummary(error),
+  })
+}
+
+export function errorSummary(error: unknown): string {
+  return String(error instanceof Error ? error.message : error ?? '')
+    .replace(/[?#][^\s]*/g, '').slice(0, 300)
+}
+
+export async function newerEntry(asset: string, current: string): Promise<string> {
+  if (!asset || !current || navigator.onLine === false) return ''
+  const controller = new AbortController()
+  const timer = setTimeout(() => controller.abort(), 4000)
+  const options = { cache: 'no-store', redirect: 'error', signal: controller.signal } as const
+  try {
+    const result = await fetch(asset, { ...options, method: 'HEAD' })
+    if (result.status !== 404 && result.status !== 410) return ''
+    const index = await fetch('/?_=' + Date.now(), options)
+    if (!index.ok) return ''
+    const next = (await index.text()).match(/<script\b[^>]*\bsrc=["'](\/assets\/index-[\w-]+\.js)["']/i)?.[1]
+    if (!next || next === current) return ''
+    const script = await fetch(next, { ...options, method: 'HEAD' })
+    return script.ok && /javascript/i.test(script.headers.get('content-type') || '') ? next : ''
+  } catch {
+    return ''
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
+export async function reloadOnceForStaleChunk(error: unknown): Promise<boolean> {
+  if (import.meta.env.DEV || !isChunkLoadError(error)) return false
+  const route = window.location.href
+  const target = await newerEntry(failedAsset(error), entryPath())
+  if (!target || window.location.href !== route) return false
+  try {
+    const stamp = claimChunkReload(sessionStorage.getItem(CHUNK_RELOAD_KEY), Date.now())
+    if (!stamp || sessionStorage.getItem(TARGET_KEY) === target) return false
+    if (!window.dispatchEvent(new Event('keeplus:before-chunk-reload', { cancelable: true }))) return false
+    sessionStorage.setItem(TARGET_KEY, target)
     sessionStorage.setItem(CHUNK_RELOAD_KEY, stamp)
   } catch {
     return false
@@ -41,10 +97,13 @@ export function reloadOnceForStaleChunk(): boolean {
   return true
 }
 
+const TARGET_KEY = CHUNK_RELOAD_KEY + '-target'
+
 /** 只删自动刷新标记，不动查询窗草稿、Tab、登录态等其它键。 */
 export function clearChunkReloadStamp(): void {
   try {
     sessionStorage.removeItem(CHUNK_RELOAD_KEY)
+    sessionStorage.removeItem(TARGET_KEY)
   } catch {
     /* ignore */
   }
@@ -54,35 +113,4 @@ export function clearChunkReloadStamp(): void {
 export function reloadForStaleChunkManual(): void {
   clearChunkReloadStamp()
   openStaleChunkDocument()
-}
-
-const STALE_CHUNK_DOM_ID = 'auto-dba-stale-chunk-fallback'
-
-/** 壳层未挂载或 vite preload 失败且已自动刷新过时，用原生 DOM 兜底，避免白屏。 */
-export function showStaleChunkDomFallback(): void {
-  if (typeof document === 'undefined') return
-  if (document.getElementById(STALE_CHUNK_DOM_ID)) return
-  const root = document.createElement('div')
-  root.id = STALE_CHUNK_DOM_ID
-  root.setAttribute('role', 'alert')
-  root.style.cssText =
-    'position:fixed;inset:0;z-index:99999;display:grid;place-items:center;padding:24px;background:#fff;font-family:system-ui,sans-serif;color:#1f2937'
-  root.innerHTML = `
-    <div style="max-width:420px;text-align:center">
-      <div style="font-size:20px;font-weight:600;margin-bottom:8px">页面资源已更新</div>
-      <div style="font-size:14px;color:#667085;margin-bottom:20px;line-height:1.5">请刷新后再打开。不会清理查询窗口、已打开的页签和登录状态。</div>
-      <button type="button" id="auto-dba-stale-chunk-reload" style="appearance:none;border:0;border-radius:6px;background:#1677ff;color:#fff;padding:8px 20px;font-size:14px;cursor:pointer">刷新页面</button>
-    </div>
-  `
-  document.body.appendChild(root)
-  document.getElementById('auto-dba-stale-chunk-reload')?.addEventListener('click', () => {
-    reloadForStaleChunkManual()
-  })
-}
-
-/** vite:preloadError：始终 preventDefault；能自动刷新则刷新，否则出 DOM 兜底。 */
-export function handleVitePreloadError(event: Event): void {
-  event.preventDefault()
-  if (reloadOnceForStaleChunk()) return
-  showStaleChunkDomFallback()
 }

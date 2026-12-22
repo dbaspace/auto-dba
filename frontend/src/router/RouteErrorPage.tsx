@@ -6,7 +6,7 @@ import { GenericPageErrorFallback, StaleChunkFallback } from './StaleChunkFallba
 export default function RouteErrorPage() {
   const err = useRouteError()
   if (isChunkLoadError(err)) {
-    return <StaleChunkFallback />
+    return <StaleChunkFallback error={err} />
   }
   let title = '页面出错了'
   let detail = ''

@@ -338,6 +338,22 @@ README-RELEASE.txt
 2. Nginx `root` 指向前端包的 `dist/`，`/api/` 反代后端（见 [`deploy/nginx.conf.example`](../deploy/nginx.conf.example)）
 3. 浏览器访问 Nginx 端口（如 80），不是 5174
 
+### 单独更新前端
+
+前端包或一体包解压到独立的暂存目录。使用 Python 3.7+，进入包含 `frontend_release.py` 的目录。一体包中该目录为 `frontend/`。目标路径应指向 Nginx 或 Go 实际读取的静态目录。
+
+```bash
+# 所有节点使用同一份包，全部 stage 成功后再逐台 activate
+python3 frontend_release.py stage dist /opt/auto-dba/frontend/dist
+python3 frontend_release.py activate dist /opt/auto-dba/frontend/dist
+# 切换完成后通过实际域名验证，包含首页、懒加载资源和缓存头
+python3 frontend_release.py verify dist https://your-host.example
+```
+
+发布时保留旧哈希文件。脚本逐个核对目标文件，再原子替换首页。缺文件或同名资源内容冲突会阻止切换。回滚时使用上个已校验的包重复这两步。脚本不自动清理历史资源，按磁盘容量和用户页面最长保留时间安排清理，至少保留当前版本和前两个版本。
+
+通过 APISIX 访问时，检查网关是否透传首页的 `Cache-Control: no-cache, must-revalidate` 及哈希资源的 `immutable`。确认 `/assets/` 缺失文件返回 404，支持 GET 和 HEAD。页面刷新逻辑只在旧文件返回 404 或 410、首页入口发生变化且新入口可用时自动重载。其他情况查看浏览器控制台的「页面模块加载失败」记录。
+
 ## 方式 D：Docker
 
 ```bash

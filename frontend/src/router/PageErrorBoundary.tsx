@@ -1,5 +1,5 @@
 import React from 'react'
-import { isChunkLoadError } from './chunkReload'
+import { errorSummary, isChunkLoadError } from './chunkReload'
 import { GenericPageErrorFallback, StaleChunkFallback } from './StaleChunkFallback'
 
 export type PageErrorKind = 'chunk' | 'generic'
@@ -26,12 +26,8 @@ export default class PageErrorBoundary extends React.Component<
     if (error == null) return this.props.children
     const fullViewport = this.props.fullViewport !== false
     if (pageErrorKind(error) === 'chunk') {
-      return <StaleChunkFallback fullViewport={fullViewport} />
+      return <StaleChunkFallback error={error} fullViewport={fullViewport} />
     }
-    let title = '页面出错了'
-    let detail = ''
-    if (error instanceof Error) detail = error.message
-    else if (error != null) detail = String(error)
-    return <GenericPageErrorFallback title={title} detail={detail} fullViewport={fullViewport} />
+    return <GenericPageErrorFallback detail={errorSummary(error)} fullViewport={fullViewport} />
   }
 }

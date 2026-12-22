@@ -1,9 +1,8 @@
 import React from 'react'
 import { Button, Result, Typography } from 'antd'
-import { reloadForStaleChunkManual } from './chunkReload'
+import { errorSummary, reloadForStaleChunkManual } from './chunkReload'
 
-/** 发版后分包失效：中文说明 + 手动刷新（只清 CHUNK_RELOAD_KEY）。 */
-export function StaleChunkFallback({ fullViewport = true }: { fullViewport?: boolean }) {
+export function StaleChunkFallback({ error, fullViewport = true }: { error: unknown; fullViewport?: boolean }) {
   return (
     <div
       style={{
@@ -15,11 +14,18 @@ export function StaleChunkFallback({ fullViewport = true }: { fullViewport?: boo
     >
       <Result
         status="warning"
-        title="页面资源已更新"
-        subTitle="请刷新后再打开。不会清理查询窗口、已打开的页签和登录状态。"
+        title="页面资源加载失败"
+        subTitle={
+          <>
+            请检查网络后重试。刷新会重新加载整个页面，请先保存其他页签的工作。
+            <Typography.Paragraph type="secondary" style={{ maxWidth: 520, overflowWrap: 'anywhere' }}>
+              {errorSummary(error)}
+            </Typography.Paragraph>
+          </>
+        }
         extra={
           <Button type="primary" onClick={() => reloadForStaleChunkManual()}>
-            刷新页面
+            刷新页面重试
           </Button>
         }
       />
@@ -57,7 +63,7 @@ export function GenericPageErrorFallback({
         }
         extra={
           <Button type="primary" onClick={() => reloadForStaleChunkManual()}>
-            刷新页面
+            刷新页面重试
           </Button>
         }
       />

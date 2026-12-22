@@ -1,12 +1,12 @@
 import { lazy, type ComponentType, type LazyExoticComponent } from 'react'
-import { isChunkLoadError, reloadOnceForStaleChunk } from './chunkReload'
+import { reloadOnceForStaleChunk } from './chunkReload'
 
 function lazyPage<T extends ComponentType<any>>(
   factory: () => Promise<{ default: T }>,
 ): LazyExoticComponent<T> {
   return lazy(() =>
-    factory().catch((err: unknown) => {
-      if (isChunkLoadError(err) && reloadOnceForStaleChunk()) {
+    factory().catch(async (err: unknown) => {
+      if (await reloadOnceForStaleChunk(err)) {
         return new Promise<{ default: T }>(() => {})
       }
       throw err

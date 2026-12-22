@@ -95,7 +95,18 @@ func serveSPAFile(c *gin.Context, full, urlPath string, info os.FileInfo) {
 	if strings.HasPrefix(urlPath, "/assets/") {
 		c.Header("Cache-Control", "public, max-age=31536000, immutable")
 	} else if strings.EqualFold(filepath.Base(full), "index.html") {
-		c.Header("Cache-Control", "no-cache")
+		c.Header("Cache-Control", "no-cache, must-revalidate")
+		// ServeFile redirects /index.html to ./ before serving the document.
+		if urlPath == "/index.html" {
+			file, err := os.Open(full)
+			if err != nil {
+				c.Status(http.StatusNotFound)
+				return
+			}
+			defer file.Close()
+			http.ServeContent(c.Writer, c.Request, "index.html", info.ModTime(), file)
+			return
+		}
 	}
 	if spaGzipExt(full) {
 		c.Header("Vary", "Accept-Encoding")

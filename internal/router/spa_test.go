@@ -49,7 +49,7 @@ func TestServeSPA_RouteFallsBackToIndexNoCache(t *testing.T) {
 	e := gin.New()
 	serveSPA(e, root)
 
-	for _, path := range []string{"/", "/alerts/active", "/aiops/incidents"} {
+	for _, path := range []string{"/", "/?_=123", "/index.html", "/alerts/active", "/aiops/incidents"} {
 		w := httptest.NewRecorder()
 		e.ServeHTTP(w, httptest.NewRequest(http.MethodGet, path, nil))
 		if w.Code != http.StatusOK {
@@ -59,8 +59,8 @@ func TestServeSPA_RouteFallsBackToIndexNoCache(t *testing.T) {
 			t.Fatalf("%s: body=%q", path, w.Body.String())
 		}
 		cc := w.Header().Get("Cache-Control")
-		if !strings.Contains(cc, "no-cache") {
-			t.Fatalf("%s: Cache-Control=%q want no-cache", path, cc)
+		if cc != "no-cache, must-revalidate" {
+			t.Fatalf("%s: Cache-Control=%q want no-cache, must-revalidate", path, cc)
 		}
 	}
 }
