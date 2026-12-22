@@ -13,6 +13,7 @@ import { collectPaths, pathAllowed } from '../../constants/routes'
 import ReleaseActions, { StatusCorrection } from './ReleaseActions'
 import {
   canPrepare,
+  completenessOptions,
   ProductionDB,
   previewField,
   correctionHint,
@@ -29,6 +30,10 @@ import './DdlReleaseCheck.css'
 const tone = (s: string) =>
   ({
     已上线: 'green',
+    测试已完成: 'green',
+    待提交生产单: 'orange',
+    完整: 'green',
+    不完整: 'orange',
     生产已执行: 'cyan',
     执行失败: 'red',
     部分执行: 'orange',
@@ -37,6 +42,15 @@ const tone = (s: string) =>
     待执行: 'gold',
     待审批: 'blue',
   })[s] || 'default'
+
+function CompletenessTag({ row }: { row: Release }) {
+  if (!row.completeness) return <>—</>
+  return (
+    <Tag color={tone(row.completeness)} title={row.completeness_reason}>
+      {row.completeness}
+    </Tag>
+  )
+}
 
 function Tickets({ items, full = false }: { items?: TicketRef[]; full?: boolean }) {
   const navigate = useNavigate()
@@ -69,6 +83,7 @@ type Response = {
   total: number
   page: number
   counts: Record<string, number>
+  completeness_counts: Record<string, number>
   tenants: Record<string, string>
   envs?: string[]
   services?: string[]
@@ -88,6 +103,7 @@ const blank = {
   view: '',
   tenant: '',
   env: '',
+  completeness: '',
   link: '',
   version: '',
   ticket: '',
@@ -243,6 +259,7 @@ function ReleaseBoard() {
         </Tag>
       ),
     },
+    { title: '工单完整性', width: 122, render: (_, row) => <CompletenessTag row={row} /> },
     { title:'语句进度 / 历史组', width:175, render:(_,r)=>r.statement_total ? (r.statement_done || 0) + '/' + r.statement_total : r.change ? <Button type="link" size="small" onClick={()=>select(r.test_ticket_id)}>{r.change.id}</Button> : '—' },
     { title: '测试工单', width: 165, render: (_, r) => <Tickets items={r.test_tickets} /> },
     { title: '生产工单', width: 180, render: (_, r) => <Tickets items={r.prod_tickets} /> },
@@ -262,7 +279,6 @@ function ReleaseBoard() {
     ...(result?.global ? [textColumn('租户', (r) => r.tenant)] : []),
     ...(services ? [textColumn('关联服务', (r) => r.service_names?.join('、'))] : []),
     textColumn('发布版本', (r) => r.release_version),
-    { title: '关联情况', width: 122, dataIndex: 'link_state' },
     textColumn('提交人', (r) =>
       [...new Set([...r.test_tickets, ...(r.prod_tickets || [])].map((t) => t.submitter).filter(Boolean))].join('、'),
     ),
@@ -336,6 +352,16 @@ function ReleaseBoard() {
             </Button>
           ))}
         </Space>
+        <Space size={6}>
+          <span>工单完整性</span>
+          <Select
+            aria-label="工单完整性"
+            style={{ width: 152 }}
+            value={query.completeness}
+            options={completenessOptions(result?.completeness_counts)}
+            onChange={(v) => change('completeness', v)}
+          />
+        </Space>
         {searchInput('ticket', '工单号 / 变更组')}
         {searchInput('db', '数据库')}
         {searchInput('text', '表名 / SQL')}
@@ -375,7 +401,7 @@ function ReleaseBoard() {
                 placeholder="关联情况"
                 value={query.link || undefined}
                 onChange={(v) => change('link', v)}
-                options={['已关联', '关联待确认', '未关联生产', '未关联测试', '环境未识别'].map((value) => ({ value }))}
+                options={['已关联', '关联待确认', '无需关联生产', '未关联生产', '未关联测试', '环境未识别'].map((value) => ({ value }))}
               />
               {searchInput('version', '发布版本')}
               {searchInput('creator', '提交人')}
@@ -443,7 +469,7 @@ function ReleaseBoard() {
         )}
       </div>
       <Typography.Text type="secondary">
-        同一变更关联的工单合并展示。只反映执行记录，不校验实时库结构，不改变发布门禁。
+        同一变更合并展示。无匹配生产库时，提交测试工单即完整。执行结果请看状态和生产覆盖，覆盖数据仅反映执行记录。
       </Typography.Text>
       {field && (
         <Modal open title={field.title} onCancel={() => setField(undefined)} width={720} footer={null}>
@@ -482,6 +508,12 @@ function ReleaseBoard() {
               <Tag color={tone(detail.state)}>{detail.state}</Tag>
               {detail.engine} · {detail.test_db} · {detail.object}
             </div>
+            {detail.completeness && (
+              <div>
+                工单完整性　<CompletenessTag row={detail} />
+                {detail.completeness_reason}
+              </div>
+            )}
             <div>
               {detail.tenant} · {detail.link_state}　发布意图　{detail.intent || '正常'}　发布版本　
               {detail.release_version || '未关联'}

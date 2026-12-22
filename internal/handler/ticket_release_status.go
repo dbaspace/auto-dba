@@ -13,6 +13,36 @@ import (
 	"auto-dba/internal/ticketver"
 )
 
+const (
+	legacyNoProdReason = "未匹配生产库，请核对库名、登记信息和生产环境分组"
+	testCompleted      = "测试已完成"
+	awaitingProdTicket = "待提交生产单"
+)
+
+// Completeness describes submitted tickets, independently of their execution
+// results. Resolve it before viewer redaction, after mapping and link checks.
+func (r *releaseRow) resolveCompleteness() {
+	switch {
+	case r.Kind == "prod":
+		r.Completeness, r.CompletenessReason = "独立生产单", "仅有生产工单，不计入测试工单的完整性判断。"
+	case r.Kind == "other":
+		r.Completeness, r.CompletenessReason = "待核实", "未识别工单环境，请核对实例和环境分组。"
+	case len(r.ProdTickets) == 0 && (r.Intent == "仅测试" || r.Intent == "已废弃" || r.Intent == "已替代"):
+		r.Completeness, r.CompletenessReason = "完整", "发布意图为「"+r.Intent+"」，无需提交生产工单。"
+	case r.Review || r.LinkState == "关联待确认":
+		r.Completeness, r.CompletenessReason = "待核实", "生产范围或工单关联尚未确认，请在详情中核对原因。"
+	case len(r.ProdTickets) > 0:
+		r.Completeness, r.CompletenessReason = "完整", "测试和生产工单均已提交，执行结果请查看状态和生产覆盖。"
+	case r.ProdScope == 0:
+		r.Completeness, r.CompletenessReason = "完整", "当前未匹配到生产库，提交测试工单即完整。新增生产库或调整映射后会重新判断。"
+	default:
+		r.Completeness, r.CompletenessReason = "不完整", fmt.Sprintf("已匹配 %d 个生产库，尚无对应生产工单。", r.ProdScope)
+	}
+	if r.Completeness == "完整" && len(r.ProdTickets) == 0 {
+		r.LinkState = "无需关联生产"
+	}
+}
+
 func (r releaseRow) automaticStatus() string {
 	if r.Kind == "other" && len(r.TestTickets) > 0 {
 		return boardTicketStatus(r.TestTickets[0].Status)
@@ -27,13 +57,13 @@ func (r releaseRow) automaticStatus() string {
 		if r.Intent != "" {
 			return r.Intent
 		}
-		if r.Change != nil {
-			if r.ReadyToPublish && r.Change.Ready {
-				return "待发布"
-			}
-			return "测试中"
+		if r.ProdScope == 0 && (r.Change == nil || r.ReadyToPublish) {
+			return testCompleted
 		}
-		return "未关联生产单"
+		if r.Change != nil {
+			return r.changeStatus()
+		}
+		return awaitingProdTicket
 	}
 	if r.StatementDone > 0 && r.StatementDone < r.StatementTotal {
 		return "部分发布"
@@ -83,6 +113,13 @@ func (r releaseRow) automaticStatus() string {
 	return "待核实"
 }
 
+func (r releaseRow) changeStatus() string {
+	if r.ReadyToPublish && r.Change.Ready {
+		return "待发布"
+	}
+	return "测试中"
+}
+
 func releaseHash(v any) string {
 	data, _ := json.Marshal(v)
 	return fmt.Sprintf("%x", sha256.Sum256(data))
@@ -114,7 +151,17 @@ func (r *releaseRow) resolveStatus(g boardGroup) {
 			targets[i].Tickets = append(targets[i].Tickets, prodTicket{Status: ref.Status, TicketID: ref.TicketID, TicketNo: ref.TicketNo})
 		}
 	}
-	r.evidenceKey = releaseHash([]any{evidence, targets, r.Mapping, r.Auto, r.Intent, r.Reasons})
+	// Preserve the original evidence for existing manual confirmations. The
+	// renamed labels and removal of the no-target warning are display changes.
+	evidenceStatus := r.Auto
+	if evidenceStatus == testCompleted || evidenceStatus == awaitingProdTicket {
+		evidenceStatus = "未关联生产单"
+		if r.Change != nil {
+			evidenceStatus = r.changeStatus()
+		}
+	}
+	r.evidenceKey = releaseHash([]any{evidence, targets, r.Mapping, evidenceStatus, r.Intent, r.Reasons})
+	r.Reasons = slices.DeleteFunc(r.Reasons, func(reason string) bool { return reason == legacyNoProdReason })
 	var last *store.DDLEvent
 	for i := range r.Events {
 		e := &r.Events[i]

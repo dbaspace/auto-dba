@@ -77,7 +77,7 @@ func TestBoardPostgres(t *testing.T) {
 	ten := &store.Tenant{Name: key, Code: key, Status: "active"}
 	must(db.CreateTenant(ten))
 	defer func() {
-		for _, table := range []string{"tbl_ddl_release_events", "tbl_db_revisions", "tbl_issues", "tbl_databases", "tbl_instances"} {
+		for _, table := range []string{"tbl_logical_databases", "tbl_ddl_release_events", "tbl_db_revisions", "tbl_issues", "tbl_databases", "tbl_instances"} {
 			if table == "tbl_issues" {
 				db.Exec("DELETE FROM tbl_issue_sql_versions WHERE issue_id IN (SELECT id FROM tbl_issues WHERE tenant_id=?)", ten.ID)
 			}
@@ -136,7 +136,33 @@ func TestBoardPostgres(t *testing.T) {
 		t.Fatalf("missing test change: %s", w.Body)
 		return releaseRow{}
 	}
-	if r := request("admin", "", 200); r.ProdScope != 0 || len(r.ProdTickets) != 0 {
+	if r := request("admin", "", 200); r.ProdScope != 0 || len(r.ProdTickets) != 0 || r.Auto != "测试已完成" || r.Completeness != "完整" || r.LinkState != "无需关联生产" || len(r.Reasons) != 0 {
+		t.Fatal(r)
+	}
+	// Reuse the cached audience and change only the inventory or mapping.
+	sameName := &store.Database{InstanceID: prod.InstanceID, DBName: test.DBName, TenantID: ten.ID}
+	must(db.CreateDatabase(sameName))
+	if r := request("admin", "", 200); r.ProdScope != 1 || r.Auto != "待提交生产单" || r.Completeness != "不完整" {
+		t.Fatal(r)
+	}
+	l := store.LogicalDatabase{Tenant: ten.ID, Engine: "mysql", Name: "orders", Members: []string{test.DatabaseID}}
+	must(db.SaveLogicalDatabase(l, "save", "u", false))
+	if r := request("admin", "", 200); r.ProdScope != 0 || r.Completeness != "待核实" || r.Auto != "待核实" {
+		t.Fatal(r)
+	}
+	logical, err := db.LogicalDatabases(ten.ID)
+	must(err)
+	l = logical[0]
+	l.Members = append(l.Members, prod.DatabaseID)
+	must(db.SaveLogicalDatabase(l, "save", "u", false))
+	if r := request("admin", "", 200); r.ProdScope != 1 || r.ProdDone != 1 || r.Completeness != "完整" || len(r.ProdTickets) != 1 {
+		t.Fatal(r)
+	}
+	l.Revision++
+	must(db.SaveLogicalDatabase(l, "delete", "u", false))
+	_, err = db.Exec("DELETE FROM tbl_databases WHERE tenant_id=? AND id=?", ten.ID, sameName.ID)
+	must(err)
+	if r := request("admin", "", 200); r.Auto != "测试已完成" || r.Completeness != "完整" {
 		t.Fatal(r)
 	}
 	// Reproduce the reported case with no registered production target.

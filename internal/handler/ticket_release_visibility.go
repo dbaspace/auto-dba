@@ -263,6 +263,8 @@ func containsBoard(value, query string) bool {
 func (b *releaseBoard) paginate(c *gin.Context) {
 	q := c.Request.URL.Query()
 	b.Counts = map[string]int{}
+	b.CompletenessCounts = map[string]int{}
+	status, completeness := q.Get("status"), q.Get("completeness")
 	b.Tenants = map[string]string{}
 	envs, services := map[string]bool{}, map[string]bool{}
 	b.Limit = 20
@@ -313,9 +315,17 @@ func (b *releaseBoard) paginate(c *gin.Context) {
 		if !matchTicket || !matchDB || !matchPerson || !matchService || !containsBoard(r.Version, q.Get("version")) || q.Get("link") != "" && q.Get("link") != r.LinkState || q.Get("text") != "" && (r.Restricted || !r.textMatch) {
 			continue
 		}
+		// Count each filter across all pages with the other filter applied.
+		matchStatus := status == "" || status == r.status()
+		if matchStatus {
+			b.CompletenessCounts[r.Completeness]++
+		}
+		if completeness != "" && completeness != r.Completeness {
+			continue
+		}
 		b.Counts[r.status()]++
 		b.Scanned++
-		if q.Get("status") == "" || q.Get("status") == r.status() {
+		if matchStatus {
 			rows = append(rows, r)
 		}
 	}

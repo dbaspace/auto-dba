@@ -38,6 +38,17 @@ export type ChangeEvent = {
   test_id: string
   targets?: string[]
 }
+const completenessTypes = ['完整', '不完整', '待核实', '独立生产单'] as const
+type Completeness = typeof completenessTypes[number]
+
+export function completenessOptions(counts: Partial<Record<Completeness, number>> = {}) {
+  const total = completenessTypes.reduce((n, key) => n + (counts[key] || 0), 0)
+  return [
+    { value: '', label: '全部 · ' + total },
+    ...completenessTypes.map((value) => ({ value, label: value + ' · ' + (counts[value] || 0) })),
+  ]
+}
+
 export type Release = {
   statement_done?: number
   statement_total?: number
@@ -48,6 +59,8 @@ export type Release = {
   planned_done?:number
   kind?: string
   link_state?: string
+  completeness?: Completeness
+  completeness_reason?: string
   tenant_id?: string
   writable?: boolean
   restricted?: boolean
@@ -100,7 +113,10 @@ export const labels: Record<string, string> = {
 
 export function statusOf(row: Release) {
   if (row.override || row.auto_status) return row.override || row.auto_status!
+  const testStatus = row.test_tickets?.[0]?.status
+  if (row.kind === 'other' && testStatus) return labels[testStatus] || testStatus
   if (row.review) return '待核实'
+  if (row.kind === 'process' && testStatus) return labels[testStatus] || testStatus
   if (row.intent && !row.prod_tickets?.length) return row.intent
   if (row.conclusion === '历史已执行') return row.conclusion
   if (row.prod_scope > 0 && row.prod_done === row.prod_scope && row.prod_tickets?.length) return '已上线'
@@ -111,7 +127,8 @@ export function statusOf(row: Release) {
     if (statuses.has(key)) return labels[key]
   }
   if (statuses.has('executed')) return '生产已执行'
-  return row.prod_tickets?.length ? '待核实' : '未关联生产单'
+  if (row.prod_tickets?.length) return '待核实'
+  return row.prod_scope > 0 ? '待提交生产单' : '测试已完成'
 }
 
 export function targetProgress(targets: Target[]) {
@@ -135,9 +152,9 @@ export function coverage(row: Release) {
   const n = new Set(row.databases?.map((d) => d.env).filter(Boolean)).size
   return row.prod_scope
     ? row.prod_done + '/' + row.prod_scope + (n ? ' · ' + n + ' 个环境' : '')
-    : row.prod_tickets?.length
+    : row.prod_tickets?.length || row.review || row.kind === 'other'
       ? '范围待确认'
-      : '未匹配生产库'
+      : '无匹配生产库'
 }
 
 // 仅概括首条语句，无法识别的方言保留原文；不用于判断 SQL 是否等价。

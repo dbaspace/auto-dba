@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import {
   automaticCandidate,
+  completenessOptions,
   previewField,
   publicationSQL,
   correctionHint,
@@ -27,6 +28,26 @@ describe('DDL 字段预览', () => {
 })
 
 describe('DDL 上线对照', () => {
+  it('无匹配生产库的测试单和缺少生产工单的变更分开展示', () => {
+    const row = { kind: 'test', prod_scope: 0, prod_done: 0, prod_tickets: [] } as Release
+    expect(statusOf(row)).toBe('测试已完成')
+    expect(coverage(row)).toBe('无匹配生产库')
+    expect(statusOf({ ...row, prod_scope: 10 })).toBe('待提交生产单')
+    expect(coverage({ ...row, prod_scope: 10 })).toBe('0/10')
+    expect(statusOf({ ...row, intent: '仅测试', prod_scope: 10 })).toBe('仅测试')
+    expect(statusOf({ ...row, review: true })).toBe('待核实')
+    expect(coverage({ ...row, review: true })).toBe('范围待确认')
+  })
+  it('完整性与执行状态、人工确认互不覆盖', () => {
+    const row = { kind: 'process', prod_scope: 0, completeness: '完整', test_tickets: [{ status: 'failed' }] } as Release
+    expect(statusOf(row)).toBe('执行失败')
+    expect(statusOf({ ...row, auto_status: '执行失败', override: '待核实' })).toBe('待核实')
+    expect(statusOf({ ...row, auto_status: '待审批' })).toBe('待审批')
+  })
+  it('按服务端完整性统计显示选项，保留零记录的筛选项', () => {
+    expect(completenessOptions({ 完整: 25, 不完整: 6, 独立生产单: 3 }).map((option) => option.label))
+      .toEqual(['全部 · 34', '完整 · 25', '不完整 · 6', '待核实 · 0', '独立生产单 · 3'])
+  })
   it('历史工单缺少逐库明细时不显示零成功', () => {
     const db = { historical: true, landed: false } as Target
     expect(targetProgress([db])).toBe('1 个库 · 缺少逐库明细')

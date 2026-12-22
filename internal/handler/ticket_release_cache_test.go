@@ -124,3 +124,40 @@ func TestBoardPageRevalidation(t *testing.T) {
 		t.Fatal("reused a page with different permissions")
 	}
 }
+
+func TestBoardCompletenessPages(t *testing.T) {
+	b := &releaseBoard{}
+	add := func(n int, status, completeness string) {
+		for i := 0; i < n; i++ {
+			b.Data = append(b.Data, releaseRow{
+				Auto: status, Completeness: completeness, TestDB: "orders",
+				TestTickets: []prodTicket{{TicketNo: fmt.Sprint(i)}},
+			})
+		}
+	}
+	add(24, "待提交生产单", "不完整")
+	add(2, "执行失败", "不完整")
+	add(3, "执行失败", "完整")
+	add(4, "测试已完成", "完整")
+	add(1, "待核实", "待核实")
+	b.Data[len(b.Data)-1].TestDB = "another"
+	filter := func(query string) *releaseBoard {
+		c, _ := gin.CreateTestContext(httptest.NewRecorder())
+		c.Request = httptest.NewRequest("GET", "/?db=orders&"+query, nil)
+		page := b.forViewer()
+		page.paginate(c)
+		return page
+	}
+	p := filter("completeness=不完整&page=2")
+	if p.Total != 26 || len(p.Data) != 6 || p.Scanned != 26 || p.Counts["执行失败"] != 2 ||
+		p.CompletenessCounts["完整"] != 7 || p.CompletenessCounts["不完整"] != 26 || p.CompletenessCounts["待核实"] != 0 {
+		t.Fatal(p.Total, p.Counts, p.CompletenessCounts)
+	}
+	p = filter("completeness=完整&status=执行失败")
+	if p.Total != 3 || p.Scanned != 7 || p.Counts["测试已完成"] != 4 || p.CompletenessCounts["不完整"] != 2 || p.CompletenessCounts["完整"] != 3 {
+		t.Fatal(p.Total, p.Counts, p.CompletenessCounts)
+	}
+	if p = filter(""); p.Total != 33 || p.Counts["待提交生产单"] != 24 || p.Counts["测试已完成"] != 4 {
+		t.Fatal(p.Total, p.Counts, p.CompletenessCounts)
+	}
+}

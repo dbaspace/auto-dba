@@ -46,6 +46,8 @@ type releaseRow struct {
 	TenantID               string `json:"tenant_id"`
 	Kind                   string `json:"kind"`
 	LinkState              string `json:"link_state"`
+	Completeness           string `json:"completeness"`
+	CompletenessReason     string `json:"completeness_reason"`
 	Writable               bool   `json:"writable"`
 	Restricted             bool   `json:"restricted,omitempty"`
 	members                []store.ReleaseDDL
@@ -125,12 +127,13 @@ type releaseDB struct {
 }
 
 type releaseBoard struct {
-	Counts   map[string]int    `json:"counts"`
-	Tenants  map[string]string `json:"tenants"`
-	Envs     []string          `json:"envs"`
-	Services []string          `json:"services"`
-	Total    int               `json:"total"`
-	Page     int               `json:"page"`
+	CompletenessCounts map[string]int    `json:"completeness_counts"`
+	Counts             map[string]int    `json:"counts"`
+	Tenants            map[string]string `json:"tenants"`
+	Envs               []string          `json:"envs"`
+	Services           []string          `json:"services"`
+	Total              int               `json:"total"`
+	Page               int               `json:"page"`
 
 	registered map[string]string
 	owners     map[string]string
@@ -410,7 +413,7 @@ func (h *TicketHandler) queryReleaseBoard(ctx context.Context, tid, prodID, test
 		}
 		item.Prefix, _ = boardPrefix(g.tests[0])
 		if item.ProdScope == 0 && problem == "" {
-			reason := "未匹配生产库，请核对库名、登记信息和生产环境分组"
+			reason := legacyNoProdReason
 			if len(g.prods) > 0 {
 				reason = "生产工单目标未匹配已登记生产库，请核对库归属和环境分组"
 			}
@@ -467,6 +470,7 @@ func (h *TicketHandler) queryReleaseBoard(ctx context.Context, tid, prodID, test
 		item.publicationProgress(g, evidence)
 		item.setChange(g)
 		item.resolveStatus(g)
+		item.resolveCompleteness()
 		out = append(out, item)
 	}
 	if testID != "" {

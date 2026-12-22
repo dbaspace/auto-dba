@@ -117,7 +117,10 @@ func TestBoardAudience(t *testing.T) {
 	if r.View != "mine" || len(r.Data) != 1 || r.Data[0].Kind != "prod" || r.Data[0].ProdTickets[0].TicketID != prod.ID || len(r.Data[0].TestTickets) != 0 {
 		t.Fatal(r)
 	}
-	if r = get(uid, "stranger", "member", "view=all"); len(r.Data) != 0 {
+	if r.CompletenessCounts["独立生产单"] != 1 || len(r.CompletenessCounts) != 1 {
+		t.Fatal(r.CompletenessCounts)
+	}
+	if r = get(uid, "stranger", "member", "view=all"); len(r.Data) != 0 || len(r.CompletenessCounts) != 0 {
 		t.Fatal(r)
 	}
 	checkLogical := func(id, name string, read, write int) {
@@ -143,6 +146,9 @@ func TestBoardAudience(t *testing.T) {
 		r := get(id, name, role, "tenant="+b.ID)
 		if !r.Global || r.View != "all" || len(r.Data) != 1 || r.Data[0].TestTicketID != other.ID || r.Data[0].Writable || r.Data[0].CanCreate || r.Data[0].Restricted != restricted || restricted && r.Data[0].SQLSnippet != "" {
 			t.Fatal(r)
+		}
+		if r.Data[0].Completeness != "完整" || r.Data[0].Auto != "测试已完成" || r.CompletenessCounts["完整"] != 1 {
+			t.Fatal("another tenant's same-name production database changed the test's completeness", r.CompletenessCounts)
 		}
 	}
 	admin, err := db.GetUserByUsername("admin")
@@ -279,7 +285,7 @@ func TestBoardAudience(t *testing.T) {
 		return got.Data[0]
 	}
 	row := readDuplicate()
-	if row.Auto != "待核实" || len(row.ProdTickets) != 1 || !row.ProdTickets[0].Ambiguous || row.TestTickets[0].Status != "executed" || row.TestTickets[0].TargetID != shared.ID {
+	if row.Auto != "待核实" || row.Completeness != "待核实" || len(row.ProdTickets) != 1 || !row.ProdTickets[0].Ambiguous || row.TestTickets[0].Status != "executed" || row.TestTickets[0].TargetID != shared.ID {
 		t.Fatalf("missing execution evidence: %+v", row)
 	}
 	correct(duplicate.ID, "status_override", row.Basis)
@@ -301,6 +307,58 @@ func TestBoardLegacyConfirmation(t *testing.T) {
 	r.resolveStatus(boardGroup{})
 	if r.Override != "已上线" {
 		t.Fatal("empty target list invalidated an earlier confirmation")
+	}
+}
+
+func TestBoardCompleteness(t *testing.T) {
+	for _, tc := range []struct {
+		name                 string
+		row                  releaseRow
+		status, completeness string
+	}{
+		{"test only", releaseRow{Kind: "test"}, "测试已完成", "完整"},
+		{"historical test group", releaseRow{Kind: "test", Change: &store.DDLChange{Ready: true}, ReadyToPublish: true}, "测试已完成", "完整"},
+		{"historical group pending", releaseRow{Kind: "test", Change: &store.DDLChange{}}, "测试中", "完整"},
+		{"failed test only", releaseRow{Kind: "process", TestTickets: []prodTicket{{Status: "failed"}}}, "执行失败", "完整"},
+		{"test pending", releaseRow{Kind: "process", TestTickets: []prodTicket{{Status: "pending"}}}, "待审批", "完整"},
+		{"shards missing production ticket", releaseRow{Kind: "test", ProdScope: 64}, "待提交生产单", "不完整"},
+		{"test intent", releaseRow{Kind: "test", Intent: "仅测试", ProdScope: 3}, "仅测试", "完整"},
+		{"unresolved mapping", releaseRow{Kind: "test", Review: true}, "待核实", "待核实"},
+		{"unknown environment", releaseRow{Kind: "other", Review: true, TestTickets: []prodTicket{{Status: "executed"}}}, "执行成功", "待核实"},
+		{"ambiguous association", releaseRow{Kind: "test", Review: true, LinkState: "关联待确认", ProdScope: 1, ProdTickets: []prodTicket{{Status: "executed"}}}, "待核实", "待核实"},
+		{"production only", releaseRow{Kind: "prod", ProdTickets: []prodTicket{{Status: "pending"}}}, "待审批", "独立生产单"},
+		{"pending production", releaseRow{Kind: "test", ProdScope: 3, ProdTickets: []prodTicket{{Status: "pending"}}}, "待审批", "完整"},
+		{"production failed", releaseRow{Kind: "test", ProdScope: 3, ProdTickets: []prodTicket{{Status: "failed"}}}, "执行失败", "完整"},
+		{"production canceled", releaseRow{Kind: "test", ProdScope: 3, ProdTickets: []prodTicket{{Status: "canceled"}}}, "已取消", "完整"},
+		{"production partial", releaseRow{Kind: "test", ProdScope: 3, ProdDone: 2, ProdTickets: []prodTicket{{Status: "executed"}}}, "部分执行", "完整"},
+		{"production done", releaseRow{Kind: "test", ProdScope: 3, ProdDone: 3, ProdTickets: []prodTicket{{Status: "executed"}}}, "已上线", "完整"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := tc.row
+			r.resolveStatus(boardGroup{})
+			r.resolveCompleteness()
+			if r.status() != tc.status || r.Completeness != tc.completeness || r.CompletenessReason == "" {
+				t.Fatalf("status=%s completeness=%s reason=%s", r.status(), r.Completeness, r.CompletenessReason)
+			}
+		})
+	}
+}
+
+func TestBoardRenamedStatusPreservesCorrection(t *testing.T) {
+	for _, scope := range []int{0, 1} {
+		r := releaseRow{Kind: "test", TestTicketID: "test", ProdScope: scope, Databases: []releaseDB{}}
+		if scope == 0 {
+			r.Reasons = []string{"未匹配生产库，请核对库名、登记信息和生产环境分组"}
+		} else {
+			r.Databases = append(r.Databases, releaseDB{DBName: "orders"})
+		}
+		legacy := releaseHash([]any{[]string(nil), r.Databases, r.Mapping, "未关联生产单", r.Intent, r.Reasons})
+		r.Events = []store.DDLEvent{{Kind: "status_override", TestID: "test", Basis: legacy, Value: "未上线"}}
+		r.resolveStatus(boardGroup{})
+		r.resolveCompleteness()
+		if r.Override != "未上线" || r.Review || len(r.Reasons) > 0 || (r.Completeness == "完整") != (scope == 0) {
+			t.Fatal(r)
+		}
 	}
 }
 
