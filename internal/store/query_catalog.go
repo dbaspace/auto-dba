@@ -66,16 +66,21 @@ const catalogDomainGrants = ` FROM tbl_tenant_grants g
 		WHERE g.resource_type='domain'
 		  AND g.from_tenant_id <> ?` + catalogGrantRecipient
 
+// 网页查询只允许单一归属的实例展开整实例授权。判断时查看全部登记库，
+// 不能先按当前用户、可见性或环境过滤，否则会把共享实例误判为独占。
+const browserInstanceGrants = catalogInstGrants + `
+		AND NOT EXISTS (
+			SELECT 1 FROM tbl_databases sibling
+			WHERE sibling.instance_id=i.id AND COALESCE(sibling.tenant_id,'')<>g.from_tenant_id
+		)`
+
 // BrowserQueryAllowed 在读取表、字段或运行 SQL 前重新检查授权，不依赖前端目录。
 func (d *DB) BrowserQueryAllowed(rec *Database, tenantID, userID, username, role string) (bool, error) {
-	if rec == nil || tenantID == "" || userID == "" {
+	if rec == nil || rec.ID == "" || tenantID == "" || userID == "" {
 		return false, nil
 	}
 	if rec.TenantID == tenantID && rec.VisibleTo(d.ViewerOfInTenant(username, role, tenantID)) {
 		return true, nil
-	}
-	if rec.ID == "" {
-		return false, nil
 	}
 	rows, err := d.browserGrantRows(tenantID, userID, time.Now().UTC().Format(time.RFC3339), rec.ID)
 	return len(rows) > 0, err
@@ -88,7 +93,7 @@ func (d *DB) browserGrantRows(tenantID, userID, now, dbID string) ([]catalogRow,
 	var args []any
 	for _, grant := range []struct{ kind, fields, joins string }{
 		{"database", "'',''", catalogDbGrants},
-		{"instance", "COALESCE(i.idc,''),''", catalogInstGrants},
+		{"instance", "COALESCE(i.idc,''),''", browserInstanceGrants},
 		{"domain", "COALESCE(NULLIF(TRIM(ad.env_code),''),i.idc,''),COALESCE(ad.domain,'')", catalogDomainGrants},
 	} {
 		q := catalogSelect + ", '" + grant.kind + "'," + grant.fields + grant.joins + catalogEngineSQL
@@ -124,17 +129,21 @@ func (row catalogRow) matchesGrant(kind, env, domain string) bool {
 	if kind == "instance" {
 		return true
 	}
-	// 旧库未指定地址时沿用实例关联。已绑定地址的库只能由对应域名展开。
+	// 域名授权只覆盖显式绑定该地址的库。旧记录可以通过 domain 标签绑定。
+	domain = normalizeAccessDomainHost(domain)
+	if kind != "domain" || domain == "" {
+		return false
+	}
 	bound := uniqueTrimmed(row.db.Domains)
 	if len(bound) == 0 {
 		bound = tagDomainValues(row.db.Tags)
 	}
 	for _, host := range bound {
-		if normalizeAccessDomainHost(host) == normalizeAccessDomainHost(domain) {
+		if normalizeAccessDomainHost(host) == domain {
 			return true
 		}
 	}
-	return len(bound) == 0
+	return false
 }
 
 func (d *DB) ListQueryCatalog(tenantID, userID, username, jwtRole string) ([]QueryCatalogDB, []QueryCatalogInstance, error) {
