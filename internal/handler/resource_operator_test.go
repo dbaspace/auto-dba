@@ -91,6 +91,22 @@ func TestResourceOperatorModesPostgres(t *testing.T) {
 			}
 			imp := false
 			tid := target
+			// 工单路由没有资源管理标记。仅已核实的三类用户沿用数据库归属方的服务范围。
+			tickets := TicketHandler{Store: db}
+			ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
+			ctx.Set(middleware.CtxTenantID, work.ID)
+			ctx.Set(middleware.CtxUserID, u.ID)
+			want := []string{owner.ID}
+			if kind == "ordinary" {
+				want = append(want, work.ID)
+			}
+			if got := tickets.ddlServiceTenants(ctx, owner.ID, ""); !slices.Equal(got, want) {
+				t.Fatalf("DDL service scope %q, want %q", got, want)
+			}
+			ctx.Set(middleware.CtxAuthKind, "pat")
+			if !slices.Equal(tickets.ddlServiceTenants(ctx, owner.ID, ""), []string{owner.ID, work.ID}) {
+				t.Fatal("PAT must retain the bound tenant scope")
+			}
 			r := gin.New()
 			r.Use(func(c *gin.Context) {
 				c.Set(middleware.CtxUserID, u.ID)

@@ -195,7 +195,7 @@ func (h *TicketHandler) reviewPublication(c *gin.Context, it *store.Issue, ids [
 	if discovery != nil {
 		serviceView = *discovery
 	} else if preview != nil {
-		serviceView, _, err = h.previewDDLService(ticketSubmitReq{
+		serviceView, _, err = h.previewDDLService(c, ticketSubmitReq{
 			Type: store.IssueTypeDDL, InstanceID: it.InstanceID, DBName: it.DBName,
 			NeedRollback: it.NeedRollback, SQLContent: it.SQLContent,
 		}, false)

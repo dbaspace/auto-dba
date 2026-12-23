@@ -39,7 +39,7 @@ func (h *TicketHandler) DDLServiceRequirement(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"message": "参数错误"})
 		return
 	}
-	view, _, err := h.previewDDLService(req, false)
+	view, _, err := h.previewDDLService(c, req, false)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"message": err.Error()})
 		return
@@ -115,22 +115,39 @@ func (h *TicketHandler) lookupDDLService(c *gin.Context, req ticketSubmitReq, vi
 	return out
 }
 
-func (h *TicketHandler) ddlServiceSaveID(req ticketSubmitReq) (string, error) {
+func (h *TicketHandler) ddlServiceSaveID(c *gin.Context, req ticketSubmitReq) (string, error) {
 	if req.Type != store.IssueTypeDDL {
 		return "", nil
 	}
-	_, saveID, err := h.previewDDLService(req, true)
+	_, saveID, err := h.previewDDLService(c, req, true)
 	return saveID, err
 }
 
-func (h *TicketHandler) previewDDLService(req ticketSubmitReq, submitting bool) (ddlServiceView, string, error) {
-	view := ddlServiceView{Services: []ddlServiceOption{}}
-	if h == nil || h.Store == nil {
-		return view, "", nil
+// 仅在选择 DDL 服务时为资源管理员保留库所属租户的候选范围。
+// 工单路由不设置 ResourceOperator 标记，须按登录用户核实身份。PAT 仍受绑定租户限制。
+func (h *TicketHandler) ddlServiceTenants(c *gin.Context, owner, issueTenant string) []string {
+	tid := middleware.TenantID(c)
+	if tid == "" {
+		return nil
 	}
+	tenants := []string{owner}
+	if tid != owner {
+		tenants = append(tenants, tid)
+	}
+	// 修订不会改变工单归属，切换工作租户后仍需校验原工单租户的授权。
+	if issueTenant != "" && issueTenant != owner && issueTenant != tid {
+		tenants = append(tenants, issueTenant)
+	}
+	if len(tenants) > 1 && !middleware.IsPATAuth(c) && h.Store.ResourceOperator(middleware.UserID(c)) {
+		return tenants[:1]
+	}
+	return tenants
+}
+
+func (h *TicketHandler) ddlServiceRequirements(req ticketSubmitReq) ([]string, map[string]string, error) {
 	owners, err := h.ddlOwnerTenants(req.InstanceID, req.DBName, req.NeedRollback)
 	if err != nil {
-		return view, "", err
+		return nil, nil, err
 	}
 	require := map[string]bool{}
 	names := map[string]string{}
@@ -140,7 +157,7 @@ func (h *TicketHandler) previewDDLService(req ticketSubmitReq, submitting bool) 
 		}
 		t, err := h.Store.GetTenant(id)
 		if err != nil {
-			return view, "", err
+			return nil, nil, err
 		}
 		if t == nil {
 			require[id] = false
@@ -152,7 +169,18 @@ func (h *TicketHandler) previewDDLService(req ticketSubmitReq, submitting bool) 
 			names[id] = t.Code
 		}
 	}
-	requiring := ddlsvc.RequiringTenants(owners, func(id string) bool { return require[id] })
+	return ddlsvc.RequiringTenants(owners, func(id string) bool { return require[id] }), names, nil
+}
+
+func (h *TicketHandler) previewDDLService(c *gin.Context, req ticketSubmitReq, submitting bool) (ddlServiceView, string, error) {
+	view := ddlServiceView{Services: []ddlServiceOption{}}
+	if h == nil || h.Store == nil {
+		return view, "", nil
+	}
+	requiring, names, err := h.ddlServiceRequirements(req)
+	if err != nil {
+		return view, "", err
+	}
 	if len(requiring) == 0 {
 		return view, "", nil
 	}
@@ -168,7 +196,8 @@ func (h *TicketHandler) previewDDLService(req ticketSubmitReq, submitting bool) 
 	owner := requiring[0]
 	view.OwnerTenantID = owner
 	view.OwnerTenantName = names[owner]
-	options, err := h.Store.ListActiveGrantedBizServices(owner)
+	tenants := h.ddlServiceTenants(c, owner, "")
+	options, err := h.Store.ListCommonGrantedBizServices(tenants...)
 	if err != nil {
 		return view, "", err
 	}
@@ -208,19 +237,30 @@ func (h *TicketHandler) previewDDLService(req ticketSubmitReq, submitting bool) 
 		requested = string(req.BizServiceID)
 	}
 	out := ddlsvc.Choose(requiring, anchors, requested, func(id string) ddlsvc.Known {
-		return h.knownDDLService(owner, id)
+		if name, ok := view.activeNames[id]; ok {
+			return ddlsvc.Known{Name: name, Found: true, Active: true, Granted: true}
+		}
+		// 仅为历史锁区分删除、停用与未授权，不回填交集以外的服务名称。
+		if len(anchors) > 0 {
+			svc, err := h.Store.GetBizService(id, "")
+			if err == nil && svc != nil {
+				return ddlsvc.Known{Found: true, Active: svc.Status == store.BizServiceActive}
+			}
+		}
+		return ddlsvc.Known{}
 	})
 	view.Locked = out.Locked
 	view.ServiceID = out.SaveID
-	view.ServiceName = out.Name
-	if view.ServiceName == "" && out.SaveID != "" {
-		view.ServiceName = serviceSetLabel(out.SaveID, func(id string) string {
-			return h.knownDDLService(owner, id).Name
-		})
+	if out.SaveID != "" {
+		view.ServiceName = out.Name
 	}
 	msg := ddlServiceMessage(out, len(view.Services) == 0)
-	if strict && (len(view.Suggested) == 0 || out.SaveID != "" && !boundServices(out.SaveID, view.Suggested)) {
+	if len(tenants) > 1 && len(options) == 0 {
+		view.Message = "当前租户和数据库所属租户没有共同获授权的在用服务，请联系管理员核对服务授权"
+	} else if strict && (len(view.Suggested) == 0 || out.SaveID != "" && !boundServices(out.SaveID, view.Suggested)) {
 		view.Message = "当前租户要求服务与所选库匹配，请维护逻辑库及服务关联"
+	}
+	if view.Message != "" {
 		if submitting {
 			return view, "", errString(view.Message)
 		}
@@ -240,11 +280,7 @@ func (h *TicketHandler) previewDDLService(req ticketSubmitReq, submitting bool) 
 	if out.Locked && out.SaveID != "" {
 		view.Services = nil
 		for _, id := range ddlsvc.SplitServiceIDs(out.SaveID) {
-			name := h.knownDDLService(owner, id).Name
-			if name == "" {
-				name = "服务已删除"
-			}
-			view.Services = append(view.Services, ddlServiceOption{ID: id, Name: name})
+			view.Services = append(view.Services, ddlServiceOption{ID: id, Name: view.activeNames[id]})
 		}
 	}
 	return view, "", nil
@@ -333,64 +369,57 @@ func (h *TicketHandler) ddlServiceAnchors(owner string, req ticketSubmitReq) ([]
 	return out, nil
 }
 
-func (h *TicketHandler) knownDDLService(owner, id string) ddlsvc.Known {
-	id = strings.TrimSpace(id)
-	if h == nil || h.Store == nil || id == "" {
-		return ddlsvc.Known{}
-	}
-	svc, err := h.Store.GetBizService(id, "")
-	if err != nil || svc == nil {
-		return ddlsvc.Known{}
-	}
-	granted, err := h.Store.HasResourceGrant(owner, "", store.ResourceTypeBizService, id)
-	if err != nil {
-		granted = false
-	}
-	name := ""
-	if granted {
-		name = svc.Name
-	}
-	return ddlsvc.Known{
-		Name: name, Found: true,
-		Active: svc.Status == store.BizServiceActive, Granted: granted,
-	}
-}
-
-func (h *TicketHandler) alignRevisedDDLService(it *store.Issue, body ticketSubmitReq) error {
+func (h *TicketHandler) alignRevisedDDLService(c *gin.Context, it *store.Issue, body ticketSubmitReq) error {
 	if it == nil || body.Type != store.IssueTypeDDL {
 		return nil
 	}
 	oldSHA := ticketver.LogicalSHA(it.IssueType, it.SQLContent, it.NeedRollback)
 	newSHA := ticketver.LogicalSHA(body.Type, body.SQLContent, body.NeedRollback)
-	owners, err := h.ddlOwnerTenants(body.InstanceID, body.DBName, body.NeedRollback)
+	requiring, _, err := h.ddlServiceRequirements(body)
 	if err != nil {
 		return err
 	}
-	requiring := ddlsvc.RequiringTenants(owners, func(id string) bool {
-		t, err := h.Store.GetTenant(id)
-		return err == nil && t != nil && t.DDLRequireService != 0
-	})
 	if len(requiring) == 0 {
 		return nil
 	}
 	if len(requiring) > 1 {
 		return errString("所选库分属多个要求选择服务的租户，请按租户分开提交")
 	}
-	anchors, err := h.ddlServiceAnchors(requiring[0], body)
+	owner := requiring[0]
+	tenants := h.ddlServiceTenants(c, owner, it.TenantID)
+	if len(tenants) == 0 {
+		return errString("请先选择租户")
+	}
+	options, err := h.Store.ListCommonGrantedBizServices(tenants...)
 	if err != nil {
 		return err
 	}
-	it.BizServiceID = ddlsvc.ReviseServiceID(oldSHA, newSHA, it.BizServiceID, anchors, func(id string) bool {
-		k := h.knownDDLService(requiring[0], id)
-		return k.Found && k.Active && k.Granted
+	allowed := make(map[string]bool, len(options))
+	for _, svc := range options {
+		allowed[svc.ID] = true
+	}
+	anchors, err := h.ddlServiceAnchors(owner, body)
+	if err != nil {
+		return err
+	}
+	next := ddlsvc.ReviseServiceID(oldSHA, newSHA, it.BizServiceID, anchors, func(id string) bool {
+		return allowed[id]
 	})
-	bindings, strict, err := h.ddlBindings(requiring[0], body)
+	// 没有可沿用的新历史记录时，修订会保留原服务，仍需检查跨租户授权。
+	if len(tenants) > 1 {
+		ids := ddlsvc.SplitServiceIDs(next)
+		if len(ids) == 0 || slices.ContainsFunc(ids, func(id string) bool { return !allowed[id] }) {
+			return errString("修订工单的服务不可用，请核对当前租户和数据库所属租户的服务授权")
+		}
+	}
+	bindings, strict, err := h.ddlBindings(owner, body)
 	if err != nil {
 		return err
 	}
-	if strict && !boundServices(it.BizServiceID, bindings) {
+	if strict && !boundServices(next, bindings) {
 		return errString("修订工单的服务与逻辑库绑定不一致")
 	}
+	it.BizServiceID = next
 	return nil
 }
 

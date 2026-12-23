@@ -127,20 +127,22 @@ func TestDDLChangePostgres(t *testing.T) {
 	_, err = db.Exec("UPDATE tbl_tenants SET ddl_require_service=1 WHERE id=?", ten.ID)
 	must(err)
 	preview := ticketSubmitReq{InstanceID: a.InstanceID, DBName: a.DBName}
-	view, _, err := h.previewDDLService(preview, false)
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	c.Set(middleware.CtxTenantID, ten.ID)
+	view, _, err := h.previewDDLService(c, preview, false)
 	must(err)
 	if len(view.Suggested) != 1 || view.Suggested[0] != service || len(view.Services) != 2 {
 		t.Fatalf("suggestion %+v", view)
 	}
 	must(db.SaveLogicalDatabase(store.LogicalDatabase{Tenant: ten.ID}, "policy", "u", true))
-	view, _, err = h.previewDDLService(preview, false)
+	view, _, err = h.previewDDLService(c, preview, false)
 	must(err)
 	if len(view.Services) != 1 || view.Services[0].ID != service {
 		t.Fatal("strict service filter", view)
 	}
 	_, err = db.Exec("DELETE FROM tbl_tenant_grants WHERE resource_id=?", service)
 	must(err)
-	if _, _, err = h.previewDDLService(preview, true); err == nil {
+	if _, _, err = h.previewDDLService(c, preview, true); err == nil {
 		t.Fatal("revoked service accepted")
 	}
 	_, err = db.Exec("UPDATE tbl_tenants SET ddl_require_service=0 WHERE id=?", ten.ID)
@@ -150,9 +152,7 @@ func TestDDLChangePostgres(t *testing.T) {
 	if len(other) > 0 {
 		t.Fatal("cross-tenant binding")
 	}
-	c, _ := gin.CreateTestContext(httptest.NewRecorder())
 	c.Request = httptest.NewRequest("POST", "/", nil)
-	c.Set(middleware.CtxTenantID, ten.ID)
 	c.Set(middleware.CtxRole, "admin")
 	c.Set(middleware.CtxUsername, "u")
 	issue := func(d *store.Database, sql string) *store.Issue {
@@ -683,7 +683,7 @@ func TestDDLChangePostgres(t *testing.T) {
 		if _, err := h.analyzePublication(ctx, prod, ids, "", gin.H{}); err == nil || !strings.Contains(err.Error(), "请先选择") {
 			t.Fatal("missing service must be reported before comparing tickets", err)
 		}
-		if _, err := h.ddlServiceSaveID(req); err == nil {
+		if _, err := h.ddlServiceSaveID(ctx, req); err == nil {
 			t.Fatal("submission accepted missing service")
 		}
 		exact := "ticket_no=" + strings.ToLower(hist.TicketNo)
@@ -711,7 +711,7 @@ func TestDDLChangePostgres(t *testing.T) {
 			t.Fatal(reasons)
 		}
 		req.BizServiceID = bizServiceIDValue(unbound + "," + second)
-		prod.BizServiceID, err = h.ddlServiceSaveID(req)
+		prod.BizServiceID, err = h.ddlServiceSaveID(ctx, req)
 		must(err)
 		v = gin.H{}
 		_, err = h.analyzePublication(ctx, prod, ids, "", v)
@@ -756,12 +756,12 @@ func TestDDLChangePostgres(t *testing.T) {
 		anchor := issue(dst, sql)
 		anchor.BizServiceID = unbound
 		must(db.CreateIssue(anchor))
-		locked, _, err := h.previewDDLService(req, false)
+		locked, _, err := h.previewDDLService(ctx, req, false)
 		must(err)
 		if !locked.Locked || locked.ServiceID != unbound || lookup(ten.ID, "u", exact).Ticket != nil {
 			t.Fatal("history lookup bypassed a locked service")
 		}
-		if _, err := h.ddlServiceSaveID(req); err == nil {
+		if _, err := h.ddlServiceSaveID(ctx, req); err == nil {
 			t.Fatal("submission bypassed locked service")
 		}
 		// Prefix expansion must use the same numeric suffix rule as publication.
@@ -771,7 +771,7 @@ func TestDDLChangePostgres(t *testing.T) {
 		}, "save", "u", false))
 		req.SQLContent = ""
 		req.NeedRollback = `{"shard_db":true,"shard_db_prefix":"db_pick_"}`
-		view, _, err := h.previewDDLService(req, false)
+		view, _, err := h.previewDDLService(ctx, req, false)
 		must(err)
 		if !slices.Equal(view.Suggested, []string{unbound}) {
 			t.Fatal("non-numeric database interfered with shard service suggestion", view)

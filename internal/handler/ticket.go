@@ -1108,7 +1108,7 @@ func (h *TicketHandler) Submit(c *gin.Context) {
 	}
 	bizServiceID := ""
 	if req.Type == store.IssueTypeDDL {
-		id, err := h.ddlServiceSaveID(req)
+		id, err := h.ddlServiceSaveID(c, req)
 		if err != nil {
 			if _, ok := err.(errString); ok {
 				c.JSON(http.StatusBadRequest, gin.H{"message": err.Error()})

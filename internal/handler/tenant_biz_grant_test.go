@@ -82,8 +82,10 @@ func TestTenantBizGrantPostgres(t *testing.T) {
 		t.Fatal(g)
 	}
 	tickets := TicketHandler{Store: db}
+	ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
+	ctx.Set(middleware.CtxTenantID, target.ID)
 	ddl := ticketSubmitReq{Type: store.IssueTypeDDL, InstanceID: inst.ID, DBName: database.DBName, BizServiceID: bizServiceIDValue(svc.ID)}
-	if id, err := tickets.ddlServiceSaveID(ddl); err != nil || id != svc.ID {
+	if id, err := tickets.ddlServiceSaveID(ctx, ddl); err != nil || id != svc.ID {
 		t.Fatalf("DDL service %q: %v", id, err)
 	}
 	revoke := gin.H{"ids": []string{g.ID}}
@@ -93,7 +95,7 @@ func TestTenantBizGrantPostgres(t *testing.T) {
 	if !strings.Contains(call(h.DeleteGrantBatch, owner, revoke, 200), `"deleted":1`) {
 		t.Fatal("revoke failed")
 	}
-	if _, err := tickets.ddlServiceSaveID(ddl); err == nil {
+	if _, err := tickets.ddlServiceSaveID(ctx, ddl); err == nil {
 		t.Fatal("revoked service accepted by DDL")
 	}
 	if _, err = db.CreateBizServiceGrant(&store.TenantGrant{ResourceType: store.ResourceTypeBizService, ResourceID: svc.ID, FromTenantID: target.ID, ToTenantID: owner}); err == nil {

@@ -187,8 +187,12 @@ func (h *TicketHandler) Revise(c *gin.Context) {
 	if reviewer == "" {
 		reviewer = it.AssignedTo
 	}
-	if err := h.alignRevisedDDLService(it, body); err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"message": err.Error()})
+	if err := h.alignRevisedDDLService(c, it, body); err != nil {
+		status := http.StatusInternalServerError
+		if _, ok := err.(errString); ok {
+			status = http.StatusBadRequest
+		}
+		c.JSON(status, gin.H{"message": err.Error()})
 		return
 	}
 	if err := h.Store.ReviseIssueSQL(it, body.SQLContent, body.NeedRollback, body.Description, body.InstanceID, body.Domain, body.DatabaseID, body.DBName, reviewer, approvalFlow,

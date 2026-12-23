@@ -76,35 +76,42 @@ func (d *DB) ListDDLServiceRows(tenantID, dbName string) ([]DDLServiceRow, error
 
 // ListActiveGrantedBizServices 返回授权给该租户、且仍在用的服务。所属租户为空或授权来源已变的不返回。
 func (d *DB) ListActiveGrantedBizServices(toTenantID string) ([]BizService, error) {
-	toTenantID = strings.TrimSpace(toTenantID)
-	if toTenantID == "" {
+	return d.ListCommonGrantedBizServices(toTenantID)
+}
+
+// ListCommonGrantedBizServices 在同一次查询中校验所有指定租户的有效授权，按服务 ID 取交集。
+func (d *DB) ListCommonGrantedBizServices(tenantIDs ...string) ([]BizService, error) {
+	if len(tenantIDs) == 0 {
 		return nil, nil
 	}
 	now := time.Now().UTC().Format(time.RFC3339)
-	rows, err := d.Query(`SELECT s.id, s.name, s.tenant_id, s.code FROM tbl_biz_services s
-		INNER JOIN tbl_tenant_grants g ON g.resource_id = s.id AND g.resource_type = ?
-		WHERE g.to_tenant_id = ?
+	const granted = ` AND EXISTS (SELECT 1 FROM tbl_tenant_grants g
+		WHERE g.resource_id = s.id AND g.resource_type = ? AND g.to_tenant_id = ?
 		  AND COALESCE(g.to_user_id,'') = ''
 		  AND g.from_tenant_id = s.tenant_id
-		  AND s.tenant_id <> ''
-		  AND s.status = ?
-		  AND (g.expires_at IS NULL OR g.expires_at = '' OR g.expires_at > ?)
-		ORDER BY s.name`, ResourceTypeBizService, toTenantID, BizServiceActive, now)
+		  AND (g.expires_at IS NULL OR g.expires_at = '' OR g.expires_at > ?))`
+	query := `SELECT s.id, s.name, s.tenant_id, s.code FROM tbl_biz_services s
+		WHERE s.tenant_id <> '' AND s.status = ?`
+	args := []any{BizServiceActive}
+	for _, id := range tenantIDs {
+		id = strings.TrimSpace(id)
+		if id == "" {
+			return nil, nil
+		}
+		query += granted
+		args = append(args, ResourceTypeBizService, id, now)
+	}
+	rows, err := d.Query(query+" ORDER BY s.name", args...)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
 	var out []BizService
-	seen := map[string]struct{}{}
 	for rows.Next() {
 		var it BizService
 		if err := rows.Scan(&it.ID, &it.Name, &it.TenantID, &it.Code); err != nil {
 			return nil, err
 		}
-		if _, ok := seen[it.ID]; ok {
-			continue
-		}
-		seen[it.ID] = struct{}{}
 		out = append(out, it)
 	}
 	return out, rows.Err()
