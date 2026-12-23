@@ -296,7 +296,7 @@ export default function Connectors() {
       </div>
       <p className="hint">
         {platformView
-          ? '平台模式：勾选后「批量指定租户」只改连接器归属，不连带 Kafka 实例。'
+          ? '勾选后「批量指定租户」只改连接器归属，不连带 Kafka 实例。'
           : '维护 Debezium Connect 集群。环境来自「环境管理」，Kafka 地址来自已登记的 Kafka 实例。'}
       </p>
       <div className="ops-table">

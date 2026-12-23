@@ -188,9 +188,9 @@ function isAdminRole(role: unknown): boolean {
   return r === 'admin' || r === 'platform_admin' || r === 'super_admin'
 }
 
-/** 划拨改变资源归属，只有平台管理员退出租户模式后可用。 */
+/** 划拨改变资源归属，仅平台管理员可用。 */
 export function canAssignTenant(user: Record<string, unknown>) {
-  return !user.impersonating && (user.platform_admin === true || isAdminRole(user.role))
+  return user.platform_admin === true || isAdminRole(user.role)
 }
 
 /** 与后端 store.IsPlatformURN 对齐：仅这些走 platform_permissions。 */

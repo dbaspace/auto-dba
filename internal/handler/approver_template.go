@@ -258,7 +258,7 @@ func (h *DatabaseHandler) BatchApproverTemplate(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"message": "参数无效"})
 		return
 	}
-	if middleware.IsImpersonating(c) {
+	if middleware.IsImpersonating(c) && !platformAdminAuditing(h.Store, c) {
 		for _, id := range req.IDs {
 			if !h.Store.OwnsGrantResource(middleware.TenantID(c), "database", id) {
 				c.JSON(403, gin.H{"message": "只能修改当前租户的库"})

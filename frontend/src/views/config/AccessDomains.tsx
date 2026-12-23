@@ -464,7 +464,7 @@ export default function AccessDomains() {
     <div className="ops-page">
       {platformView ? (
         <p className="muted" style={{ marginBottom: 8 }}>
-          平台模式：列表含全平台域名。可勾选后「批量指定租户」或「批量删除」；一键同步按当前类型 Tab 过滤（「其他」则全量）。
+          列表含全平台域名。可勾选后「批量指定租户」或「批量删除」；一键同步按当前类型 Tab 过滤（「其他」则全量）。
         </p>
       ) : null}
       <Tabs

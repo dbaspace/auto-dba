@@ -310,7 +310,15 @@ func (h *TenantHandler) ListGrantResources(c *gin.Context) {
 	if list == nil {
 		list = []store.GrantResourceOption{}
 	}
-	c.JSON(http.StatusOK, gin.H{"data": list})
+	result := gin.H{"data": list}
+	if typ == store.ResourceTypeBizService && middleware.ResourceOperator(c) {
+		if counts, err := h.Store.ActiveServiceCountsByOwner(); err == nil {
+			result["service_counts"] = counts
+		} else {
+			log.Printf("service owner counts: %v", err)
+		}
+	}
+	c.JSON(http.StatusOK, result)
 }
 
 func (h *TenantHandler) CreateGrant(c *gin.Context) {

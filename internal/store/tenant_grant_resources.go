@@ -154,3 +154,22 @@ func (d *DB) ListGrantResources(tenantID, resourceType string) ([]GrantResourceO
 		return nil, fmt.Errorf("不支持的资源类型 %s", resourceType)
 	}
 }
+
+// ActiveServiceCountsByOwner 只统计实际拥有的在用服务，不计入其他租户共享的服务。
+func (d *DB) ActiveServiceCountsByOwner() (map[string]int, error) {
+	rows, err := d.Query(`SELECT tenant_id, COUNT(*) FROM tbl_biz_services WHERE status=? AND tenant_id<>'' GROUP BY tenant_id`, BizServiceActive)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	counts := map[string]int{}
+	for rows.Next() {
+		var id string
+		var n int
+		if err := rows.Scan(&id, &n); err != nil {
+			return nil, err
+		}
+		counts[id] = n
+	}
+	return counts, rows.Err()
+}

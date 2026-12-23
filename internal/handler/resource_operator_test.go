@@ -33,6 +33,13 @@ func TestResourceOperatorModesPostgres(t *testing.T) {
 	must(db.CreateTenant(&owner))
 	defer db.Exec("DELETE FROM tbl_tenants WHERE id=?", owner.ID)
 	defer db.Exec("DELETE FROM tbl_tenant_audit_logs WHERE tenant_id=?", owner.ID)
+	work := store.Tenant{Code: "work" + key, Name: "work" + key, Status: store.TenantStatusActive}
+	must(db.CreateTenant(&work))
+	defer db.Exec("DELETE FROM tbl_tenants WHERE id=?", work.ID)
+	defer db.Exec("DELETE FROM tbl_tenant_audit_logs WHERE tenant_id=?", work.ID)
+	retired := store.BizService{Name: "old" + key, TenantID: owner.ID, Status: store.BizServiceRetired}
+	must(db.CreateBizService(&retired))
+	defer db.DeleteBizService(retired.ID, owner.ID)
 	svc := store.BizService{Name: "svc" + key, TenantID: owner.ID, Code: "code" + key}
 	must(db.CreateBizService(&svc))
 	defer db.Exec("DELETE FROM tbl_tenant_grants WHERE resource_id=?", svc.ID)
@@ -94,7 +101,9 @@ func TestResourceOperatorModesPostgres(t *testing.T) {
 			r.Use(middleware.ResourceScope(db), middleware.TenantGuard(db, "/api/v1/tenants"))
 			grants := middleware.RequireURN(db, store.URNTenantsGrants)
 			r.GET("/api/v1/tenants/:id/grant-resources", grants, h.ListGrantResources)
+			r.GET("/api/v1/tenants/:id/grants", grants, h.ListGrants)
 			r.POST("/api/v1/tenants/:id/grants/batch", grants, h.CreateGrantBatch)
+			r.POST("/api/v1/tenants/:id/grants/batch-delete", grants, h.DeleteGrantBatch)
 			r.GET("/api/v1/config/services", b.List)
 			r.GET("/api/v1/instances", instances.List)
 			r.GET("/api/v1/tenants/grant-users", grants, h.GrantUsers)
@@ -116,7 +125,9 @@ func TestResourceOperatorModesPostgres(t *testing.T) {
 				}
 				raw, _ := json.Marshal(body)
 				w := httptest.NewRecorder()
-				r.ServeHTTP(w, httptest.NewRequest(method, "/api/v1"+path, strings.NewReader(string(raw))))
+				req := httptest.NewRequest(method, "/api/v1"+path, strings.NewReader(string(raw)))
+				req.Header.Set(middleware.HeaderTenantID, tid)
+				r.ServeHTTP(w, req)
 				if w.Code != status {
 					t.Fatalf("%s got %d: %s", path, w.Code, w.Body.String())
 				}
@@ -154,47 +165,73 @@ func TestResourceOperatorModesPostgres(t *testing.T) {
 			if err != nil || !slices.Contains(access.PlatformPermissions, store.URNTenantsGrants) || !slices.Contains(access.Permissions, store.URNBizServicesGrant) {
 				t.Fatalf("missing permissions %v", err)
 			}
-			if !strings.Contains(call(source+"/impersonate", gin.H{}, 200), store.URNTenantsGrants) {
+			if !strings.Contains(call("/tenants/"+work.ID+"/impersonate", gin.H{}, 200), store.URNTenantsGrants) {
 				t.Fatal("session permissions")
 			}
 			imp = true
-			tid = owner.ID
-			call("/instances/sample/assign-tenant", gin.H{}, 403)
+			// 工作租户、资源方、接收方各不相同。授权、查看和撤销期间不切换工作租户。
+			tid = work.ID
+			adminMode := kind == "admin"
+			if adminMode {
+				call("/instances/sample/assign-tenant", gin.H{}, 200)
+			} else {
+				call("/instances/sample/assign-tenant", gin.H{}, 403)
+			}
 			call("/tenants/grant-users", nil, 200)
-			if !strings.Contains(call(platformList, nil, 200), inst.ID) {
-				t.Fatal("owned instance missing")
+			if strings.Contains(call(platformList, nil, 200), inst.ID) != adminMode {
+				t.Fatal("tenant mode instance scope")
 			}
 			if !strings.Contains(call(opts, nil, 200), svc.ID) {
-				t.Fatal("tenant owner scope")
+				t.Fatal("cannot select foreign owner")
+			}
+			var empty struct {
+				Data   []store.GrantResourceOption `json:"data"`
+				Counts map[string]int              `json:"service_counts"`
+			}
+			if err := json.Unmarshal([]byte(call("/tenants/"+work.ID+"/grant-resources?type=biz_service", nil, 200)), &empty); err != nil || empty.Counts[owner.ID] != 1 || empty.Counts[work.ID] != 0 || len(empty.Data) != 0 {
+				t.Fatalf("owner counts %v %v", empty, err)
 			}
 			grant := gin.H{"resource_type": "biz_service", "resource_ids": []string{svc.ID}, "to_tenant_id": target}
 			if !strings.Contains(call(source+"/grants/batch", grant, 200), `"created":1`) {
 				t.Fatal("grant failed")
 			}
-			tid = target
-			if strings.Contains(call(platformList, nil, 200), inst.ID) {
-				t.Fatal("tenant mode ignored selected tenant")
-			}
 			invalid := gin.H{"resource_type": "instance", "resource_ids": []string{inst.ID}, "to_tenant_id": dba.ID}
 			if !strings.Contains(call("/tenants/"+target+"/grants/batch", invalid, 200), `"created":0`) {
 				t.Fatal("foreign instance granted")
 			}
-			call(opts, nil, 403)
-			call(source+"/grants/batch", grant, 403)
-			if !strings.Contains(call("/config/services/batch/grant", gin.H{"ids": []string{svc.ID}, "to_tenant_id": dba.ID}, 200), `"created":0`) {
-				t.Fatal("received service re-granted")
+			if !strings.Contains(call(source+"/grants/batch", grant, 200), `"skipped":1`) {
+				t.Fatal("duplicate grant")
 			}
-			if strings.Contains(call("/config/services?q="+svc.Name, nil, 200), svc.ID) {
-				t.Fatal("foreign service editable")
+			var history struct {
+				Data []store.TenantGrant `json:"data"`
+			}
+			if err := json.Unmarshal([]byte(call(source+"/grants", nil, 200)), &history); err != nil || len(history.Data) != 1 {
+				t.Fatalf("source grants: %v %v", history, err)
+			}
+			g := history.Data[0]
+			if g.FromTenantID != owner.ID || g.ToTenantID != target || g.ResourceID != svc.ID || g.Permission != "read" {
+				t.Fatalf("wrong grant: %+v", g)
+			}
+			if !strings.Contains(call(source+"/grants/batch-delete", gin.H{"ids": []string{g.ID}}, 200), `"deleted":1`) {
+				t.Fatal("revoke from source row without switching")
+			}
+			if !strings.Contains(call(source+"/grants/batch", grant, 200), `"created":1`) {
+				t.Fatal("grant after revoke")
+			}
+			tid = target
+			if strings.Contains(call("/config/services?q="+svc.Name, nil, 200), svc.ID) != adminMode {
+				t.Fatal("tenant mode service scope")
 			}
 			if !strings.Contains(call("/config/services?scope=received", nil, 200), svc.ID) {
 				t.Fatal("received service missing")
 			}
 			revoke := gin.H{"ids": []string{svc.ID}, "to_tenant_id": target}
-			if !strings.Contains(call("/config/services/batch/revoke", revoke, 200), `"deleted":0`) {
+			if !adminMode && !strings.Contains(call("/config/services/batch/revoke", revoke, 200), `"deleted":0`) {
 				t.Fatal("foreign revoke")
 			}
-			tid = owner.ID
+			if !adminMode {
+				tid = owner.ID
+			}
 			if !strings.Contains(call("/config/services/batch/revoke", revoke, 200), `"deleted":1`) {
 				t.Fatal("revoke")
 			}

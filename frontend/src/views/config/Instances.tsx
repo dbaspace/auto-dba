@@ -940,8 +940,8 @@ export default function Instances() {
       {platformView ? (
         <div className="type-hint" style={{ margin: '0 0 8px', color: 'var(--ant-color-text-secondary, #666)' }}>
           {typeKey(activeType) === 'kafka'
-            ? '平台模式：Kafka 用「批量授权」给其它租户只读使用，不改变所属租户。'
-            : `平台模式：列表含全平台实例。可用「指定租户」将实例（及下属已登记库/账号）划到目标租户；当前工作租户为「${currentTenantLabel}」。`}
+            ? 'Kafka 用「批量授权」给其它租户只读使用，不改变所属租户。'
+            : `列表含全平台实例。可用「指定租户」将实例（及下属已登记库/账号）划到目标租户；当前工作租户为「${currentTenantLabel}」。`}
         </div>
       ) : null}
       <div className="ops-table">

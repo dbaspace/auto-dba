@@ -94,10 +94,10 @@ const GRANT_TYPES = [
 export default function Tenants() {
   const user = useAppSelector(s => s.auth.user)
   const tenantId = (user.current_tenant as Tenant | undefined)?.id
-  return <TenantPanel key={JSON.stringify([user.id, tenantId, user.impersonating])} lockedTenant={user.impersonating ? tenantId || '-' : ''} />
+  return <TenantPanel key={JSON.stringify([user.id, tenantId, user.impersonating])} />
 }
 
-function TenantPanel({ lockedTenant }: { lockedTenant: string }) {
+function TenantPanel() {
   const { hasUrn } = usePermission()
   const dispatch = useAppDispatch()
   const [list, setList] = useState<Tenant[]>([])
@@ -120,6 +120,7 @@ function TenantPanel({ lockedTenant }: { lockedTenant: string }) {
   const grantSession = useRef(0)
   const resourceRequest = useRef(0)
   const [grantResError, setGrantResError] = useState('')
+  const [serviceCounts, setServiceCounts] = useState<Record<string, number>>()
   const [retiredCount, setRetiredCount] = useState(0)
   const [grantResLoading, setGrantResLoading] = useState(false)
   const [grantResSearch, setGrantResSearch] = useState('')
@@ -145,6 +146,10 @@ function TenantPanel({ lockedTenant }: { lockedTenant: string }) {
     (!g.expires_at || Date.parse(g.expires_at) > Date.now())
   ).map(g => g.resource_id)), [grants, targetId])
   const isService = Form.useWatch('resource_type', grantForm) === 'biz_service'
+  const serviceOwners = useMemo(
+    () => serviceCounts ? list.filter(t => t.id !== current?.id && serviceCounts[t.id] > 0) : [],
+    [list, current?.id, serviceCounts],
+  )
   const grantTargetMode = Form.useWatch('grant_target_mode', grantForm)
   const grantSelectedIds = Form.useWatch('resource_ids', grantForm) as string[] | undefined
 
@@ -325,6 +330,7 @@ function TenantPanel({ lockedTenant }: { lockedTenant: string }) {
       resourceRequest.current++
       setGrantResources([])
       setGrantResError('')
+      setServiceCounts(undefined)
       setRetiredCount(0)
       setGrantResLoading(true)
     }
@@ -336,6 +342,7 @@ function TenantPanel({ lockedTenant }: { lockedTenant: string }) {
       const labels = new Map(opts.map(r => [r.id, r.label]))
       setGrantLabelMap(prev => ({ ...prev, [type]: labels }))
       if (!background && request === resourceRequest.current) {
+        if (type === 'biz_service') setServiceCounts(data.service_counts)
         const available = opts.filter(r => !r.disabled)
         setGrantResources(available)
         setRetiredCount(opts.length - available.length)
@@ -713,7 +720,7 @@ function TenantPanel({ lockedTenant }: { lockedTenant: string }) {
                   </Button>
                 </Auth>
                 <Auth urn={Perm.tenants.grants}>
-                  <Button type="link" size="small" style={{ paddingInline: 4 }} disabled={!!lockedTenant && lockedTenant !== r.id} onClick={() => openGrants(r)}>
+                  <Button type="link" size="small" style={{ paddingInline: 4 }} onClick={() => openGrants(r)}>
                     授权
                   </Button>
                 </Auth>
@@ -942,18 +949,32 @@ function TenantPanel({ lockedTenant }: { lockedTenant: string }) {
         <Space style={{ marginBottom: 12 }}>
           资源所属租户
           <Select aria-label="资源所属租户" showSearch optionFilterProp="label" style={{ width: 280 }}
-            disabled={!!lockedTenant} value={current?.id}
-            options={list.map(t => ({ value: t.id, label: `${t.name}（${t.code}）` }))}
+            value={current?.id}
+            options={list.map(t => ({
+              value: t.id,
+              label: `${t.name}（${t.code}）` + (isService && serviceCounts ? ` · 在用 ${serviceCounts[t.id] || 0}` : ''),
+            }))}
             onChange={id => {
               const source = list.find(t => t.id === id)
               if (source) void openGrants(source, grantForm.getFieldValue('resource_type'))
             }}
           />
-          {lockedTenant && '租户模式仅管理当前租户发出的授权'}
           {grantResError ? <span role="alert" style={{ color: '#cf1322' }}>{grantResError}
             <Button type="link" onClick={() => current && loadGrantResources(current.id, grantForm.getFieldValue('resource_type'))}>重试</Button>
           </span> : !!retiredCount && `已隐藏 ${retiredCount} 个停用服务`}
         </Space>
+        {isService && !grantResLoading && !grantResError && !grantResources.length && current && (
+          <p role="status">
+            「{current.name}」名下没有在用服务。收到的授权不能转授。
+            {serviceOwners.length === 1 ? (
+              <Button type="link" size="small" onClick={() => openGrants(serviceOwners[0], 'biz_service')}>
+                查看「{serviceOwners[0].name}」的 {serviceCounts?.[serviceOwners[0].id]} 个在用服务
+              </Button>
+            ) : serviceOwners.length > 1
+              ? `上方有 ${serviceOwners.length} 个租户拥有在用服务，请选择资源所属租户。`
+              : '请在服务管理中核对所属租户和服务状态。'}
+          </p>
+        )}
         <p style={{ marginBottom: 12, color: '#6b7280', fontSize: 13 }}>
           从「{current?.name || '资源方租户'}」选出资源，授权给目标租户或指定用户只读使用（授权仅控制可见与使用，不授予工单审批权；审批人须为资源所属租户成员）。若用户所属租户已有该资源授权，再授权给该用户会自动跳过。业务服务仅支持授权给租户。下方表格为已创建的授权记录。
         </p>

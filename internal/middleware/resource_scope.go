@@ -54,10 +54,6 @@ func ResourceScope(db *store.DB) gin.HandlerFunc {
 		}
 		uid := UserID(c)
 		if assignmentRoute(path) {
-			if imp {
-				c.AbortWithStatusJSON(403, gin.H{"message": "请退出租户模式后划拨资源"})
-				return
-			}
 			admin, err := db.UserIsPlatformAdmin(uid)
 			if err == nil && admin {
 				c.Set(resourceOperatorKey, true)
@@ -67,7 +63,7 @@ func ResourceScope(db *store.DB) gin.HandlerFunc {
 		}
 		read := c.Request.Method == "GET"
 		managed := resourceRoute(path) && (path != "/tenants" || read)
-		// 工单、查询和配置页共用列表接口。只有管理页显式请求平台范围，租户模式始终收窄。
+		// 工单、查询和配置页共用列表接口。管理页可显式请求平台范围，管理员租户模式保留全量视野。
 		if read {
 			switch path {
 			case "/instances", "/databases", "/access-domains", "/connectors", "/sr-cluster/clusters", "/db-deploy/clusters":
@@ -91,11 +87,7 @@ func ResourceScope(db *store.DB) gin.HandlerFunc {
 		}
 		op := db.ResourceOperator(uid)
 		if imp && path != "/tenants/exit-impersonate" {
-			// /tenants 在 TenantGuard 的跳过列表中，也须检查来源及当前租户。
-			if (path == "/tenants/:id/grant-resources" || strings.HasPrefix(path, "/tenants/:id/grants")) && c.Param("id") != TenantID(c) {
-				c.AbortWithStatusJSON(403, gin.H{"message": "租户模式仅可管理当前租户发出的授权"})
-				return
-			}
+			// 工作租户只决定会话上下文，授权的来源由选中的租户行和资源归属决定。
 			t, err := db.GetTenant(TenantID(c))
 			if !op || err != nil || t == nil || t.Status != store.TenantStatusActive {
 				c.AbortWithStatusJSON(403, gin.H{"message": "租户模式权限已失效"})

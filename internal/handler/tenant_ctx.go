@@ -28,10 +28,10 @@ func requireTenantID(c *gin.Context) (string, bool) {
 	return tid, true
 }
 
-// platformAdminAuditing 资源管理按平台模式放行，其他业务保留原审计会话语义。
+// platformAdminAuditing 平台管理员进入租户模式后仍可跨租户管理，工作租户不限制授权来源。
 func platformAdminAuditing(db *store.DB, c *gin.Context) bool {
-	if c != nil && middleware.ResourceOperator(c) {
-		return !middleware.IsImpersonating(c)
+	if c != nil && middleware.ResourceOperator(c) && !middleware.IsImpersonating(c) {
+		return true
 	}
 	if db == nil || c == nil || !middleware.IsImpersonating(c) {
 		return false
@@ -91,7 +91,7 @@ func applyTenantName(names map[string]string, tenantID, tenantName *string) {
 // parseAssignTenantID 仅平台管理员可划拨；body.tenant_id 空则用当前 JWT tid。
 func parseAssignTenantID(db *store.DB, c *gin.Context) (string, bool) {
 	if !platformAdminAuditing(db, c) {
-		c.JSON(http.StatusForbidden, gin.H{"message": "仅平台管理员可在平台模式下划拨资源"})
+		c.JSON(http.StatusForbidden, gin.H{"message": "仅平台管理员可划拨资源"})
 		return "", false
 	}
 	var req struct {

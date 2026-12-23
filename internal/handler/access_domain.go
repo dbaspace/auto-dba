@@ -278,7 +278,7 @@ func (h *AccessDomainHandler) AssignTenant(c *gin.Context) {
 // AssignTenantBatch POST /access-domains/assign-tenant — 批量指定域名归属租户。
 func (h *AccessDomainHandler) AssignTenantBatch(c *gin.Context) {
 	if !platformAdminAuditing(h.Store, c) {
-		c.JSON(http.StatusForbidden, gin.H{"message": "仅平台管理员可在平台模式下划拨资源"})
+		c.JSON(http.StatusForbidden, gin.H{"message": "仅平台管理员可划拨资源"})
 		return
 	}
 	var req struct {
