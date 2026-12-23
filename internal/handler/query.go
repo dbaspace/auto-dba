@@ -91,11 +91,15 @@ func queryInstanceTenant(requestTenant, acceptedTenant string) string {
 }
 
 func (h *DatabaseHandler) lookupTenantQueryDatabase(c *gin.Context, id, tenantID string) (*store.Database, error) {
-	rec, err := h.Store.GetDatabaseVisible(id, tenantID, middleware.UserID(c))
+	rec, err := h.Store.GetDatabase(id)
 	if err != nil || rec == nil {
 		return rec, err
 	}
-	if !h.queryDatabaseAllowed(c, rec, tenantID) {
+	allowed, err := h.Store.BrowserQueryAllowed(rec, tenantID, middleware.UserID(c), middleware.Username(c), middleware.Role(c))
+	if err != nil {
+		return nil, err
+	}
+	if !allowed {
 		return nil, errQueryForbidden
 	}
 	return rec, nil
@@ -181,6 +185,29 @@ func writeQueryErr(c *gin.Context, err error) {
 	}
 }
 
+// 限定库名必须在同一实例重新匹配登记库，不能借当前库的权限读取其它业务库。
+func (h *DatabaseHandler) browserDBNames(c *gin.Context, rec *store.Database, inst *store.Instance) func(string) bool {
+	cache := map[string]bool{rec.DBName: true}
+	return func(name string) bool {
+		if name == "" || !dbprobe.CrossDBEngine(inst.DBType) || middleware.IsPATAuth(c) || strings.EqualFold(name, "information_schema") {
+			return true
+		}
+		if ok, found := cache[name]; found {
+			return ok
+		}
+		if platformAdminAuditing(h.Store, c) {
+			return true
+		}
+		other, err := h.Store.FindDatabase(inst.ID, name)
+		if err != nil || other == nil {
+			return false
+		}
+		ok, err := h.Store.BrowserQueryAllowed(other, middleware.TenantID(c), middleware.UserID(c), middleware.Username(c), middleware.Role(c))
+		cache[name] = err == nil && ok
+		return cache[name]
+	}
+}
+
 func (h *DatabaseHandler) ListTables(c *gin.Context) {
 	rec, inst, password, err := h.resolveVisibleDB(c, c.Param("id"))
 	if err != nil {
@@ -190,6 +217,10 @@ func (h *DatabaseHandler) ListTables(c *gin.Context) {
 	ctx, cancel := context.WithTimeout(c.Request.Context(), 15*time.Second)
 	defer cancel()
 	schema := strings.TrimSpace(c.Query("schema"))
+	if !h.browserDBNames(c, rec, inst)(schema) {
+		writeQueryErr(c, errQueryForbidden)
+		return
+	}
 	var tables []string
 	if schema != "" && !strings.EqualFold(schema, rec.DBName) {
 		if !dbprobe.ValidSchemaIdent(schema) {
@@ -226,6 +257,10 @@ func (h *DatabaseHandler) ListColumns(c *gin.Context) {
 	rec, inst, password, err := h.resolveVisibleDB(c, c.Param("id"))
 	if err != nil {
 		writeQueryErr(c, err)
+		return
+	}
+	if !h.browserDBNames(c, rec, inst)(schema) {
+		writeQueryErr(c, errQueryForbidden)
 		return
 	}
 	if !dbprobe.HintColumnsSupported(inst.DBType) {
@@ -316,6 +351,10 @@ func (h *DatabaseHandler) Query(c *gin.Context) {
 			c.JSON(http.StatusBadRequest, gin.H{"message": msg})
 			return
 		}
+	} else if !dbprobe.BrowserDatabasesAllowed(stmts, inst.DBType, h.browserDBNames(c, rec, inst)) {
+		h.auditSubmittedQuery(c, req.SQL, rec.DBName, errQueryForbidden.Error(), inst, false, 0, 0, reqID)
+		writeQueryErr(c, errQueryForbidden)
+		return
 	}
 	defLimit, maxLimit := dbprobe.DefaultQueryLimit, dbprobe.MaxQueryLimit
 	if h.Store != nil {
@@ -478,6 +517,10 @@ func (h *DatabaseHandler) TableInfo(c *gin.Context) {
 	rec, inst, password, err := h.resolveVisibleDB(c, strings.TrimSpace(req.DatabaseID))
 	if err != nil {
 		writeQueryErr(c, err)
+		return
+	}
+	if !h.browserDBNames(c, rec, inst)(schema) {
+		writeQueryErr(c, errQueryForbidden)
 		return
 	}
 	ctx, cancel := context.WithTimeout(c.Request.Context(), 20*time.Second)

@@ -5,32 +5,18 @@ export function queryWorkspaceKey(userId: string, tenantId: string) {
   return `${WORKSPACE_PREFIX}${userId}.${tenantId}`
 }
 
-function legacySessionWorkspaceKey(tenantId: string) {
-  return WORKSPACE_PREFIX + tenantId
+export function queryFavoriteKey(userId: string, tenantId: string) {
+  return `auto-dba-query-favorites.${userId}.${tenantId}`
 }
 
-export function queryFavoriteKey(tenantId: string) {
-  return `auto-dba-query-favorites.${tenantId}`
+export function queryHistoryKey(userId: string, tenantId: string) {
+  return `auto-dba-query-history.${userId}.${tenantId}`
 }
 
-export function queryHistoryKey(tenantId: string) {
-  return `auto-dba-query-history.${tenantId}`
-}
-
-/** 读当前用户的查询页签。本机只有旧的 sessionStorage 时迁到 localStorage。 */
+// 旧的租户级缓存无法确认用户归属，不自动导入，也不删除原始内容。
 export function readQueryWorkspace(userId: string, tenantId: string): string | null {
   if (!userId || !tenantId) return null
-  const key = queryWorkspaceKey(userId, tenantId)
-  const local = localStorage.getItem(key)
-  if (local != null) return local
-  const legacy = sessionStorage.getItem(legacySessionWorkspaceKey(tenantId))
-  if (legacy == null) return null
-  try {
-    localStorage.setItem(key, legacy)
-  } catch {
-    /* 迁不过去也先用这份内容 */
-  }
-  return legacy
+  return localStorage.getItem(queryWorkspaceKey(userId, tenantId))
 }
 
 export function writeQueryWorkspace(userId: string, tenantId: string, raw: string) {

@@ -14,6 +14,7 @@ import (
 // QueryCatalog GET /query/catalog
 // 查询页尚未执行 SQL 时，只返回当前用户有权看到的已登记库。
 func (h *DatabaseHandler) QueryCatalog(c *gin.Context) {
+	c.Header("Cache-Control", "private, no-store")
 	engine := strings.ToLower(strings.TrimSpace(c.Query("engine")))
 	switch engine {
 	case "", "sql":
@@ -61,7 +62,12 @@ func (h *DatabaseHandler) QueryCatalog(c *gin.Context) {
 	if insts == nil {
 		insts = []store.QueryCatalogInstance{}
 	}
-	c.JSON(http.StatusOK, gin.H{"data": gin.H{"databases": dbs, "instances": insts}})
+	payload := gin.H{"databases": dbs, "instances": insts}
+	if !middleware.IsPATAuth(c) {
+		payload["user_id"] = middleware.UserID(c)
+		payload["tenant_id"] = middleware.TenantID(c)
+	}
+	c.JSON(http.StatusOK, gin.H{"data": payload})
 }
 
 // queryEngineCatalog 只返回该用户可见的 Redis 或 Kafka 实例，不含主机、账号和密码。

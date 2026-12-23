@@ -12,7 +12,23 @@ import (
 	"auto-dba/internal/store"
 )
 
+// 收藏按数据库 ID，历史按实例 ID 和库名匹配。不同实例的同名库不能相互替代。
+func (h *DatabaseHandler) queryRecordScope(c *gin.Context) (map[string]bool, map[[2]string]bool, error) {
+	dbs, _, err := h.Store.ListQueryCatalog(middleware.TenantID(c), middleware.UserID(c), middleware.Username(c), middleware.Role(c))
+	if err != nil {
+		return nil, nil, err
+	}
+	ids := make(map[string]bool, len(dbs))
+	names := make(map[[2]string]bool, len(dbs))
+	for _, db := range dbs {
+		ids[db.ID] = true
+		names[[2]string{db.InstanceID, db.DBName}] = true
+	}
+	return ids, names, nil
+}
+
 func (h *DatabaseHandler) ListQueryFavorites(c *gin.Context) {
+	c.Header("Cache-Control", "private, no-store")
 	list, err := h.Store.ListQueryFavorites(middleware.Username(c), middleware.TenantID(c), 100)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"message": err.Error()})
@@ -22,6 +38,19 @@ func (h *DatabaseHandler) ListQueryFavorites(c *gin.Context) {
 		for i := range list {
 			list[i].SQL = ""
 		}
+	} else if len(list) > 0 && !platformAdminAuditing(h.Store, c) {
+		ids, _, err := h.queryRecordScope(c)
+		if err != nil {
+			c.JSON(http.StatusInternalServerError, gin.H{"message": "无法验证数据库权限"})
+			return
+		}
+		visible := list[:0]
+		for _, item := range list {
+			if (item.UserID == "" || item.UserID == middleware.UserID(c)) && ids[item.DatabaseID] {
+				visible = append(visible, item)
+			}
+		}
+		list = visible
 	}
 	c.JSON(http.StatusOK, gin.H{"data": list})
 }
@@ -124,6 +153,7 @@ func (h *DatabaseHandler) DeleteQueryFavorite(c *gin.Context) {
 }
 
 func (h *DatabaseHandler) ListMyQueryHistory(c *gin.Context) {
+	c.Header("Cache-Control", "private, no-store")
 	list, err := h.Store.ListMyQueryAudits(middleware.Username(c), middleware.TenantID(c), 100)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"message": err.Error()})
@@ -133,6 +163,19 @@ func (h *DatabaseHandler) ListMyQueryHistory(c *gin.Context) {
 		for i := range list {
 			list[i].Statement = ""
 		}
+	} else if len(list) > 0 && !platformAdminAuditing(h.Store, c) {
+		_, names, err := h.queryRecordScope(c)
+		if err != nil {
+			c.JSON(http.StatusInternalServerError, gin.H{"message": "无法验证数据库权限"})
+			return
+		}
+		visible := list[:0]
+		for _, item := range list {
+			if (item.UserID == "" || item.UserID == middleware.UserID(c)) && names[[2]string{item.InstanceID, item.Target}] {
+				visible = append(visible, item)
+			}
+		}
+		list = visible
 	}
 	c.JSON(http.StatusOK, gin.H{"data": list})
 }

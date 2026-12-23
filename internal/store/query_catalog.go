@@ -45,9 +45,51 @@ func queryCatalogExcludedEngine(dbType string) bool {
 	}
 }
 
-// ListQueryCatalog 返回当前用户在查询页可见的已登记库。
-// 本租户库按 VisibleTo 过滤；显式库授权、实例或域名授权只带出已登记行，不再按域名逐个重查。
+// 浏览器目录和单库执行共用同一组显式授权条件。域名归属本身不能授权其它租户的库。
+const catalogGrantRecipient = ` AND (g.to_tenant_id=? OR (g.to_user_id<>'' AND g.to_user_id=?))` + catalogGrantAliveSQL
+
+const catalogDbGrants = ` FROM tbl_tenant_grants g
+		JOIN tbl_databases d ON d.id = g.resource_id AND COALESCE(d.tenant_id,'') = g.from_tenant_id
+		JOIN tbl_instances i ON i.id = d.instance_id
+		WHERE g.resource_type='database'` + catalogGrantRecipient
+
+const catalogInstGrants = ` FROM tbl_tenant_grants g
+		JOIN tbl_instances i ON i.id = g.resource_id AND COALESCE(i.tenant_id,'') = g.from_tenant_id
+		JOIN tbl_databases d ON d.instance_id = i.id AND COALESCE(d.tenant_id,'') = g.from_tenant_id
+		WHERE g.resource_type='instance'
+		  AND g.from_tenant_id <> ?` + catalogGrantRecipient
+
+const catalogDomainGrants = ` FROM tbl_tenant_grants g
+		JOIN tbl_access_domains ad ON ad.id = g.resource_id AND COALESCE(ad.tenant_id,'') = g.from_tenant_id
+		JOIN tbl_instances i ON i.id = ad.instance_id
+		JOIN tbl_databases d ON d.instance_id = ad.instance_id AND COALESCE(d.tenant_id,'') = g.from_tenant_id
+		WHERE g.resource_type='domain'
+		  AND g.from_tenant_id <> ?` + catalogGrantRecipient
+
+// BrowserQueryAllowed 在读取表、字段或运行 SQL 前重新检查授权，不依赖前端目录。
+func (d *DB) BrowserQueryAllowed(rec *Database, tenantID, userID, username, role string) (bool, error) {
+	if rec == nil || tenantID == "" || userID == "" {
+		return false, nil
+	}
+	if rec.TenantID == tenantID && rec.VisibleTo(d.ViewerOfInTenant(username, role, tenantID)) {
+		return true, nil
+	}
+	now := time.Now().UTC().Format(time.RFC3339)
+	const query = `SELECT EXISTS (SELECT 1` + catalogDbGrants + ` AND d.id=?
+ UNION ALL SELECT 1` + catalogInstGrants + ` AND d.id=?
+ UNION ALL SELECT 1` + catalogDomainGrants + ` AND d.id=?)`
+	var ok bool
+	err := d.QueryRow(query, tenantID, userID, now, rec.ID,
+		tenantID, tenantID, userID, now, rec.ID,
+		tenantID, tenantID, userID, now, rec.ID).Scan(&ok)
+	return ok, err
+}
+
 func (d *DB) ListQueryCatalog(tenantID, userID, username, jwtRole string) ([]QueryCatalogDB, []QueryCatalogInstance, error) {
+	return d.listQueryCatalog(tenantID, userID, username, jwtRole, false)
+}
+
+func (d *DB) listQueryCatalog(tenantID, userID, username, jwtRole string, includeOwnedDomains bool) ([]QueryCatalogDB, []QueryCatalogInstance, error) {
 	tenantID = strings.TrimSpace(tenantID)
 	userID = strings.TrimSpace(userID)
 	if tenantID == "" {
@@ -80,42 +122,33 @@ func (d *DB) ListQueryCatalog(tenantID, userID, username, jwtRole string) ([]Que
 		return err
 	})
 	run(func() error {
-		rows, err := d.listCatalogRows(` FROM tbl_tenant_grants g
-		JOIN tbl_databases d ON d.id = g.resource_id AND COALESCE(d.tenant_id,'') = g.from_tenant_id
-		JOIN tbl_instances i ON i.id = d.instance_id
-		WHERE g.resource_type='database' AND (g.to_tenant_id=? OR g.to_user_id=?)`+catalogGrantAliveSQL+catalogEngineSQL, tenantID, userID, now)
+		rows, err := d.listCatalogRows(catalogDbGrants+catalogEngineSQL, tenantID, userID, now)
 		dbGrants = rows
 		return err
 	})
 	run(func() error {
-		rows, err := d.listCatalogRows(` FROM tbl_tenant_grants g
-		JOIN tbl_instances i ON i.id = g.resource_id AND COALESCE(i.tenant_id,'') = g.from_tenant_id
-		JOIN tbl_databases d ON d.instance_id = i.id AND COALESCE(d.tenant_id,'') = g.from_tenant_id
-		WHERE g.resource_type='instance' AND (g.to_tenant_id=? OR g.to_user_id=?)
-		  AND g.from_tenant_id <> ?`+catalogGrantAliveSQL+catalogEngineSQL, tenantID, userID, tenantID, now)
+		rows, err := d.listCatalogRows(catalogInstGrants+catalogEngineSQL, tenantID, tenantID, userID, now)
 		instGrants = rows
 		return err
 	})
 	run(func() error {
-		rows, err := d.listCatalogRows(` FROM tbl_tenant_grants g
-		JOIN tbl_access_domains ad ON ad.id = g.resource_id AND COALESCE(ad.tenant_id,'') = g.from_tenant_id
-		JOIN tbl_instances i ON i.id = ad.instance_id
-		JOIN tbl_databases d ON d.instance_id = ad.instance_id AND COALESCE(d.tenant_id,'') = g.from_tenant_id
-		WHERE g.resource_type='domain' AND (g.to_tenant_id=? OR g.to_user_id=?)
-		  AND g.from_tenant_id <> ?`+catalogGrantAliveSQL+catalogEngineSQL, tenantID, userID, tenantID, now)
+		rows, err := d.listCatalogRows(catalogDomainGrants+catalogEngineSQL, tenantID, tenantID, userID, now)
 		domainGrants = rows
 		return err
 	})
-	run(func() error {
-		rows, err := d.listCatalogRows(` FROM tbl_access_domains ad
+	// PAT 多租户目录保留原有域名展开规则，与其执行路径一致。
+	if includeOwnedDomains {
+		run(func() error {
+			rows, err := d.listCatalogRows(` FROM tbl_access_domains ad
 		JOIN tbl_instances i ON i.id = ad.instance_id
 		JOIN tbl_databases d ON d.instance_id = ad.instance_id
 		WHERE COALESCE(ad.tenant_id,'')=?
 		  AND COALESCE(d.tenant_id,'') <> ''
 		  AND COALESCE(d.tenant_id,'') <> ?`+catalogEngineSQL, tenantID, tenantID)
-		viaDomain = rows
-		return err
-	})
+			viaDomain = rows
+			return err
+		})
+	}
 	run(func() error {
 		viewer = d.ViewerOfInTenant(username, jwtRole, tenantID)
 		return nil
@@ -190,7 +223,7 @@ func (d *DB) ListQueryCatalogForTenants(tenantIDs []string, userID, username, jw
 	instSeen := map[string]QueryCatalogInstance{}
 	dbSeen := map[string]struct{}{}
 	for _, tid := range tenantIDs {
-		partDBs, partInsts, err := d.ListQueryCatalog(tid, userID, username, jwtRole)
+		partDBs, partInsts, err := d.listQueryCatalog(tid, userID, username, jwtRole, true)
 		if err != nil {
 			return nil, nil, err
 		}

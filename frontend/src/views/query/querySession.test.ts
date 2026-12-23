@@ -43,15 +43,14 @@ describe('query workspace', () => {
     vi.stubGlobal('localStorage', local)
     vi.stubGlobal('sessionStorage', session)
 
-    const favKey = queryFavoriteKey('tenant-default')
-    const histKey = queryHistoryKey('tenant-default')
+    const favKey = queryFavoriteKey('user-1', 'tenant-default')
+    const histKey = queryHistoryKey('user-1', 'tenant-default')
     local.setItem(favKey, '[{"id":"f1","sql":"select 1"}]')
     local.setItem(histKey, '[{"sql":"select 2"}]')
     session.setItem('auto-dba-query-workspace.tenant-default', '{"tabs":[{"sql":"select host"}]}')
 
-    const migrated = readQueryWorkspace('user-1', 'tenant-default')
-    expect(migrated).toContain('select host')
-    expect(local.getItem(queryWorkspaceKey('user-1', 'tenant-default'))).toContain('select host')
+    expect(readQueryWorkspace('user-1', 'tenant-default')).toBeNull()
+    expect(local.getItem(queryWorkspaceKey('user-1', 'tenant-default'))).toBeNull()
     expect(local.getItem(favKey)).toContain('select 1')
     expect(local.getItem(histKey)).toContain('select 2')
 
@@ -62,8 +61,8 @@ describe('query workspace', () => {
     expect(readQueryWorkspace('user-2', 'tenant-default')).toBeNull()
     expect(local.getItem(favKey)).toContain('select 1')
     expect(local.getItem(histKey)).toContain('select 2')
-    expect(queryFavoriteKey('tenant-default')).toBe('auto-dba-query-favorites.tenant-default')
-    expect(queryHistoryKey('tenant-default')).toBe('auto-dba-query-history.tenant-default')
+    expect(queryFavoriteKey('user-2', 'tenant-default')).not.toBe(favKey)
+    expect(queryHistoryKey('user-2', 'tenant-default')).not.toBe(histKey)
   })
 
   it('does not read or write before the user and tenant are ready', () => {

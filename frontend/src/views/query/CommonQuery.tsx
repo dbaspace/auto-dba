@@ -31,6 +31,7 @@ import ResponsiveTable from '../../components/ResponsiveTable'
 import type { DataNode } from 'antd/es/tree'
 import {
   CaretRightOutlined,
+  VerticalAlignMiddleOutlined,
   CloseOutlined,
   CodeOutlined,
   CopyOutlined,
@@ -47,7 +48,7 @@ import {
 import axios from 'axios'
 import api from '../../api/request'
 import { useAppSelector } from '../../store'
-import { prefetchQueryCatalog, readQueryTreeCache, refreshQueryCatalog } from './queryTreeCache'
+import { refreshQueryCatalog } from './queryTreeCache'
 import { queryFavoriteKey, queryHistoryKey, queryWorkspaceKey, readQueryWorkspace, writeQueryWorkspace } from './querySession'
 import { sqlToExecute } from './sqlToExecute'
 import DbTypeIcon from '../../components/DbTypeIcon'
@@ -468,16 +469,21 @@ function loadWorkspace(userId: string, tenantId: string): Workspace {
 }
 
 export default function CommonQuery() {
-  const navigate = useNavigate()
-  const location = useLocation()
   const authUser = useAppSelector((s) => s.auth.user) as { id?: string; current_tenant?: { id?: string } }
   const tenantId = String(authUser?.current_tenant?.id || '')
   const userId = String(authUser?.id || '')
+  if (!userId || !tenantId) return null
+  return <QueryWorkspace key={queryWorkspaceKey(userId, tenantId)} userId={userId} tenantId={tenantId} />
+}
+
+// 身份变化即重建工作区，隔离表结构、补全、请求和未提交编辑。
+function QueryWorkspace({ userId, tenantId }: { userId: string; tenantId: string }) {
+  const navigate = useNavigate()
+  const location = useLocation()
   const fontSize = useQueryFontSize(userId)
-  const workspaceReady = Boolean(userId && tenantId)
-  const workspaceStoreKey = workspaceReady ? queryWorkspaceKey(userId, tenantId) : ''
-  const favStoreKey = queryFavoriteKey(tenantId)
-  const histStoreKey = queryHistoryKey(tenantId)
+  const favStoreKey = queryFavoriteKey(userId, tenantId)
+  const histStoreKey = queryHistoryKey(userId, tenantId)
+  const pageActive = useAppSelector(s => s.tabs.tabs.find(t => t.key === s.tabs.activeKey)?.path.split('?')[0] === '/ops/query')
 
   const username = useMemo(() => {
     try {
@@ -487,8 +493,8 @@ export default function CommonQuery() {
     }
   }, [])
 
-  const [treeLoading, setTreeLoading] = useState(false)
-  const [catalogReady, setCatalogReady] = useState(false)
+  const [treeLoading, setTreeLoading] = useState(true)
+  const [catalogError, setCatalogError] = useState(false)
   const [keyword, setKeyword] = useState('')
   const [filterKeyword, setFilterKeyword] = useState('')
   const [envFilter, setEnvFilter] = useState('')
@@ -501,9 +507,12 @@ export default function CommonQuery() {
 
   const saved = useMemo(() => loadWorkspace(userId, tenantId), [userId, tenantId])
   const [tabs, setTabs] = useState<TabItem[]>(saved.tabs)
-  const [activeKey, setActiveKey] = useState(saved.activeKey)
+  const [requestedKey, setActiveKey] = useState(saved.activeKey)
+  const allowed = useMemo(() => new Set(databases.map(db => db.id)), [databases])
+  // 无权限的旧页签不挂载，也不销毁原用户的 SQL 草稿。
+  const visibleTabs = useMemo(() => tabs.filter(t => allowed.has(t.dbId)), [tabs, allowed])
+  const activeKey = visibleTabs.some(t => t.key === requestedKey) ? requestedKey : visibleTabs[0]?.key || ''
   const [sqlEpoch, setSqlEpoch] = useState(0)
-  const [appliedWorkspaceKey, setAppliedWorkspaceKey] = useState(workspaceStoreKey)
   const [running, setRunning] = useState(false)
   const queryAbortRef = useRef<AbortController | null>(null)
   const sqlBoxRef = useRef<HTMLTextAreaElement | null>(null)
@@ -531,7 +540,6 @@ export default function CommonQuery() {
   const treeBoxRef = useRef<HTMLDivElement>(null)
   const treeRef = useRef<any>(null)
   const [treeHeight, setTreeHeight] = useState(0)
-  const pendingStoreRef = useRef<{ item: FavItem | HistItem; source: 'fav' | 'hist' } | null>(null)
   const [selectionEpoch, setSelectionEpoch] = useState(0)
   const tabPointerRef = useRef<{ key: string; x: number; y: number; dragging: boolean; pointerId: number } | null>(null)
   const tabDraggedRef = useRef(false)
@@ -589,7 +597,12 @@ export default function CommonQuery() {
   const [favSql, setFavSql] = useState('')
   const [favKeyword, setFavKeyword] = useState('')
   const [treeData, setTreeData] = useState<DataNode[]>([])
-  const [expandedKeys, setExpandedKeys] = useState<React.Key[]>([])
+  const [manualKeys, setManualKeys] = useState<React.Key[]>([])
+  const [searchKeys, setSearchKeys] = useState<React.Key[]>([])
+  const filtering = Boolean(filterKeyword.trim() || envFilter)
+  const expandedKeys = filtering ? searchKeys : manualKeys
+  const setExpandedKeys = filtering ? setSearchKeys : setManualKeys
+  const firstRestore = useRef(true)
   const [selectedKeys, setSelectedKeys] = useState<React.Key[]>([])
 
   useEffect(() => {
@@ -597,21 +610,15 @@ export default function CommonQuery() {
     if (tab === 'hist' || tab === 'fav') setStoreTab(tab)
   }, [location.state])
 
-  // 用户或租户变化后载入对应页签。未就绪或尚未载入时不把当前页签写进别的键。
-  useEffect(() => {
-    if (!workspaceReady || appliedWorkspaceKey === workspaceStoreKey) return
-    flushSqlRef.current?.()
-    setSqlEpoch((n) => n + 1)
-    const next = loadWorkspace(userId, tenantId)
-    setTabs(next.tabs)
-    setActiveKey(next.activeKey)
-    setLeftWidth(next.leftWidth)
-    setEditorHeight(next.editorHeight)
-    setHistWidth(next.histWidth)
-    setAppliedWorkspaceKey(workspaceStoreKey)
-  }, [workspaceReady, workspaceStoreKey, appliedWorkspaceKey, userId, tenantId])
-
-  const current = useMemo(() => tabs.find((t) => t.key === activeKey) || null, [tabs, activeKey])
+  const current = visibleTabs.find(t => t.key === activeKey) || null
+  const visibleHistory = useMemo(() => history.filter(item => allowed.has(item.dbId)), [history, allowed])
+  useLayoutEffect(() => {
+    suggest.close()
+    setTableInfoOpen(false)
+    setCellDetail(null)
+    setDirectExportOpen(false)
+    setFavVisible(false)
+  }, [current?.dbId])
   const resultKeyword = current?.resultKeyword || ''
   const resultPage = Math.max(current?.resultPage || 1, 1)
 
@@ -762,6 +769,9 @@ export default function CommonQuery() {
         </span>
       )
     }
+    if (data.type === 'env') {
+      return <span className="tree-node"><span className="tree-label">{data.label}</span><span className="tree-tag">({data.count})</span></span>
+    }
     if (data.type === 'empty') {
       return <span className="tree-node"><span className="tree-label muted">{data.label}</span></span>
     }
@@ -830,7 +840,7 @@ export default function CommonQuery() {
         }, false)
       })
       return buildNode(
-        { id: `env:${name}`, label: name, type: 'env', env: name },
+        { id: `env:${name}`, label: name, count: dbChildren.length, type: 'env', env: name },
         dbChildren.length === 0,
         dbChildren,
       )
@@ -859,16 +869,14 @@ export default function CommonQuery() {
         }),
       }))
     })
-    setExpandedKeys((prev) => {
-      const envKeys = roots.map((r) => r.key)
-      const keep = prev.filter((k) => !String(k).startsWith('env:'))
-      return Array.from(new Set([...envKeys, ...keep]))
-    })
   }, [rootNodes])
 
-  useEffect(() => {
-    if (databases.length) rebuildTree()
-  }, [databases, envFilter, filterKeyword, rebuildTree])
+  useLayoutEffect(rebuildTree, [rebuildTree])
+
+  // 搜索展开状态与手动操作分开，清空搜索后恢复原来的展开项。
+  useLayoutEffect(() => {
+    if (filtering) setSearchKeys(rootNodes().map(r => r.key))
+  }, [filterKeyword, envFilter, filtering, rootNodes])
 
   const onLoadData = useCallback((node: any): Promise<void> => {
     const data = node.raw || {}
@@ -900,6 +908,7 @@ export default function CommonQuery() {
     filterKwSeenRef.current = filterKeyword
     const dbId = current?.dbId
     if (!dbId) {
+      if (databases.length) firstRestore.current = false
       revealDbRef.current = ''
       pendingRevealRef.current = false
       setSelectedKeys((prev) => (prev.length ? [] : prev))
@@ -907,6 +916,12 @@ export default function CommonQuery() {
     }
     const db = databases.find((d) => d.id === dbId)
     if (!db) return
+    if (firstRestore.current) {
+      firstRestore.current = false
+      revealDbRef.current = dbId
+      setSelectedKeys([dbId])
+      return
+    }
     const envName = dbEnv(db)
     const hidden = (envFilter && envName !== envFilter) || !matchKeyword(db)
     if (revealDbRef.current !== dbId) {
@@ -972,9 +987,8 @@ export default function CommonQuery() {
 
   const filteredFavs = useMemo(() => {
     const q = favKeyword.trim().toLowerCase()
-    if (!q) return favorites
-    return favorites.filter((f) => `${f.name} ${f.sql}`.toLowerCase().includes(q))
-  }, [favKeyword, favorites])
+    return favorites.filter(f => allowed.has(f.dbId) && (!q || `${f.name} ${f.sql}`.toLowerCase().includes(q)))
+  }, [favKeyword, favorites, allowed])
 
   const activeResult = useMemo(() => {
     if (!current) return null
@@ -1187,6 +1201,7 @@ export default function CommonQuery() {
   }, [databases, instMap, histStoreKey])
 
   useEffect(() => {
+    if (!databases.length) return
     // 合并服务端收藏 / 历史，保留本地数据，不破坏现有能力
     ;(async () => {
       try {
@@ -1212,12 +1227,11 @@ export default function CommonQuery() {
       } catch {
         /* ignore */
       }
-      await mergeRemoteHistory()
     })()
-  }, [mergeRemoteHistory, favStoreKey])
+  }, [databases, favStoreKey])
 
   useEffect(() => {
-    if (storeTab === 'hist') void mergeRemoteHistory()
+    if (storeTab === 'hist' && databases.length) void mergeRemoteHistory()
   }, [storeTab, mergeRemoteHistory])
 
   const envPeers = useMemo(() => {
@@ -1254,11 +1268,10 @@ export default function CommonQuery() {
 
   // persist
   useEffect(() => {
-    if (!workspaceReady || appliedWorkspaceKey !== workspaceStoreKey) return
     function persist(list: TabItem[]) {
       try {
         const payload = {
-          activeKey,
+          activeKey: activeKey || requestedKey,
           leftWidth,
           editorHeight,
           histWidth,
@@ -1307,7 +1320,7 @@ export default function CommonQuery() {
         persist(tabs.map(t => t.key === live.key ? { ...t, sql: live.sql } : t))
       }
     }
-  }, [tabs, activeKey, leftWidth, editorHeight, histWidth, workspaceStoreKey, workspaceReady, appliedWorkspaceKey, userId, tenantId])
+  }, [tabs, activeKey, leftWidth, editorHeight, histWidth, requestedKey, userId, tenantId])
 
   function updateCurrent(patch: Partial<TabItem>) {
     if (Object.prototype.hasOwnProperty.call(patch, 'sql')) setSqlEpoch((n) => n + 1)
@@ -1418,11 +1431,11 @@ export default function CommonQuery() {
   function closeTab(key: string) {
     if (key === activeKey) flushSqlRef.current?.()
     setTabs((list) => {
-      const idx = list.findIndex((t) => t.key === key)
+      const idx = visibleTabs.findIndex((t) => t.key === key)
       if (idx < 0) return list
       const next = list.filter((t) => t.key !== key)
       if (activeKey === key) {
-        const fallback = next[idx] || next[idx - 1]
+        const fallback = visibleTabs[idx + 1] || visibleTabs[idx - 1]
         setActiveKey(fallback?.key || '')
       }
       return next
@@ -1438,7 +1451,7 @@ export default function CommonQuery() {
   }
 
   function switchEnv(db: any) {
-    if (!db || !current || db.id === current.dbId) return
+    if (!db || !current || db.id === current.dbId || !allowed.has(db.id)) return
     const sql = editorSql(current.sql)
     flushSqlRef.current?.()
     const inst = instMap[db.instance_id] || {}
@@ -1660,7 +1673,7 @@ export default function CommonQuery() {
       message.warning('请先输入 SQL')
       return
     }
-    if (!tab.dbId) {
+    if (!allowed.has(tab.dbId)) {
       message.warning('请先选择数据库')
       return
     }
@@ -2018,75 +2031,12 @@ export default function CommonQuery() {
     openDB(db, { sql, favId })
   }
 
-  function markStoreMiss(text: string) {
-    const key = current?.key || tabs[0]?.key
-    if (!key) {
-      message.warning(text)
-      return
-    }
-    if (!current?.key) setActiveKey(key)
-    setTabs((list) => list.map((t) => (t.key === key
-      ? { ...t, result: null, results: undefined, resultIdx: 0, error: text, executedSql: '' }
-      : t)))
-  }
-
   function applyStore(item: FavItem | HistItem, source: 'fav' | 'hist') {
-    if (!catalogReady) {
-      pendingStoreRef.current = { item, source }
-      return
-    }
-    const envOf = (db: any) => resolveDbEnv(db, instMap[db.instance_id])
-    if (item.dbId) {
-      const byId = databases.find((d) => d.id === item.dbId)
-      if (byId) {
-        openOrSwitchDB(byId, item.sql, source === 'fav' ? item.id : '')
-        return
-      }
-    }
-    const name = String(item.dbName || '').trim()
-    if (!name) {
-      markStoreMiss('未找到库')
-      return
-    }
-    const same = databases.filter((d) => d.db_name === name)
-    if (!same.length) {
-      markStoreMiss(`未找到库 ${name}`)
-      return
-    }
-    const env = String(item.env || '').trim()
-    let pool = same
-    if (env) {
-      pool = same.filter((d) => envOf(d) === env)
-      if (!pool.length) {
-        markStoreMiss(`未找到库 ${name}`)
-        return
-      }
-    } else if (source === 'hist') {
-      const envs = new Set(same.map((d) => envOf(d)))
-      if (envs.size > 1) {
-        markStoreMiss(`库 ${name} 存在多个环境，无法确定要打开哪一个`)
-        return
-      }
-    } else if (current?.env) {
-      const prefer = same.filter((d) => envOf(d) === current.env)
-      if (prefer.length) pool = prefer
-    }
-    const instanceId = 'instanceId' in item ? item.instanceId : ''
-    if (instanceId) {
-      const byInst = pool.filter((d) => d.instance_id === instanceId)
-      if (byInst.length) pool = byInst
-    }
-    if (pool.length > 1) message.info('同环境有多条同名库，已打开第一条')
-    openOrSwitchDB(pool[0], item.sql, source === 'fav' ? item.id : '')
+    // 不能把已撤权的 ID 按同名库重定向到另一环境。
+    const db = databases.find(d => d.id === item.dbId)
+    if (!db) return message.warning('当前数据库不可用或未授权')
+    openOrSwitchDB(db, item.sql, source === 'fav' ? item.id : '')
   }
-
-  useEffect(() => {
-    if (!catalogReady) return
-    const pending = pendingStoreRef.current
-    if (!pending) return
-    pendingStoreRef.current = null
-    applyStore(pending.item, pending.source)
-  }, [catalogReady])
 
   // drag
   const dragRef = useRef<(() => void) | null>(null)
@@ -2115,36 +2065,32 @@ export default function CommonQuery() {
     }
   }
 
+  const catalogSnapshot = useRef('')
   const loadTree = useCallback(async () => {
-    const hit = readQueryTreeCache(tenantId)
-    if (hit) {
-      setDatabases(hit.databases)
-      setInstances(hit.instances)
-      setEnvOptions(hit.envOptions)
-      setCatalogReady(true)
-    } else {
-      setCatalogReady(false)
-      setTreeLoading(true)
+    setTreeLoading(true)
+    const entry = await refreshQueryCatalog(userId, tenantId)
+    const snapshot = JSON.stringify(entry)
+    // 焦点切回后若权限及目录不变，保留展开状态，不重复加载收藏和历史。
+    if (catalogSnapshot.current !== snapshot) {
+      catalogSnapshot.current = snapshot
+      flushSqlRef.current?.()
+      setDatabases(entry?.databases || [])
+      setInstances(entry?.instances || [])
+      setEnvOptions(entry?.envOptions || [])
+      setEnvFilter(prev => entry?.envOptions.includes(prev) ? prev : '')
     }
-    try {
-      const entry = hit
-        ? await refreshQueryCatalog(tenantId)
-        : await prefetchQueryCatalog(tenantId)
-      if (entry) {
-        setDatabases(entry.databases)
-        setInstances(entry.instances)
-        setEnvOptions(entry.envOptions)
-      }
-    } finally {
-      setTreeLoading(false)
-      setCatalogReady(true)
-    }
-  }, [tenantId])
+    setCatalogError(!entry)
+    setTreeLoading(false)
+  }, [userId, tenantId])
 
   useEffect(() => {
-    loadTree()
-    return () => { if (dragRef.current) dragRef.current() }
-  }, [loadTree])
+    if (!pageActive) return
+    void loadTree()
+    window.addEventListener('focus', loadTree)
+    return () => window.removeEventListener('focus', loadTree)
+  }, [pageActive, loadTree])
+
+  useEffect(() => () => { dragRef.current?.() }, [])
 
   function moveQueryTab(fromKey: string, toKey: string) {
     setTabs((list) => reorderQueryTabs(list, fromKey, toKey))
@@ -2291,6 +2237,12 @@ export default function CommonQuery() {
                 />
               }
             />
+            <Tooltip title="全部折叠">
+              <Button type="text" aria-label="全部折叠" icon={<VerticalAlignMiddleOutlined />} onClick={() => {
+                setManualKeys([])
+                setSearchKeys([])
+              }} />
+            </Tooltip>
           </div>
           <Spin spinning={treeLoading} wrapperClassName="tree-wrap">
             <div ref={treeBoxRef} className="tree-box">
@@ -2309,7 +2261,9 @@ export default function CommonQuery() {
                   onSelect={onTreeSelect}
                   blockNode
                 />
-              ) : (!treeLoading && !hasTreeData ? <div className="tree-empty">暂无数据</div> : null)}
+              ) : (!treeLoading && !hasTreeData ? <div className="tree-empty">
+                {catalogError ? <Button type="link" onClick={loadTree}>目录加载失败，点击重试</Button> : filtering ? '无匹配数据库' : '暂无授权资源'}
+              </div> : null)}
             </div>
           </Spin>
         </div>
@@ -2330,7 +2284,7 @@ export default function CommonQuery() {
           </Tooltip>
         </div>
         <div className="pane-right">
-          {!tabs.length ? (
+          {!visibleTabs.length ? (
             <div className="empty-main">
               <svg className="bolt" viewBox="0 0 24 24" fill="none">
                 <path d="M13 2 4 14h7l-1 8 10-14h-7l0-6Z" fill="#2563eb" />
@@ -2346,7 +2300,7 @@ export default function CommonQuery() {
                   activeKey={activeKey}
                   onChange={selectTab}
                   onEdit={(targetKey, action) => { if (action === 'remove') closeTab(String(targetKey)) }}
-                  items={tabs.map((t) => {
+                  items={visibleTabs.map((t) => {
                     const label = tabLabelOf(t)
                     const renaming = renamingKey === t.key
                     return {
@@ -2628,7 +2582,7 @@ export default function CommonQuery() {
                         label: '查询历史',
                         children: (
                           <div className="store-list">
-                            {history.map((item) => (
+                            {visibleHistory.map((item) => (
                               <div key={item.id} className="store-item" onClick={() => applyStore(item, 'hist')}>
                                 <div className="store-title">
                                   <span>{item.dbName}</span>
@@ -2637,7 +2591,7 @@ export default function CommonQuery() {
                                 <div className="store-sql">{item.sql}</div>
                               </div>
                             ))}
-                            {!history.length ? <div className="store-empty">暂无历史</div> : null}
+                            {!visibleHistory.length ? <div className="store-empty">暂无历史</div> : null}
                           </div>
                         ),
                       },

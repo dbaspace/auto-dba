@@ -150,12 +150,12 @@ const patForeignDBHint = "PAT 查询不允许访问其他数据库"
 
 // PATForeignDatabase 拒绝 MySQL 系和 ClickHouse 上指向其他库的表名。PostgreSQL 的 schema.table 不在此列。
 func PATForeignDatabase(stmts []string, dbType, currentDB string) (idx int, msg string, blocked bool) {
-	if !patCrossDBEngine(dbType) {
+	if !CrossDBEngine(dbType) {
 		return 0, "", false
 	}
 	current := strings.ToLower(strings.TrimSpace(currentDB))
 	for i, stmt := range stmts {
-		if name := foreignDatabase(stmt, current); name != "" {
+		if name := deniedDatabase(sqlWords(stmt), func(name string) bool { return patDBNameAllowed(name, current) }); name != "" {
 			reason := patForeignDBHint + " " + name
 			if len(stmts) > 1 {
 				reason = fmt.Sprintf("第 %d 条 SQL：%s", i+1, reason)
@@ -166,7 +166,7 @@ func PATForeignDatabase(stmts []string, dbType, currentDB string) (idx int, msg 
 	return 0, "", false
 }
 
-func patCrossDBEngine(dbType string) bool {
+func CrossDBEngine(dbType string) bool {
 	switch family(dbType) {
 	case "mysql", "clickhouse":
 		return true
@@ -186,18 +186,31 @@ func patDBNameAllowed(name, current string) bool {
 	return current != "" && n == current
 }
 
-func foreignDatabase(sql, current string) string {
-	words := sqlWords(sql)
+// BrowserDatabasesAllowed 检查普通查询中明确引用的库，允许同实例已授权库。
+// PG 的 schema 与数据库不同，不作为跨库引用处理。
+func BrowserDatabasesAllowed(stmts []string, dbType string, allowed func(string) bool) bool {
+	if !CrossDBEngine(dbType) {
+		return true
+	}
+	for _, stmt := range stmts {
+		if deniedDatabase(splitSQLWords(stmt, true), allowed) != "" {
+			return false
+		}
+	}
+	return true
+}
+
+func deniedDatabase(words []string, allowed func(string) bool) string {
 	for i := 0; i < len(words); i++ {
 		w := strings.ToLower(words[i])
 		if w == "show" {
-			if name := foreignInShow(words, i, current); name != "" {
+			if name := foreignInShow(words, i, allowed); name != "" {
 				return name
 			}
 			continue
 		}
 		if w == "from" || w == "join" {
-			if name := foreignInTableList(words, &i, current); name != "" {
+			if name := foreignInTableList(words, &i, allowed); name != "" {
 				return name
 			}
 		}
@@ -205,7 +218,7 @@ func foreignDatabase(sql, current string) string {
 	return ""
 }
 
-func foreignInShow(words []string, showAt int, current string) string {
+func foreignInShow(words []string, showAt int, allowed func(string) bool) string {
 	k := showAt + 1
 	if k < len(words) && strings.EqualFold(words[k], "full") {
 		k++
@@ -221,7 +234,7 @@ func foreignInShow(words []string, showAt int, current string) string {
 				continue
 			}
 			qual, _, _ := readDotted(words, j+1)
-			if qual != "" && !patDBNameAllowed(qual, current) {
+			if qual != "" && !allowed(qual) {
 				return qual
 			}
 			return ""
@@ -238,12 +251,12 @@ func foreignInShow(words []string, showAt int, current string) string {
 		}
 		froms++
 		qual, parts, _ := readDotted(words, j+1)
-		if qual != "" && !patDBNameAllowed(qual, current) {
+		if qual != "" && !allowed(qual) {
 			return qual
 		}
 		if (kind == "tables" || kind == "open" || froms >= 2) && qual == "" && parts == 1 {
 			name := words[j+1]
-			if !patDBNameAllowed(name, current) {
+			if !allowed(name) {
 				return name
 			}
 		}
@@ -251,7 +264,7 @@ func foreignInShow(words []string, showAt int, current string) string {
 	return ""
 }
 
-func foreignInTableList(words []string, i *int, current string) string {
+func foreignInTableList(words []string, i *int, allowed func(string) bool) string {
 	j := *i + 1
 	for j < len(words) {
 		if words[j] == "," {
@@ -267,7 +280,7 @@ func foreignInTableList(words []string, i *int, current string) string {
 			*i = j
 			return ""
 		}
-		if qual != "" && !patDBNameAllowed(qual, current) {
+		if qual != "" && !allowed(qual) {
 			*i = next
 			return qual
 		}
@@ -322,7 +335,9 @@ func isTableListEnd(w string) bool {
 	}
 }
 
-func sqlWords(s string) []string {
+func sqlWords(s string) []string { return splitSQLWords(s, false) }
+
+func splitSQLWords(s string, keepComma bool) []string {
 	s = stripIdentQuotes(maskSQLCommentsAndStrings(s))
 	var out []string
 	var b strings.Builder
@@ -335,9 +350,9 @@ func sqlWords(s string) []string {
 	}
 	for _, r := range s {
 		switch {
-		case r == '.':
+		case r == '.' || (keepComma && r == ','):
 			flush()
-			out = append(out, ".")
+			out = append(out, string(r))
 		case unicode.IsLetter(r) || unicode.IsDigit(r) || r == '_' || r == '$':
 			b.WriteRune(r)
 		default:

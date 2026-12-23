@@ -161,3 +161,22 @@ func TestPATForeignDatabase(t *testing.T) {
 		}
 	}
 }
+
+func TestBrowserDatabasesAllowed(t *testing.T) {
+	allowed := func(name string) bool { return name == "db_sc" || name == "db_shared" }
+	for _, tc := range []struct {
+		engine, sql string
+		want        bool
+	}{
+		{"mysql", "SELECT * FROM db_sc.a JOIN db_shared.b ON a.id=b.id", true},
+		{"mysql", "SELECT * FROM db_sc.a JOIN db_bill.b ON a.id=b.id", false},
+		{"mysql", "SELECT * FROM db_sc.a, db_bill.b", false},
+		{"clickhouse", "SELECT * FROM db_bill.orders", false},
+		{"mysql", "SHOW TABLES FROM db_bill", false},
+		{"postgres", "SELECT * FROM public.orders", true},
+	} {
+		if BrowserDatabasesAllowed([]string{tc.sql}, tc.engine, allowed) != tc.want {
+			t.Errorf("%s %s", tc.engine, tc.sql)
+		}
+	}
+}

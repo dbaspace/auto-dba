@@ -9,44 +9,6 @@ export type QueryTreeCache = {
 
 const STORAGE_PREFIX = 'auto-dba.query-tree.'
 
-let cache: QueryTreeCache | null = null
-
-function storageKey(tenantId: string) {
-  return STORAGE_PREFIX + tenantId
-}
-
-function validCache(tenantId: string, parsed: QueryTreeCache | null): QueryTreeCache | null {
-  if (!parsed || parsed.tenantId !== tenantId) return null
-  if (!Array.isArray(parsed.databases) || !Array.isArray(parsed.instances)) return null
-  if (!Array.isArray(parsed.envOptions)) parsed.envOptions = []
-  return parsed
-}
-
-export function readQueryTreeCache(tenantId: string): QueryTreeCache | null {
-  if (!tenantId) return null
-  if (cache?.tenantId === tenantId) return cache
-  try {
-    const raw = sessionStorage.getItem(storageKey(tenantId))
-    if (!raw) return null
-    const parsed = validCache(tenantId, JSON.parse(raw) as QueryTreeCache)
-    if (!parsed) return null
-    cache = parsed
-    return parsed
-  } catch {
-    return null
-  }
-}
-
-export function writeQueryTreeCache(entry: QueryTreeCache) {
-  if (!entry.tenantId) return
-  cache = entry
-  try {
-    sessionStorage.setItem(storageKey(entry.tenantId), JSON.stringify(entry))
-  } catch {
-    /* 配额满时仍保留本次内存缓存 */
-  }
-}
-
 function dbTags(db: any): string[] {
   const raw = db?.tags
   if (Array.isArray(raw)) return raw.map((t) => String(t || '').trim()).filter(Boolean)
@@ -95,42 +57,28 @@ export function buildQueryTreeCache(tenantId: string, payload: any): QueryTreeCa
   return { tenantId, databases, instances, envOptions }
 }
 
-let inflight: { tenantId: string; promise: Promise<QueryTreeCache | null> } | null = null
-let cacheGen = 0
+// 目录是权限快照，只复用同一身份的在途请求，不从旧 sessionStorage 回显。
+const pending = new Map<string, Promise<QueryTreeCache | null>>()
 
-function loadQueryCatalog(tenantId: string): Promise<QueryTreeCache | null> {
-  if (inflight?.tenantId === tenantId) return inflight.promise
-  const gen = cacheGen
+export function refreshQueryCatalog(userId: string, tenantId: string): Promise<QueryTreeCache | null> {
+  if (!userId || !tenantId) return Promise.resolve(null)
+  const key = JSON.stringify([userId, tenantId])
+  const existing = pending.get(key)
+  if (existing) return existing
   const promise = api.get('/query/catalog').then(({ data }) => {
-    if (gen !== cacheGen) return null
-    const entry = buildQueryTreeCache(tenantId, data?.data || {})
-    writeQueryTreeCache(entry)
-    return entry
+    const payload = data?.data
+    if (pending.get(key) !== promise || payload?.user_id !== userId || payload?.tenant_id !== tenantId) return null
+    if (!Array.isArray(payload.databases) || !Array.isArray(payload.instances)) return null
+    return buildQueryTreeCache(tenantId, payload)
   }).catch(() => null).finally(() => {
-    if (inflight?.promise === promise) inflight = null
+    if (pending.get(key) === promise) pending.delete(key)
   })
-  inflight = { tenantId, promise }
+  pending.set(key, promise)
   return promise
 }
 
-/** 登录后预取。已有缓存或已有在途请求时不再另发。 */
-export function prefetchQueryCatalog(tenantId: string): Promise<QueryTreeCache | null> {
-  if (!tenantId) return Promise.resolve(null)
-  const hit = readQueryTreeCache(tenantId)
-  if (hit) return Promise.resolve(hit)
-  return loadQueryCatalog(tenantId)
-}
-
-/** 打开查询页后的后台更新。在途请求则共用那一次。 */
-export function refreshQueryCatalog(tenantId: string): Promise<QueryTreeCache | null> {
-  if (!tenantId) return Promise.resolve(null)
-  return loadQueryCatalog(tenantId)
-}
-
 export function clearQueryTreeCache() {
-  cache = null
-  cacheGen += 1
-  inflight = null
+  pending.clear()
   try {
     const drop: string[] = []
     for (let i = 0; i < sessionStorage.length; i++) {
