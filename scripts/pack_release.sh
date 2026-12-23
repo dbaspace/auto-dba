@@ -209,7 +209,13 @@ pack_tgz() {
   local stage="${ROOT}/dist/${name}"
   local tgz="${ROOT}/dist/${name}.tgz"
   echo "[pack] tar → ${tgz}"
-  tar -C "${ROOT}/dist" -czf "$tgz" "$name"
+  # macOS 的 tar 会额外生成 AppleDouble 文件并写入 Linux 不识别的扩展属性。
+  # 同时排除源目录中已存在的元数据，与前端清单规则保持一致。
+  local tar_opts=(--exclude='._*' --exclude='.DS_Store')
+  if [[ "$(uname -s)" == Darwin ]]; then
+    tar_opts+=(--no-xattrs)
+  fi
+  COPYFILE_DISABLE=1 tar "${tar_opts[@]}" -C "${ROOT}/dist" -czf "$tgz" "$name"
   echo "[pack] 完成: $tgz"
   echo "[pack] 目录: $stage"
 }

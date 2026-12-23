@@ -21,8 +21,11 @@ def digest(data):
 def inventory(source):
     files = {}
     for path in sorted(source.rglob('*')):
+        relative = path.relative_to(source)
+        if any(part == '.DS_Store' or part.startswith('._') for part in relative.parts):
+            continue
         if path.is_file():
-            name = path.relative_to(source).as_posix()
+            name = relative.as_posix()
             files[name] = digest(path.read_bytes())
     require('index.html' in files and any(k.startswith('assets/index-') and k.endswith('.js')
                                           for k in files), '缺少首页或入口脚本')
