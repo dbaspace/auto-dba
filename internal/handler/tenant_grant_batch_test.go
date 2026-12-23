@@ -135,6 +135,12 @@ func TestCreateGrantBatch_CreateAndSkip(t *testing.T) {
 	})
 
 	r1, r2 := "res-"+code+"-1", "res-"+code+"-2"
+	for _, id := range []string{r1, r2} {
+		if err := db.CreateDatabase(&store.Database{ID: id, DBName: id, InstanceID: "inst-" + code, TenantID: fromID}); err != nil {
+			t.Fatal(err)
+		}
+		defer db.Exec("DELETE FROM tbl_databases WHERE id=?", id)
+	}
 	h := &TenantHandler{Store: db}
 	gin.SetMode(gin.TestMode)
 

@@ -229,7 +229,7 @@ export default function TenantSwitcher() {
         destroyOnClose
       >
         <p style={{ marginBottom: 12, color: '#6b7280', fontSize: 13 }}>
-          选择工作租户后进入租户模式：可查看全量资源并为其他用户/租户配置与划拨，可在顶栏关闭退出。
+          选择工作租户后，可管理该租户的资源及其发出的授权。可在顶栏切换租户或退出。
         </p>
         <Select
           showSearch

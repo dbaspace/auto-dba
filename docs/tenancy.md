@@ -1,6 +1,6 @@
 # 多租户（行级隔离）
 
-KeePlus 采用共享部署 + 元库行级 `tenant_id`。默认严格隔离；跨租户仅成员加入、资源授权（grant）或平台审计（impersonate）。
+KeePlus 采用共享部署 + 元库行级 `tenant_id`。默认严格隔离；跨租户访问由成员关系、资源授权（grant）及平台资源管理权限控制。
 
 侧栏功能入口与页面说明见 [features.md](features.md#多租户)。日常操作步骤见 [ops-manual.md](ops-manual.md#3-多租户使用)。生产配置拉取见 [nacos-config.md](nacos-config.md)（与租户无关：Nacos Namespace 是平台部署，不是业务租户）。
 
@@ -10,7 +10,7 @@ KeePlus 采用共享部署 + 元库行级 `tenant_id`。默认严格隔离；跨
 |------|------|
 | `tbl_tenants` | 租户实体（code 唯一） |
 | `tbl_tenant_members` | 用户↔租户成员 + 租户内 `role_ids` |
-| `tbl_tenant_grants` | 跨租户资源授权（实例 / 已登记库 / 域名 / SR 集群 / 部署集群读路径已接）。服务授权的 `resource_type` 为 `biz_service`，在服务管理里授予，不改变服务所属租户 |
+| `tbl_tenant_grants` | 跨租户资源授权（实例 / 已登记库 / 域名 / SR 集群 / 部署集群读路径已接）。服务授权的 `resource_type` 为 `biz_service`，在租户管理或服务管理里授予，不改变服务所属租户 |
 | `tbl_access_domains` | 访问域名资源（自实例 `domains` 同步；`UNIQUE(domain, db_type)`；可独立划拨） |
 | `tbl_tenant_audit_logs` | 切租户 / 成员 / grant / impersonate 审计 |
 | JWT `tid` / `tcode` | 活跃租户；`imp` 表示平台审计进入 |
@@ -37,14 +37,19 @@ KeePlus 采用共享部署 + 元库行级 `tenant_id`。默认严格隔离；跨
 - **审计编辑外租户资源**：候选项与校验按**资源所属 tid**，不是当前审计租户。
 - **PLATFORM 例外**：用户/角色治理页、租户「添加成员」仍用全站用户列表。
 
-平台管理员可管租户生命周期，**默认不自动**看见各租户业务数据；代管入口为 `um.action.tenants.impersonate`（进入租户审计）。
+### 平台模式与租户模式
 
-### 平台 Admin 审计代管 + 划拨
+平台管理员、全局审核白名单用户和 DBA 租户活跃成员均可管理跨租户授权，无需加入资源所属租户。普通用户仍按原有角色和成员权限操作。
 
-JWT `imp=true` 且用户为平台管理员时：
+- 平台模式下，在「租户管理 → 授权」选择来源租户和目标租户。实例、已登记库、域名、连接器、SR 集群和部署集群的管理列表传入 `scope=platform`，后端校验身份。工单和查询复用列表时保持原有范围。
+- 进入租户模式后，以上管理列表按工作租户过滤，授权弹窗锁定来源。切换工作租户后才能管理另一租户的授权。白名单和 DBA 成员通过此入口代管资源，不获得平台用户管理、终端或工单审批权限。
+- 业务服务仅向其他租户授予只读使用权。可在「服务管理 → 本租户收到的授权」查看，DDL 按目标库归属和已有匹配策略选择服务。停用、撤销或删除后不能用于新提交的工单。
 
-- 实例 / 已登记库 **List** 为全平台视野，响应带 `tenant_id` / `tenant_name`。
-- 可 **划拨** 实例：`POST /api/v1/instances/:id/assign-tenant`（body `tenant_id` 指定目标，默认当前 `tid`）；下属同归属已登记库、账号与**域名资源**一并更新。带 `sr-cluster=` / `ha-from-dbdeploy` 标签时，同步划拨所属部署集群。前端审计页为「指定租户」弹窗（可选任意目标租户）。
+### 平台管理员划拨资源
+
+以下划拨操作仅对平台管理员开放。请先退出租户模式，再选择资源和目标租户。
+
+- 可 **划拨** 实例：`POST /api/v1/instances/:id/assign-tenant`（body `tenant_id` 指定目标，默认当前 `tid`）；下属同归属已登记库、账号与**域名资源**一并更新。带 `sr-cluster=` / `ha-from-dbdeploy` 标签时，同步划拨所属部署集群。前端管理页为「指定租户」弹窗（可选任意目标租户）。
 - 可 **划拨已登记库**：`POST /api/v1/databases/:id/assign-tenant`（body `tenant_id`）。只改库与该库账号归属，**不改实例**。批量：`POST /api/v1/databases/assign-tenant`（`tenant_id` + `ids`）。
 - 可 **划拨域名**：`POST /api/v1/access-domains/:id/assign-tenant`；批量：`POST /api/v1/access-domains/assign-tenant`（`tenant_id` + `ids`）。域名与引擎类型绑定（`UNIQUE(domain, db_type)`），同地址不同引擎互不影响。一键同步：`POST /api/v1/access-domains/sync`（可选 `db_type`）。跨租只读用 grant（`resource_type=domain`）。
 - **划拨与跨租授权同步**：资源归属变更时，该资源上的 `tbl_tenant_grants` **自动迁移**——`from_tenant_id` 改为新归属租户（原 A→B 的只读共享变为 C→B，**无需手工再授权**）；若 `to_tenant_id` 已是新归属则删除冗余行。读路径仅当 `from_tenant_id` 等于资源当前 `tenant_id` 时 grant 生效（防脏数据）。新归属可在「跨租户授权」中查看并撤销。

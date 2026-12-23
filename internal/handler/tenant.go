@@ -335,6 +335,10 @@ func (h *TenantHandler) CreateGrant(c *gin.Context) {
 		c.JSON(200, gin.H{"data": g, "skipped": !added})
 		return
 	}
+	if !h.Store.OwnsGrantResource(g.FromTenantID, g.ResourceType, g.ResourceID) {
+		c.JSON(400, gin.H{"message": "资源不存在或不属于资源方租户"})
+		return
+	}
 	existed, _ := h.Store.FindActiveTenantGrant(g.ToTenantID, g.ToUserID, g.ResourceType, g.ResourceID)
 	if err := h.Store.CreateTenantGrant(&g); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"message": err.Error()})
@@ -438,6 +442,10 @@ func (h *TenantHandler) CreateGrantBatch(c *gin.Context) {
 	var failed []batchGrantFail
 	skipped := 0
 	for _, rid := range ids {
+		if typ != store.ResourceTypeBizService && !h.Store.OwnsGrantResource(fromID, typ, rid) {
+			failed = append(failed, batchGrantFail{ID: rid, Message: "资源不存在或不属于资源方租户"})
+			continue
+		}
 		var covered bool
 		var err error
 		g := store.TenantGrant{
@@ -635,15 +643,13 @@ func (h *TenantHandler) Switch(c *gin.Context) {
 		return
 	}
 	_ = h.Store.AppendTenantAudit(t.ID, u.ID, "tenant.switch", t.Code)
-	menus, _ := h.Store.MenusForUserInTenant(u.ID, t.ID, true)
-	perms, _ := h.Store.ListUserURNsInTenant(u.ID, t.ID)
-	plat, _ := h.Store.ListPlatformURNs(u.ID)
+	access := h.sessionAccess(u, t.ID, false)
 	c.JSON(http.StatusOK, gin.H{
 		"token": tok,
 		"user": gin.H{
 			"id": u.ID, "username": u.Username, "display_name": u.DisplayName,
-			"role": u.Role, "role_id": u.RoleID, "menus": menus,
-			"permissions": perms, "platform_permissions": plat,
+			"role": u.Role, "role_id": u.RoleID, "menus": access.Menus, "platform_admin": access.PlatformAdmin, "resource_operator": access.ResourceOperator,
+			"permissions": access.Permissions, "platform_permissions": access.PlatformPermissions,
 			"current_tenant": t, "tenants": list,
 		},
 	})
@@ -652,7 +658,7 @@ func (h *TenantHandler) Switch(c *gin.Context) {
 func (h *TenantHandler) Impersonate(c *gin.Context) {
 	tid := c.Param("id")
 	ok, err := h.Store.UserHasURN(middleware.UserID(c), store.URNTenantsImpersonate)
-	if err != nil || !ok {
+	if !middleware.ResourceOperator(c) && (err != nil || !ok) {
 		c.JSON(http.StatusForbidden, gin.H{"message": "无进入租户模式权限"})
 		return
 	}
@@ -685,7 +691,7 @@ func (h *TenantHandler) Impersonate(c *gin.Context) {
 		return
 	}
 	_ = h.Store.AppendTenantAudit(t.ID, u.ID, "tenant.impersonate", t.Code)
-	menus, _ := h.Store.MenuTree(true)
+	access := h.sessionAccess(u, t.ID, true)
 	// 审计进入时用全量活跃租户列表，保证顶栏能显示名称（不仅是 UUID）
 	tenants, _ := h.Store.ListTenants()
 	active := make([]store.Tenant, 0, len(tenants))
@@ -701,7 +707,7 @@ func (h *TenantHandler) Impersonate(c *gin.Context) {
 		"token": tok,
 		"user": gin.H{
 			"id": u.ID, "username": u.Username, "display_name": u.DisplayName,
-			"role": u.Role, "menus": menus, "impersonating": true,
+			"role": u.Role, "menus": access.Menus, "platform_admin": access.PlatformAdmin, "resource_operator": access.ResourceOperator, "permissions": access.Permissions, "platform_permissions": access.PlatformPermissions, "impersonating": true,
 			"current_tenant": t, "tenants": active,
 		},
 	})
@@ -711,7 +717,7 @@ func (h *TenantHandler) Impersonate(c *gin.Context) {
 // 若当前已不在租户模式（重复点击 / 前后端态不一致），幂等返回成员会话，避免误报错误。
 func (h *TenantHandler) ExitImpersonate(c *gin.Context) {
 	ok, err := h.Store.UserHasURN(middleware.UserID(c), store.URNTenantsImpersonate)
-	if err != nil || !ok {
+	if !middleware.ResourceOperator(c) && (err != nil || !ok) {
 		c.JSON(http.StatusForbidden, gin.H{"message": "无租户模式权限"})
 		return
 	}
@@ -736,15 +742,13 @@ func (h *TenantHandler) ExitImpersonate(c *gin.Context) {
 			})
 			return
 		}
-		menus, _ := h.Store.MenusForUserInTenant(u.ID, t.ID, true)
-		perms, _ := h.Store.ListUserURNsInTenant(u.ID, t.ID)
-		plat, _ := h.Store.ListPlatformURNs(u.ID)
+		access := h.sessionAccess(u, t.ID, false)
 		c.JSON(http.StatusOK, gin.H{
 			"already_exited": true,
 			"user": gin.H{
 				"id": u.ID, "username": u.Username, "display_name": u.DisplayName,
-				"role": u.Role, "role_id": u.RoleID, "menus": menus,
-				"permissions": perms, "platform_permissions": plat,
+				"role": u.Role, "role_id": u.RoleID, "menus": access.Menus, "platform_admin": access.PlatformAdmin, "resource_operator": access.ResourceOperator,
+				"permissions": access.Permissions, "platform_permissions": access.PlatformPermissions,
 				"impersonating": false, "current_tenant": t, "tenants": list,
 			},
 		})
@@ -786,16 +790,36 @@ func (h *TenantHandler) ExitImpersonate(c *gin.Context) {
 		return
 	}
 	_ = h.Store.AppendTenantAudit(fromTid, u.ID, "tenant.impersonate.end", detail)
-	menus, _ := h.Store.MenusForUserInTenant(u.ID, t.ID, true)
-	perms, _ := h.Store.ListUserURNsInTenant(u.ID, t.ID)
-	plat, _ := h.Store.ListPlatformURNs(u.ID)
+	access := h.sessionAccess(u, t.ID, false)
 	c.JSON(http.StatusOK, gin.H{
 		"token": tok,
 		"user": gin.H{
 			"id": u.ID, "username": u.Username, "display_name": u.DisplayName,
-			"role": u.Role, "role_id": u.RoleID, "menus": menus,
-			"permissions": perms, "platform_permissions": plat,
+			"role": u.Role, "role_id": u.RoleID, "menus": access.Menus, "platform_admin": access.PlatformAdmin, "resource_operator": access.ResourceOperator,
+			"permissions": access.Permissions, "platform_permissions": access.PlatformPermissions,
 			"impersonating": false, "current_tenant": t, "tenants": list,
 		},
 	})
+}
+
+func (h *TenantHandler) sessionAccess(u *store.User, tid string, imp bool) *store.UserAccess {
+	a, err := h.Store.BootstrapUserAccessFromUser(u, u.ID, tid, true, imp)
+	if err != nil {
+		return &store.UserAccess{}
+	}
+	return a
+}
+
+// GrantUsers 仅返回授权对象下拉所需字段，不依赖用户或角色管理权限。
+func (h *TenantHandler) GrantUsers(c *gin.Context) {
+	users, err := h.Store.ListUsers()
+	if err != nil {
+		c.JSON(500, gin.H{"message": "加载授权对象失败"})
+		return
+	}
+	items := make([]gin.H, 0, len(users))
+	for _, u := range users {
+		items = append(items, gin.H{"id": u.ID, "username": u.Username, "display_name": u.DisplayName, "status": u.ComputeStatus()})
+	}
+	c.JSON(200, gin.H{"data": items})
 }

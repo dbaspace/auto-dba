@@ -9,7 +9,7 @@ import type { ColumnType } from 'antd/es/table'
 import { Link, useNavigate, useSearchParams } from 'react-router-dom'
 import api from '../../api/request'
 import Auth from '../../components/Auth'
-import { Perm, usePermission } from '../../hooks/usePermission'
+import { canAssignTenant, Perm, usePermission } from '../../hooks/usePermission'
 import { useAppSelector } from '../../store'
 import {
   NodePrecheckPanel, agentMatchesHost, agentMismatchMessage, hostAddrs, hostPrimaryAddr, resolveNodeHostInstanceId, useHostApprovers,
@@ -398,7 +398,7 @@ export default function SrClusterPage() {
   const navigate = useNavigate()
   const { isAdmin } = usePermission()
   const authUser = useAppSelector((s) => s.auth.user)
-  const impersonating = Boolean((authUser as { impersonating?: boolean })?.impersonating)
+  const platformView = canAssignTenant(authUser)
   const currentTenant = (authUser as { current_tenant?: { id?: string; name?: string; code?: string } })?.current_tenant
   const currentTenantId = currentTenant?.id || ''
   const currentTenantLabel = currentTenant?.name || currentTenant?.code || '当前租户'
@@ -704,7 +704,7 @@ export default function SrClusterPage() {
   const loadClusters = useCallback(async () => {
     setLoading(true)
     try {
-      const res = await api.get('/sr-cluster/clusters')
+      const res = await api.get('/sr-cluster/clusters', { params: { scope: 'platform' } })
       setClusters(res.data?.data || [])
     } catch (e: any) {
       message.error(e?.response?.data?.message || e.message)
@@ -1811,12 +1811,12 @@ sha256sum StarRocks-3.2.10.${art.role}.tar.gz`}
                   <Button type="primary" onClick={() => openClusterModal('create')}>新建集群</Button>
                   <Button onClick={() => openClusterModal('register')}>登记已有集群</Button>
                 </Space>
-                {impersonating ? (
+                {platformView ? (
                   <Alert
                     type="info"
                     showIcon
                     style={{ marginBottom: 8 }}
-                    message={`租户模式：列表含全平台集群。其它租户资源可划拨到「${currentTenantLabel}」，该租户成员即可运维。`}
+                    message={`平台模式：列表含全平台集群。其它租户资源可划拨到「${currentTenantLabel}」，该租户成员即可运维。`}
                   />
                 ) : null}
                 <Table
@@ -1850,7 +1850,7 @@ sha256sum StarRocks-3.2.10.${art.role}.tar.gz`}
                         </Space>
                       ),
                     },
-                    ...(impersonating
+                    ...(platformView
                       ? [{
                           title: '所属租户',
                           width: 140,
@@ -1867,10 +1867,10 @@ sha256sum StarRocks-3.2.10.${art.role}.tar.gz`}
                     { title: 'FE', dataIndex: 'fe_host' },
                     {
                       title: '操作',
-                      width: impersonating ? 220 : 100,
+                      width: platformView ? 220 : 100,
                       render: (_: unknown, row: SrCluster) => (
                         <Space size={0} onClick={(e) => e.stopPropagation()}>
-                          {impersonating && row.tenant_id && row.tenant_id !== currentTenantId ? (
+                          {platformView && row.tenant_id && row.tenant_id !== currentTenantId ? (
                             <Auth urn={Perm.tenants.impersonate}>
                               <Button type="link" onClick={(e) => assignClusterToCurrentTenant(row, e)}>
                                 划拨到当前租户

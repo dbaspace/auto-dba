@@ -21,6 +21,25 @@ type BizServiceHandler struct {
 }
 
 func (h *BizServiceHandler) List(c *gin.Context) {
+	// 收到的授权只展示识别信息，不返回运行位置、其他授权对象或编辑能力。
+	if c.Query("scope") == "received" {
+		tid, ok := requireTenantID(c)
+		if !ok {
+			return
+		}
+		items, err := h.K8s.Store.ListActiveGrantedBizServices(tid)
+		if err != nil {
+			c.JSON(500, gin.H{"message": "加载已获授权服务失败"})
+			return
+		}
+		names := tenantNameMap(h.K8s.Store)
+		rows := make([]gin.H, 0, len(items))
+		for _, it := range items {
+			rows = append(rows, gin.H{"id": it.ID, "name": it.Name, "code": it.Code, "tenant_name": names[it.TenantID]})
+		}
+		c.JSON(200, gin.H{"data": rows, "total": len(rows)})
+		return
+	}
 	page, _ := strconv.Atoi(c.DefaultQuery("page", "1"))
 	pageSize, _ := strconv.Atoi(c.DefaultQuery("page_size", "20"))
 	if page < 1 {
@@ -123,7 +142,7 @@ func (h *BizServiceHandler) Update(c *gin.Context) {
 	if !ok {
 		return
 	}
-	exist, err := h.K8s.Store.GetBizService(c.Param("id"), tid)
+	exist, err := h.K8s.Store.GetBizService(c.Param("id"), effectiveListTenantID(h.K8s.Store, c))
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"message": err.Error()})
 		return
@@ -137,6 +156,7 @@ func (h *BizServiceHandler) Update(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"message": "参数错误"})
 		return
 	}
+	tid = exist.TenantID
 	it, msg := normalizeBizService(tid, exist.ID, req)
 	if msg != "" {
 		c.JSON(http.StatusBadRequest, gin.H{"message": msg})
@@ -170,6 +190,14 @@ func (h *BizServiceHandler) Delete(c *gin.Context) {
 	tid, ok := requireTenantID(c)
 	if !ok {
 		return
+	}
+	if platformAdminAuditing(h.K8s.Store, c) {
+		svc, msg := h.visibleBizService(c.Param("id"), "")
+		if msg != "" || svc == nil {
+			c.JSON(404, gin.H{"message": "服务不存在"})
+			return
+		}
+		tid = svc.TenantID
 	}
 	if err := h.K8s.Store.DeleteBizService(c.Param("id"), tid); err != nil {
 		if err == sql.ErrNoRows {
@@ -538,6 +566,7 @@ func (h *BizServiceHandler) BatchGrant(c *gin.Context) {
 			skipped++
 			continue
 		}
+		_ = h.K8s.Store.AppendTenantAudit(svc.TenantID, middleware.UserID(c), "grant.create", "biz_service:"+svc.ID+":tenant:"+to)
 		created++
 	}
 	c.JSON(http.StatusOK, gin.H{"created": created, "skipped": skipped, "failed": failed})
@@ -556,17 +585,24 @@ func (h *BizServiceHandler) BatchRevoke(c *gin.Context) {
 	}
 	scope := effectiveListTenantID(h.K8s.Store, c)
 	var ids []string
+	owners := map[string]string{}
 	for _, id := range req.IDs {
 		svc, msg := h.visibleBizService(id, scope)
 		if msg != "" || svc == nil {
 			continue
 		}
+		owners[svc.ID] = svc.TenantID
 		ids = append(ids, svc.ID)
 	}
 	n, err := h.K8s.Store.RevokeBizServiceGrants(to, ids)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"message": err.Error()})
 		return
+	}
+	if n > 0 {
+		for id, owner := range owners {
+			_ = h.K8s.Store.AppendTenantAudit(owner, middleware.UserID(c), "grant.revoke.request", "biz_service:"+id+":tenant:"+to)
+		}
 	}
 	c.JSON(http.StatusOK, gin.H{"deleted": n})
 }

@@ -6,7 +6,7 @@ import type { ColumnsType } from 'antd/es/table'
 import ResponsiveTable from '../../components/ResponsiveTable'
 import api from '../../api/request'
 import Auth from '../../components/Auth'
-import { Perm, usePermission } from '../../hooks/usePermission'
+import { canAssignTenant, Perm, usePermission } from '../../hooks/usePermission'
 import DbTypeIcon from '../../components/DbTypeIcon'
 import { useAppSelector } from '../../store'
 import { splitTypeTabsByDataCount } from '../../utils/typeTabs'
@@ -200,14 +200,14 @@ type DatabasesBoot = {
   databases: DatabaseRow[]
 }
 
-let databasesBootInflight: Promise<DatabasesBoot> | null = null
+const databasesBootInflight = new Map<string, Promise<DatabasesBoot>>()
 
 function fetchDatabasesBoot() {
   return Promise.all([
-    api.get('/instances'),
+    api.get('/instances', { params: { scope: 'platform' } }),
     api.get('/global-args'),
     api.get('/environments').catch(() => ({ data: { data: [] } })),
-    api.get('/databases'),
+    api.get('/databases', { params: { scope: 'platform' } }),
   ]).then(([instRes, argRes, envRes, dbRes]) => ({
     instances: (instRes.data.data || []) as InstanceRow[],
     args: (argRes.data.data || []) as { key?: string; value?: string }[],
@@ -217,18 +217,17 @@ function fetchDatabasesBoot() {
 }
 
 // StrictMode 会装载两次。进行中的首屏请求复用同一次，避免 /instances 和 /databases 各打两遍。
-function loadDatabasesBootOnce() {
-  if (!databasesBootInflight) {
-    databasesBootInflight = fetchDatabasesBoot().finally(() => {
-      databasesBootInflight = null
-    })
-  }
-  return databasesBootInflight
+function loadDatabasesBootOnce(key: string) {
+  const pending = databasesBootInflight.get(key)
+  if (pending) return pending
+  const request = fetchDatabasesBoot().finally(() => databasesBootInflight.delete(key))
+  databasesBootInflight.set(key, request)
+  return request
 }
 
 export default function Databases() {
   const user = useAppSelector((s) => s.auth.user)
-  const impersonating = Boolean((user as { impersonating?: boolean })?.impersonating)
+  const platformView = canAssignTenant(user)
   const currentTenant = (user as { current_tenant?: { id?: string; name?: string; code?: string } })?.current_tenant
   const currentTenantId = String(currentTenant?.id || '')
   const [typeOptions, setTypeOptions] = useState<TypeOption[]>([])
@@ -452,7 +451,7 @@ export default function Databases() {
   useEffect(() => {
     setPage(1)
     setSelectedKeys([])
-  }, [currentTenantId, impersonating, activeType, dbNameQ, approverQ, domainFilter, envFilter, tenantFilter])
+  }, [currentTenantId, platformView, activeType, dbNameQ, approverQ, domainFilter, envFilter, tenantFilter])
 
   useEffect(() => {
     void loadTemplates(currentTenantId)
@@ -505,7 +504,7 @@ export default function Databases() {
   }
 
   async function load(): Promise<DatabaseRow[]> {
-    const { data } = await api.get('/databases')
+    const { data } = await api.get('/databases', { params: { scope: 'platform' } })
     const list: DatabaseRow[] = data.data || []
     applyRows(list)
     return list
@@ -1261,14 +1260,14 @@ export default function Databases() {
 
   useEffect(() => {
     let live = true
-    loadDatabasesBootOnce()
+    loadDatabasesBootOnce(JSON.stringify([user.id, currentTenantId, user.impersonating]))
       .then((boot) => {
         if (live) applyBoot(boot)
       })
       .finally(() => {
         if (live) setInitLoading(false)
       })
-    if (impersonating) {
+    if (platformView) {
       api
         .get('/tenants')
         .then(({ data }) => setTenants((data.data || []).filter((t: { status?: string }) => t.status !== 'disabled')))
@@ -1369,7 +1368,7 @@ export default function Databases() {
           <Button type="primary" onClick={() => open()}>
             登记库
           </Button>
-          {impersonating ? (
+          {platformView ? (
             <Auth urn={Perm.tenants.impersonate}>
               <Button disabled={!selectedKeys.length} onClick={() => openAssign()}>
                 批量指定租户{selectedKeys.length ? `（${selectedKeys.length}）` : ''}
@@ -1402,7 +1401,7 @@ export default function Databases() {
             placement="bottomRight"
             content={
               <div className="db-col-setting">
-                {COLUMN_OPTIONS.filter((c) => !c.auditOnly || impersonating).map((c) => (
+                {COLUMN_OPTIONS.filter((c) => !c.auditOnly || platformView).map((c) => (
                   <Checkbox
                     key={c.key}
                     checked={visibleColumns.includes(c.key)}
@@ -1435,12 +1434,12 @@ export default function Databases() {
           </Popover>
         </div>
       </div>
-      {impersonating ? (
+      {platformView ? (
         <Alert
           type="info"
           showIcon
           style={{ marginBottom: 12 }}
-          message={`租户模式：可指定库的归属租户（单一归属）。实例地址可留在原租户；跨租户共用请到「租户管理 → 授权」（只读），不要多租户共编同一行。本页「可访问用户」仅限本租私有可见，不是跨租授权。`}
+          message={`平台模式：可指定库的归属租户（单一归属）。实例地址可留在原租户；跨租户共用请到「租户管理 → 授权」（只读），不要多租户共编同一行。本页「可访问用户」仅限本租私有可见，不是跨租授权。`}
         />
       ) : (
         <Alert
@@ -1512,7 +1511,7 @@ export default function Databases() {
           scroll={{ y: 'calc(100% - 47px)' }}
           style={{ height: '100%' }}
           rowSelection={
-            impersonating || canEdit || canDelete || logicalAccess
+            platformView || canEdit || canDelete || logicalAccess
               ? {
                   selectedRowKeys: selectedKeys,
                   preserveSelectedRowKeys: true,
@@ -1553,7 +1552,7 @@ export default function Databases() {
                 return sec > 0 ? `${sec} 秒` : '默认 5 秒'
               },
             },
-            ...(impersonating
+            ...(platformView
               ? [
                   {
                     key: 'tenant',
@@ -1623,11 +1622,11 @@ export default function Databases() {
             {
               key: 'actions',
               title: '操作',
-              width: impersonating ? 280 : 160,
+              width: platformView ? 280 : 160,
               fixed: 'right',
               render: (_, row) => (
                 <Space size={0}>
-                  {impersonating ? (
+                  {platformView ? (
                     <Auth urn={Perm.tenants.impersonate}>
                       <Button type="link" onClick={() => openAssign([row])}>
                         指定租户

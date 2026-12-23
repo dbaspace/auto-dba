@@ -194,6 +194,7 @@ func Init(e *gin.Engine, d Deps) {
 	if d.ClientAccess != nil && d.Auth != nil && d.Auth.Store != nil {
 		secured.Use(middleware.ClientAccessGate(d.Auth.Store))
 	}
+	secured.Use(middleware.ResourceScope(d.Auth.Store))
 	secured.Use(middleware.TenantGuard(d.Auth.Store,
 		"/api/v1/auth/me",
 		"/api/v1/auth/logout",
@@ -262,6 +263,7 @@ func Init(e *gin.Engine, d Deps) {
 		secured.GET("/tenants/:id/members", requireURN(store.URNTenantsMembers), d.Tenant.ListMembers)
 		secured.PUT("/tenants/:id/members", requireURN(store.URNTenantsMembers), d.Tenant.UpsertMember)
 		secured.DELETE("/tenants/:id/members/:userId", requireURN(store.URNTenantsMembers), d.Tenant.RemoveMember)
+		secured.GET("/tenants/grant-users", requireURN(store.URNTenantsGrants), d.Tenant.GrantUsers)
 		secured.GET("/tenants/:id/grants", requireURN(store.URNTenantsGrants), d.Tenant.ListGrants)
 		secured.GET("/tenants/:id/grant-resources", requireURN(store.URNTenantsGrants), d.Tenant.ListGrantResources)
 		secured.POST("/tenants/:id/grants", requireURN(store.URNTenantsGrants), d.Tenant.CreateGrant)

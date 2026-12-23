@@ -1044,6 +1044,12 @@ func (d *DB) HasResourceGrant(toTenantID, toUserID, resourceType, resourceID str
 	return false, rows.Err()
 }
 
+// OwnsGrantResource 验证来源，禁止将收到的共享资源再次授权。
+func (d *DB) OwnsGrantResource(from, kind, id string) bool {
+	owner, err := d.resourceOwnerTenantID(kind, strings.TrimSpace(id))
+	return err == nil && from != "" && owner == from
+}
+
 // resourceOwnerTenantID 返回资源当前归属租户；资源不存在返回空。
 func (d *DB) resourceOwnerTenantID(resourceType, resourceID string) (string, error) {
 	switch strings.TrimSpace(resourceType) {

@@ -22,7 +22,7 @@ import api, { abortAuthReissue, beginAuthReissue, finishAuthReissue, getAuthEpoc
 import Auth from '../../components/Auth'
 import { ApproverTemplateFields, toTemplateOptions, type ApproverTemplateOption } from './ApproverTemplateBinds'
 import { Perm, usePermission } from '../../hooks/usePermission'
-import { useAppDispatch } from '../../store'
+import { useAppDispatch, useAppSelector } from '../../store'
 import { setUser } from '../../store/authSlice'
 
 const RESOURCE_LABELS: Record<string, string> = {
@@ -92,6 +92,12 @@ const GRANT_TYPES = [
 ]
 
 export default function Tenants() {
+  const user = useAppSelector(s => s.auth.user)
+  const tenantId = (user.current_tenant as Tenant | undefined)?.id
+  return <TenantPanel key={JSON.stringify([user.id, tenantId, user.impersonating])} lockedTenant={user.impersonating ? tenantId || '-' : ''} />
+}
+
+function TenantPanel({ lockedTenant }: { lockedTenant: string }) {
   const { hasUrn } = usePermission()
   const dispatch = useAppDispatch()
   const [list, setList] = useState<Tenant[]>([])
@@ -113,6 +119,8 @@ export default function Tenants() {
   const [grantLabelMap, setGrantLabelMap] = useState<GrantLabels>({})
   const grantSession = useRef(0)
   const resourceRequest = useRef(0)
+  const [grantResError, setGrantResError] = useState('')
+  const [retiredCount, setRetiredCount] = useState(0)
   const [grantResLoading, setGrantResLoading] = useState(false)
   const [grantResSearch, setGrantResSearch] = useState('')
   const [grantListQ, setGrantListQ] = useState('')
@@ -131,6 +139,11 @@ export default function Tenants() {
   const [form] = Form.useForm()
   const [memberForm] = Form.useForm()
   const memberOptsLoaded = useRef(false)
+  const targetId = Form.useWatch('to_tenant_id', grantForm)
+  const grantedServiceIds = useMemo(() => new Set(grants.filter(g =>
+    targetId && g.resource_type === 'biz_service' && g.to_tenant_id === targetId &&
+    (!g.expires_at || Date.parse(g.expires_at) > Date.now())
+  ).map(g => g.resource_id)), [grants, targetId])
   const isService = Form.useWatch('resource_type', grantForm) === 'biz_service'
   const grantTargetMode = Form.useWatch('grant_target_mode', grantForm)
   const grantSelectedIds = Form.useWatch('resource_ids', grantForm) as string[] | undefined
@@ -311,6 +324,8 @@ export default function Tenants() {
     if (!background) {
       resourceRequest.current++
       setGrantResources([])
+      setGrantResError('')
+      setRetiredCount(0)
       setGrantResLoading(true)
     }
     const request = resourceRequest.current
@@ -320,11 +335,15 @@ export default function Tenants() {
       const opts: GrantResourceOpt[] = data.data || []
       const labels = new Map(opts.map(r => [r.id, r.label]))
       setGrantLabelMap(prev => ({ ...prev, [type]: labels }))
-      if (!background && request === resourceRequest.current) setGrantResources(opts.filter(r => !r.disabled))
+      if (!background && request === resourceRequest.current) {
+        const available = opts.filter(r => !r.disabled)
+        setGrantResources(available)
+        setRetiredCount(opts.length - available.length)
+      }
     } catch (e: any) {
       if (session !== grantSession.current) return
       setGrantLabelMap(prev => ({ ...prev, [type]: prev[type] ?? null }))
-      if (!background && request === resourceRequest.current) message.error(e?.response?.data?.message || '加载可授权资源失败')
+      if (!background && request === resourceRequest.current) setGrantResError(e?.response?.data?.message || '加载可授权资源失败')
     } finally {
       if (!background && session === grantSession.current && request === resourceRequest.current) setGrantResLoading(false)
     }
@@ -335,7 +354,8 @@ export default function Tenants() {
     await Promise.all(types.map(t => loadGrantResources(tenantId, t.value, true)))
   }
 
-  async function openGrants(t: Tenant) {
+  async function openGrants(t: Tenant, type = 'instance') {
+    setGrantResSearch('')
     const session = ++grantSession.current
     setGrants([])
     setGrantResources([])
@@ -347,21 +367,24 @@ export default function Tenants() {
     setGrantPage(1)
     grantForm.setFieldsValue({
       grant_target_mode: 'tenant',
-      resource_type: 'instance',
+      resource_type: type,
       resource_ids: [],
       to_tenant_id: undefined,
       to_user_id: undefined,
       permission: 'read',
     })
-    void loadGrantResources(t.id, 'instance')
-    const [, grantsRes] = await Promise.all([
-      ensureUsersAndRoles(),
-      api.get(`/tenants/${t.id}/grants`),
-    ])
+    void loadGrantResources(t.id, type)
+    void api.get('/tenants/grant-users', { silent: true }).then(({ data }) => {
+      if (session === grantSession.current) setUsers(data.data || [])
+    }).catch(() => {
+      if (session === grantSession.current) message.warning('用户列表加载失败，仍可授权给租户')
+    })
+    const grantsRes = await api.get(`/tenants/${t.id}/grants`).catch(() => null)
+    if (!grantsRes) return
     if (session !== grantSession.current) return
     const rows = grantsRes.data.data || []
     setGrants(rows)
-    await warmGrantLabels(t.id, rows, 'instance')
+    await warmGrantLabels(t.id, rows, type)
   }
 
   async function saveGrant() {
@@ -392,7 +415,7 @@ export default function Tenants() {
       const skipped = Number(data.skipped || 0)
       const failed = Array.isArray(data.failed) ? data.failed : []
       if (failed.length) {
-        message.warning(`成功 ${created}，跳过 ${skipped}，失败 ${failed.length}`)
+        message.warning(`成功 ${created}，跳过 ${skipped}，失败 ${failed.length}，${failed[0]?.message || '请重试'}`)
       } else if (created === 0 && skipped > 0) {
         message.info(
           mode === 'user'
@@ -433,10 +456,11 @@ export default function Tenants() {
         const deleted = Number(data.deleted || 0)
         const failed = Array.isArray(data.failed) ? data.failed : []
         if (failed.length) {
-          message.warning(`已撤销 ${deleted}，失败 ${failed.length}`)
+          message.warning(`已撤销 ${deleted}，失败 ${failed.length}，${failed[0]?.message || '请重试'}`)
         } else {
           message.success(`已撤销 ${deleted} 条`)
         }
+        if (session !== grantSession.current) return
         setGrantSelectedKeys([])
         const listRes = await api.get(`/tenants/${current.id}/grants`)
         if (session === grantSession.current) setGrants(listRes.data.data || [])
@@ -689,7 +713,7 @@ export default function Tenants() {
                   </Button>
                 </Auth>
                 <Auth urn={Perm.tenants.grants}>
-                  <Button type="link" size="small" style={{ paddingInline: 4 }} onClick={() => openGrants(r)}>
+                  <Button type="link" size="small" style={{ paddingInline: 4 }} disabled={!!lockedTenant && lockedTenant !== r.id} onClick={() => openGrants(r)}>
                     授权
                   </Button>
                 </Auth>
@@ -915,6 +939,21 @@ export default function Tenants() {
         width={1120}
         destroyOnClose
       >
+        <Space style={{ marginBottom: 12 }}>
+          资源所属租户
+          <Select aria-label="资源所属租户" showSearch optionFilterProp="label" style={{ width: 280 }}
+            disabled={!!lockedTenant} value={current?.id}
+            options={list.map(t => ({ value: t.id, label: `${t.name}（${t.code}）` }))}
+            onChange={id => {
+              const source = list.find(t => t.id === id)
+              if (source) void openGrants(source, grantForm.getFieldValue('resource_type'))
+            }}
+          />
+          {lockedTenant && '租户模式仅管理当前租户发出的授权'}
+          {grantResError ? <span role="alert" style={{ color: '#cf1322' }}>{grantResError}
+            <Button type="link" onClick={() => current && loadGrantResources(current.id, grantForm.getFieldValue('resource_type'))}>重试</Button>
+          </span> : !!retiredCount && `已隐藏 ${retiredCount} 个停用服务`}
+        </Space>
         <p style={{ marginBottom: 12, color: '#6b7280', fontSize: 13 }}>
           从「{current?.name || '资源方租户'}」选出资源，授权给目标租户或指定用户只读使用（授权仅控制可见与使用，不授予工单审批权；审批人须为资源所属租户成员）。若用户所属租户已有该资源授权，再授权给该用户会自动跳过。业务服务仅支持授权给租户。下方表格为已创建的授权记录。
         </p>
@@ -944,7 +983,6 @@ export default function Tenants() {
                   to_user_id: undefined,
                   grant_target_mode: mode,
                 })
-                if (mode === 'user') void ensureUsersAndRoles()
               }}
             />
           </Form.Item>
@@ -973,9 +1011,12 @@ export default function Tenants() {
               showSearch={false}
               maxTagCount="responsive"
               loading={grantResLoading}
-              placeholder={grantResLoading ? '加载中…' : grantResources.length ? '选择资源（可多选）' : '该类型下暂无资源'}
-              options={matchedGrantResources.map((r) => ({ value: r.id, label: r.label }))}
-              notFoundContent={grantResLoading ? '加载中…' : grantResSearch.trim() ? '无匹配资源' : '暂无可选资源'}
+              placeholder={grantResLoading ? '加载中…' : grantResError ? '资源加载失败' : grantResources.length ? '选择资源（可多选）' : retiredCount ? '业务服务均已停用' : '当前租户下暂无此类资源'}
+              options={matchedGrantResources.map(r => ({
+                value: r.id,
+                label: isService && grantedServiceIds.has(r.id) ? r.label + ' · 已授权' : r.label,
+              }))}
+              notFoundContent={grantResLoading ? '加载中…' : grantResError || (grantResSearch.trim() ? '无匹配资源' : '暂无可选资源')}
               menuItemSelectedIcon={null}
               optionRender={(opt) => {
                 const value = String(opt.value ?? '')

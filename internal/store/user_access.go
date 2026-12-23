@@ -6,6 +6,8 @@ import (
 
 // UserAccess 登录/Me 一次装配结果：最多 1 次 ListMenus。
 type UserAccess struct {
+	PlatformAdmin       bool
+	ResourceOperator    bool
 	Menus               []MenuNode
 	Permissions         []string
 	PlatformPermissions []string
@@ -40,6 +42,8 @@ func (d *DB) BootstrapUserAccessFromUser(u *User, userID, tenantID string, enabl
 
 	// 用户表 role 已是 admin：直接全量菜单，避免 UserIsAdmin/TenantAdmin 的多次 RTT
 	if u != nil && isAdminRoleCode(u.Role) && !impersonate {
+		out.PlatformAdmin = true
+		out.ResourceOperator = true
 		out.Menus = buildMenuTree(all, "", enabledOnly, enabledOnly)
 		out.Permissions = enabledMenuURNs(all)
 		out.PlatformPermissions = platformURNsFromMenus(all)
@@ -50,6 +54,8 @@ func (d *DB) BootstrapUserAccessFromUser(u *User, userID, tenantID string, enabl
 	if err != nil {
 		return nil, err
 	}
+	out.PlatformAdmin = platAdmin
+	out.ResourceOperator = platAdmin || d.ResourceOperator(userID)
 	if platAdmin && !impersonate {
 		out.Menus = buildMenuTree(all, "", enabledOnly, enabledOnly)
 		out.Permissions = enabledMenuURNs(all)
@@ -57,6 +63,12 @@ func (d *DB) BootstrapUserAccessFromUser(u *User, userID, tenantID string, enabl
 		return out, nil
 	}
 
+	if !platAdmin && out.ResourceOperator {
+		defer out.addResourceMenus(all, enabledOnly, impersonate)
+		if impersonate {
+			return out, nil
+		}
+	}
 	if impersonate {
 		out.Menus = buildMenuTree(all, "", enabledOnly, enabledOnly)
 		perms, err := d.listUserURNsWithMenus(userID, all, platAdmin)

@@ -52,10 +52,9 @@ func (h *RBACHandler) MineMenus(c *gin.Context) {
 		return
 	}
 	var tree []store.MenuNode
-	if middleware.IsImpersonating(c) {
-		tree, err = h.Store.MenuTree(true)
-	} else {
-		tree, err = h.Store.MenusForUserInTenant(u.ID, tid, true)
+	access, err := h.Store.BootstrapUserAccessFromUser(u, u.ID, tid, true, middleware.IsImpersonating(c))
+	if access != nil {
+		tree = access.Menus
 	}
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"message": err.Error()})

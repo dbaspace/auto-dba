@@ -60,7 +60,21 @@ export default function BizServices() {
 }
 
 function ServiceList() {
-  const canGrant = usePermission().hasUrn('um.action.biz-services.grant')
+  const { hasUrn } = usePermission()
+  const canGrant = hasUrn('um.action.biz-services.grant')
+  const [received, setReceived] = useState<Pick<ServiceRow, 'id' | 'name' | 'tenant_name' | 'code'>[] | null>(null)
+  const [receiving, setReceiving] = useState(false)
+  async function showReceived() {
+    setReceiving(true)
+    try {
+      const { data } = await api.get('/config/services', { params: { scope: 'received' } })
+      setReceived(data.data || [])
+    } catch {
+      setReceived(null)
+    } finally {
+      setReceiving(false)
+    }
+  }
   const [rows, setRows] = useState<ServiceRow[]>([])
   const [total, setTotal] = useState(0)
   const [page, setPage] = useState(1)
@@ -343,7 +357,7 @@ function ServiceList() {
       render: (_, row) => (
         <Space size="small">
           <Button size="small" onClick={() => setViewing(row)}>查看</Button>
-          <Button size="small" onClick={() => openEdit(row)}>编辑</Button>
+          {hasUrn('um.action.biz-services.edit') && <Button size="small" onClick={() => openEdit(row)}>编辑</Button>}
         </Space>
       ),
     },
@@ -387,14 +401,22 @@ function ServiceList() {
       <Space style={{ marginBottom: 12 }} wrap>
         <LogicalDatabases service selected={selectedKeys} />
         <Button onClick={() => load()}>刷新</Button>
-        <Button type="primary" onClick={() => openEdit()}>新建</Button>
-        <Button onClick={() => { syncForm.resetFields(); setSyncOpen(true) }}>同步</Button>
-        <Button onClick={() => setImportOpen(true)}>导入</Button>
-        <Button disabled={!selectedKeys.length} onClick={() => { if (!needSelection()) return; batchForm.resetFields(); setGrantOpen(true); loadTenants().catch(() => message.error('加载租户失败')) }}>租户授权</Button>
-        <Button disabled={!selectedKeys.length} onClick={() => { if (!needSelection()) return; batchForm.resetFields(); setRevokeOpen(true); loadTenants().catch(() => message.error('加载租户失败')) }}>撤销</Button>
-        <Button disabled={!selectedKeys.length} onClick={() => { if (!needSelection()) return; batchForm.resetFields(); setBatchEditOpen(true) }}>编辑</Button>
-        <Button danger disabled={!selectedKeys.length} onClick={batchRemove}>删除</Button>
+        <Button loading={receiving} onClick={showReceived}>本租户收到的授权</Button>
+        {hasUrn('um.action.biz-services.create') && <Button type="primary" onClick={() => openEdit()}>新建</Button>}
+        {hasUrn('um.action.biz-services.sync') && <Button onClick={() => { syncForm.resetFields(); setSyncOpen(true) }}>同步</Button>}
+        {hasUrn('um.action.biz-services.create') && <Button onClick={() => setImportOpen(true)}>导入</Button>}
+        {canGrant && <Button disabled={!selectedKeys.length} onClick={() => { if (!needSelection()) return; batchForm.resetFields(); setGrantOpen(true); loadTenants().catch(() => message.error('加载租户失败')) }}>租户授权</Button>}
+        {canGrant && <Button disabled={!selectedKeys.length} onClick={() => { if (!needSelection()) return; batchForm.resetFields(); setRevokeOpen(true); loadTenants().catch(() => message.error('加载租户失败')) }}>撤销</Button>}
+        {hasUrn('um.action.biz-services.edit') && <Button disabled={!selectedKeys.length} onClick={() => { if (!needSelection()) return; batchForm.resetFields(); setBatchEditOpen(true) }}>编辑</Button>}
+        {hasUrn('um.action.biz-services.delete') && <Button danger disabled={!selectedKeys.length} onClick={batchRemove}>删除</Button>}
       </Space>
+      <Modal title="本租户收到的业务服务授权（只读）" width={720} open={received !== null} footer={null} onCancel={() => setReceived(null)}>
+        <ResponsiveTable rowKey="id" dataSource={received || []} columns={[
+          { title: '服务名称', dataIndex: 'name' },
+          { title: '标识', dataIndex: 'code' },
+          { title: '所属租户', dataIndex: 'tenant_name' },
+        ]} />
+      </Modal>
       <ResponsiveTable
         rowKey="id"
         loading={loading}

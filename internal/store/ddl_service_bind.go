@@ -81,7 +81,7 @@ func (d *DB) ListActiveGrantedBizServices(toTenantID string) ([]BizService, erro
 		return nil, nil
 	}
 	now := time.Now().UTC().Format(time.RFC3339)
-	rows, err := d.Query(`SELECT s.id, s.name FROM tbl_biz_services s
+	rows, err := d.Query(`SELECT s.id, s.name, s.tenant_id, s.code FROM tbl_biz_services s
 		INNER JOIN tbl_tenant_grants g ON g.resource_id = s.id AND g.resource_type = ?
 		WHERE g.to_tenant_id = ?
 		  AND COALESCE(g.to_user_id,'') = ''
@@ -98,7 +98,7 @@ func (d *DB) ListActiveGrantedBizServices(toTenantID string) ([]BizService, erro
 	seen := map[string]struct{}{}
 	for rows.Next() {
 		var it BizService
-		if err := rows.Scan(&it.ID, &it.Name); err != nil {
+		if err := rows.Scan(&it.ID, &it.Name, &it.TenantID, &it.Code); err != nil {
 			return nil, err
 		}
 		if _, ok := seen[it.ID]; ok {

@@ -6,7 +6,7 @@ import { SyncOutlined } from '@ant-design/icons'
 import { Link, useNavigate, useSearchParams } from 'react-router-dom'
 import api from '../../api/request'
 import Auth from '../../components/Auth'
-import { Perm } from '../../hooks/usePermission'
+import { canAssignTenant, Perm } from '../../hooks/usePermission'
 import { useAppSelector } from '../../store'
 import { ensureAgentForHost, endpointHost } from './ensureAgentForHost'
 import {
@@ -293,7 +293,7 @@ function needsHAController(mode: string): boolean {
 export default function DbDeployWorkbench({ engine }: { engine: DbEngine }) {
   const navigate = useNavigate()
   const authUser = useAppSelector((s) => s.auth.user)
-  const impersonating = Boolean((authUser as { impersonating?: boolean })?.impersonating)
+  const platformView = canAssignTenant(authUser)
   const currentTenant = (authUser as { current_tenant?: { id?: string; name?: string; code?: string } })?.current_tenant
   const currentTenantId = currentTenant?.id || ''
   const currentTenantLabel = currentTenant?.name || currentTenant?.code || '当前租户'
@@ -320,7 +320,7 @@ export default function DbDeployWorkbench({ engine }: { engine: DbEngine }) {
   const [regInstances, setRegInstances] = useState<RegInstance[]>([])
   const loadRegInstances = useCallback(async () => {
     try {
-      const res = await api.get('/instances')
+      const res = await api.get('/instances', { params: { scope: 'platform' } })
       const list: RegInstance[] = res.data?.data || []
       setRegInstances(list.filter((it) => instanceTypeKey(it.db_type) === instanceTypeKey(engine)))
     } catch (err: any) {
@@ -489,7 +489,7 @@ export default function DbDeployWorkbench({ engine }: { engine: DbEngine }) {
   const load = useCallback(async () => {
     const [m, c, r, o, ossList, ag, hostRes, haCtrl] = await Promise.all([
       api.get('/db-deploy/meta', { params: { engine } }),
-      api.get('/db-deploy/clusters', { params: { engine: engine === 'redis' ? undefined : engine } }),
+      api.get('/db-deploy/clusters', { params: { scope: 'platform', engine: engine === 'redis' ? undefined : engine } }),
       api.get('/db-deploy/releases', { params: { engine: engine === 'redis' ? undefined : engine } }),
       api.get('/db-deploy/oss', { params: { engine: engine === 'redis' ? 'redis' : engine } }),
       api.get('/oss-settings').catch(() => ({ data: { data: [] } })),
@@ -805,12 +805,12 @@ export default function DbDeployWorkbench({ engine }: { engine: DbEngine }) {
         )}
         description={meta.notes || (isRegisterOnly ? '本期仅支持登记已有或云单入口。' : '版本包预置配置中心 OSS；自建节点须绑定 DB Agent（:8092）；部署走变更单。')}
       />
-      {impersonating ? (
+      {platformView ? (
         <Alert
           type="info"
           showIcon
           style={{ marginBottom: 12 }}
-          message={`租户模式：列表含全平台集群。其它租户资源可划拨到「${currentTenantLabel}」，该租户成员即可运维。`}
+          message={`平台模式：列表含全平台集群。其它租户资源可划拨到「${currentTenantLabel}」，该租户成员即可运维。`}
         />
       ) : null}
       <Tabs
@@ -887,7 +887,7 @@ export default function DbDeployWorkbench({ engine }: { engine: DbEngine }) {
                     onRow={(row) => ({ onClick: () => { void openCluster(row) }, style: { cursor: 'pointer' } })}
                     columns={[
                       { title: '名称', dataIndex: 'name' },
-                      ...(impersonating
+                      ...(platformView
                         ? [{
                             title: '所属租户',
                             width: 120,
@@ -922,7 +922,7 @@ export default function DbDeployWorkbench({ engine }: { engine: DbEngine }) {
                         render: (s: string) => <Tag color={STATUS_COLOR[s]}>{s}</Tag>,
                       },
                       { title: '环境', dataIndex: 'environment', width: 100 },
-                      ...(impersonating
+                      ...(platformView
                         ? [{
                             title: '操作',
                             width: 140,

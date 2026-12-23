@@ -5,7 +5,7 @@ import ResponsiveTable from '../../components/ResponsiveTable'
 import { useLocation, useNavigate } from 'react-router-dom'
 import api from '../../api/request'
 import Auth from '../../components/Auth'
-import { Perm } from '../../hooks/usePermission'
+import { canAssignTenant, Perm } from '../../hooks/usePermission'
 import { useAppDispatch, useAppSelector } from '../../store'
 import { tabKey, updateTabMeta } from '../../store/tabsSlice'
 import {
@@ -185,7 +185,7 @@ export default function Instances() {
   const dispatch = useAppDispatch()
   const activeTabKey = useAppSelector((s) => s.tabs.activeKey)
   const user = useAppSelector((s) => s.auth.user)
-  const impersonating = Boolean((user as { impersonating?: boolean })?.impersonating)
+  const platformView = canAssignTenant(user)
   const currentTenant = (user as { current_tenant?: { id?: string; name?: string; code?: string } })?.current_tenant
   const currentTenantId = String(currentTenant?.id || '')
   const currentTenantLabel = currentTenant?.name || currentTenant?.code || '当前租户'
@@ -466,7 +466,7 @@ export default function Instances() {
   }
 
   async function load() {
-    const { data } = await api.get('/instances', { params: { q } })
+    const { data } = await api.get('/instances', { params: { scope: 'platform', q } })
     setRows(data.data || [])
   }
 
@@ -844,7 +844,7 @@ export default function Instances() {
   useEffect(() => {
     ;(async () => {
       await Promise.all([load(), loadTypes(), loadMeta()])
-      if (impersonating) {
+      if (platformView) {
         try {
           const { data } = await api.get('/tenants')
           setTenants((data.data || []).filter((t: { status?: string }) => t.status !== 'disabled'))
@@ -921,7 +921,7 @@ export default function Instances() {
               批量删除
             </Button>
           </Auth>
-          {impersonating && typeKey(activeType) === 'kafka' ? (
+          {platformView && typeKey(activeType) === 'kafka' ? (
             <Auth urn={Perm.tenants.grants}>
               <Button disabled={!selectedIds.length} loading={granting} onClick={openKafkaGrant}>
                 批量授权
@@ -937,11 +937,11 @@ export default function Instances() {
           ) : null}
         </div>
       </div>
-      {impersonating ? (
+      {platformView ? (
         <div className="type-hint" style={{ margin: '0 0 8px', color: 'var(--ant-color-text-secondary, #666)' }}>
           {typeKey(activeType) === 'kafka'
-            ? '租户模式：Kafka 用「批量授权」给其它租户只读使用，不改变所属租户。'
-            : `租户模式：列表含全平台实例。可用「指定租户」将实例（及下属已登记库/账号）划到目标租户；当前工作租户为「${currentTenantLabel}」。`}
+            ? '平台模式：Kafka 用「批量授权」给其它租户只读使用，不改变所属租户。'
+            : `平台模式：列表含全平台实例。可用「指定租户」将实例（及下属已登记库/账号）划到目标租户；当前工作租户为「${currentTenantLabel}」。`}
         </div>
       ) : null}
       <div className="ops-table">
@@ -976,7 +976,7 @@ export default function Instances() {
             }
           }}
           locale={{
-            emptyText: impersonating
+            emptyText: platformView
               ? '暂无实例。可在其它类型 Tab 查看，或先在默认租户建好后于本页划拨。'
               : '暂无数据',
           }}
@@ -988,7 +988,7 @@ export default function Instances() {
               sorter: true,
               sortOrder: sortKey === 'name' ? sortOrder : null,
             },
-            ...(impersonating
+            ...(platformView
               ? [
                   {
                     title: '所属租户',
@@ -1086,11 +1086,11 @@ export default function Instances() {
             },
             {
               title: '操作',
-              width: impersonating && typeKey(activeType) !== 'kafka' ? 240 : 140,
+              width: platformView && typeKey(activeType) !== 'kafka' ? 240 : 140,
               fixed: 'right' as const,
               render: (_: unknown, row: InstanceRow) => (
                 <>
-                  {impersonating && typeKey(row.db_type) !== 'kafka' ? (
+                  {platformView && typeKey(row.db_type) !== 'kafka' ? (
                     <Auth urn={Perm.tenants.impersonate}>
                       <Button type="link" onClick={() => openAssign(row)}>
                         指定租户

@@ -537,6 +537,10 @@ func TenantRequired(db *store.DB) gin.HandlerFunc {
 		}
 		uid := UserID(c)
 		if IsImpersonating(c) {
+			if ResourceOperator(c) {
+				c.Next()
+				return
+			}
 			ok, err := db.UserIsPlatformAdmin(uid)
 			if err != nil {
 				c.JSON(http.StatusInternalServerError, gin.H{"message": err.Error()})
@@ -585,6 +589,10 @@ func RequireURN(db *store.DB, urn string) gin.HandlerFunc {
 		if err != nil || u == nil {
 			c.JSON(http.StatusUnauthorized, gin.H{"message": "unauthorized"})
 			c.Abort()
+			return
+		}
+		if ResourceOperator(c) && store.ResourceOperatorURN(urn) {
+			c.Next()
 			return
 		}
 		var ok bool

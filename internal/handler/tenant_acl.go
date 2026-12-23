@@ -261,7 +261,7 @@ func (h *TenantHandler) ACLOptions(c *gin.Context) {
 	}
 	uid := middleware.UserID(c)
 	allowed := false
-	if platformAdminAuditing(h.Store, c) {
+	if platformAdminAuditing(h.Store, c) || (middleware.ResourceOperator(c) && tid == middleware.TenantID(c)) {
 		allowed = true
 	} else if uid != "" {
 		ok, err := h.Store.IsActiveTenantMember(tid, uid)
@@ -326,6 +326,9 @@ func viewerForRequest(db *store.DB, c *gin.Context) func(tenantID string) store.
 	user := middleware.Username(c)
 	role := middleware.Role(c)
 	return func(tenantID string) store.Viewer {
+		if middleware.ResourceOperator(c) && (!middleware.IsImpersonating(c) || tenantID == middleware.TenantID(c)) {
+			return store.Viewer{Username: user, Privileged: true}
+		}
 		return db.ViewerOfInTenant(user, role, tenantID)
 	}
 }

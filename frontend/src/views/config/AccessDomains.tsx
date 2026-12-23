@@ -4,7 +4,7 @@ import dayjs from 'dayjs'
 import ResponsiveTable from '../../components/ResponsiveTable'
 import api from '../../api/request'
 import Auth from '../../components/Auth'
-import { Perm, usePermission } from '../../hooks/usePermission'
+import { canAssignTenant, Perm, usePermission } from '../../hooks/usePermission'
 import { useAppSelector } from '../../store'
 import {
   parseInstanceTypes,
@@ -52,7 +52,7 @@ export default function AccessDomains() {
   const { hasUrn } = usePermission()
   const canDelete = hasUrn(Perm.domains.delete)
   const canEdit = hasUrn(Perm.domains.edit)
-  const impersonating = Boolean((user as { impersonating?: boolean })?.impersonating)
+  const platformView = canAssignTenant(user)
   const currentTenant = (user as { current_tenant?: { id?: string; name?: string; code?: string } })?.current_tenant
   const currentTenantId = String(currentTenant?.id || '')
   const [typeOptions, setTypeOptions] = useState<TypeOption[]>([])
@@ -188,7 +188,7 @@ export default function AccessDomains() {
     setLoading(true)
     try {
       const [domRes, envRes] = await Promise.all([
-        api.get('/access-domains'),
+        api.get('/access-domains', { params: { scope: 'platform' } }),
         api.get('/environments').catch(() => ({ data: { data: [] } })),
       ])
       setRows(domRes.data.data || [])
@@ -441,7 +441,7 @@ export default function AccessDomains() {
     ;(async () => {
       await loadTypes()
       await load()
-      if (impersonating) {
+      if (platformView) {
         try {
           const { data } = await api.get('/tenants')
           setTenants((data.data || []).filter((t: { status?: string }) => t.status !== 'disabled'))
@@ -462,9 +462,9 @@ export default function AccessDomains() {
 
   return (
     <div className="ops-page">
-      {impersonating ? (
+      {platformView ? (
         <p className="muted" style={{ marginBottom: 8 }}>
-          租户模式：列表含全平台域名。可勾选后「批量指定租户」或「批量删除」；一键同步按当前类型 Tab 过滤（「其他」则全量）。
+          平台模式：列表含全平台域名。可勾选后「批量指定租户」或「批量删除」；一键同步按当前类型 Tab 过滤（「其他」则全量）。
         </p>
       ) : null}
       <Tabs
@@ -549,7 +549,7 @@ export default function AccessDomains() {
             </Button>
           </Auth>
         ) : null}
-        {impersonating ? (
+        {platformView ? (
           <Auth urn={Perm.tenants.impersonate}>
             <Button
               disabled={!selectedKeys.length}
@@ -584,7 +584,7 @@ export default function AccessDomains() {
           pagination={false}
           scroll={{ x: 900 }}
           rowSelection={
-            impersonating || canDelete || (redisTab && canEdit)
+            platformView || canDelete || (redisTab && canEdit)
               ? {
                   selectedRowKeys: selectedKeys,
                   onChange: (keys) => setSelectedKeys(keys),

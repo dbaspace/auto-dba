@@ -160,7 +160,7 @@ func (h *ConnectorHandler) Delete(c *gin.Context) {
 // AssignTenantBatch POST /connectors/assign-tenant — 批量把连接器划到目标租户。
 func (h *ConnectorHandler) AssignTenantBatch(c *gin.Context) {
 	if !platformAdminAuditing(h.Store, c) {
-		c.JSON(http.StatusForbidden, gin.H{"message": "仅平台管理员在租户模式下可划拨资源"})
+		c.JSON(http.StatusForbidden, gin.H{"message": "仅平台管理员可在平台模式下划拨资源"})
 		return
 	}
 	var req struct {

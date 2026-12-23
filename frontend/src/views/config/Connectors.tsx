@@ -3,7 +3,7 @@ import { Button, Form, Input, Modal, Pagination, Radio, Select, Space, Tag, mess
 import ResponsiveTable from '../../components/ResponsiveTable'
 import api from '../../api/request'
 import Auth from '../../components/Auth'
-import { Perm } from '../../hooks/usePermission'
+import { canAssignTenant, Perm } from '../../hooks/usePermission'
 import { useAppSelector } from '../../store'
 import './Connectors.css'
 
@@ -44,7 +44,7 @@ function kafkaAddress(i?: KafkaRow) {
 
 export default function Connectors() {
   const user = useAppSelector((s) => s.auth.user)
-  const impersonating = Boolean((user as { impersonating?: boolean })?.impersonating)
+  const platformView = canAssignTenant(user)
   const currentTenant = (user as { current_tenant?: { id?: string } })?.current_tenant
   const currentTenantId = String(currentTenant?.id || '')
   const [rows, setRows] = useState<ConnectorRow[]>([])
@@ -129,7 +129,7 @@ export default function Connectors() {
     setLoading(true)
     try {
       const [connRes, envRes, kafkaRes] = await Promise.all([
-        api.get('/connectors'),
+        api.get('/connectors', { params: { scope: 'platform' } }),
         api.get('/environments'),
         api.get('/instances', { params: { db_type: 'kafka' } }),
       ])
@@ -189,7 +189,7 @@ export default function Connectors() {
   }
 
   function canEdit(row: ConnectorRow) {
-    if (impersonating) return true
+    if (platformView || (user.resource_operator && !user.impersonating)) return true
     const owner = String(row.tenant_id || '').trim()
     return !owner || owner === currentTenantId
   }
@@ -234,11 +234,11 @@ export default function Connectors() {
 
   useEffect(() => {
     load()
-    if (!impersonating) return
+    if (!platformView) return
     void api.get('/tenants').then(({ data }) => {
       setTenants((data.data || []).filter((t: { status?: string }) => t.status !== 'disabled'))
     }).catch(() => setTenants([]))
-  }, [impersonating])
+  }, [platformView])
 
   return (
     <div className="ops-page">
@@ -279,7 +279,7 @@ export default function Connectors() {
         <Button type="primary" className="connector-add" onClick={() => open()}>
           增加
         </Button>
-        {impersonating ? (
+        {platformView ? (
           <Auth urn={Perm.tenants.impersonate}>
             <Button
               disabled={!selectedIds.length}
@@ -295,8 +295,8 @@ export default function Connectors() {
         ) : null}
       </div>
       <p className="hint">
-        {impersonating
-          ? '租户模式：勾选后「批量指定租户」只改连接器归属，不连带 Kafka 实例。'
+        {platformView
+          ? '平台模式：勾选后「批量指定租户」只改连接器归属，不连带 Kafka 实例。'
           : '维护 Debezium Connect 集群。环境来自「环境管理」，Kafka 地址来自已登记的 Kafka 实例。'}
       </p>
       <div className="ops-table">
@@ -307,7 +307,7 @@ export default function Connectors() {
           bordered
           pagination={false}
           rowSelection={
-            impersonating
+            platformView
               ? {
                   selectedRowKeys: selectedIds,
                   preserveSelectedRowKeys: true,
@@ -323,7 +323,7 @@ export default function Connectors() {
           style={{ height: '100%' }}
           columns={[
             { title: 'dbz_host', dataIndex: 'dbz_host', width: 240, ellipsis: true },
-            ...(impersonating
+            ...(platformView
               ? [{ title: '所属租户', width: 140, render: (_: unknown, row: ConnectorRow) => row.tenant_name || row.tenant_id || '—' }]
               : []),
             { title: 'env', width: 180, render: (_, row) => envLabel(row.env) },

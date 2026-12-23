@@ -258,6 +258,14 @@ func (h *DatabaseHandler) BatchApproverTemplate(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"message": "参数无效"})
 		return
 	}
+	if middleware.IsImpersonating(c) {
+		for _, id := range req.IDs {
+			if !h.Store.OwnsGrantResource(middleware.TenantID(c), "database", id) {
+				c.JSON(403, gin.H{"message": "只能修改当前租户的库"})
+				return
+			}
+		}
+	}
 	th := &TicketHandler{Store: h.Store}
 	slot := strings.ToLower(strings.TrimSpace(req.IssueType))
 	if strings.TrimSpace(req.TemplateID) != "" {
@@ -323,7 +331,7 @@ func (h *DatabaseHandler) writeApproverTemplate(c *gin.Context, _ bool) {
 		c.JSON(http.StatusBadRequest, gin.H{"message": "参数无效"})
 		return
 	}
-	db, err := h.Store.GetDatabase(c.Param("id"))
+	db, err := h.Store.GetDatabaseInTenant(c.Param("id"), effectiveListTenantID(h.Store, c))
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"message": err.Error()})
 		return
@@ -345,7 +353,7 @@ func (h *InstanceHandler) SetApproverTemplate(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"message": "参数无效"})
 		return
 	}
-	inst, err := h.Store.GetInstance(c.Param("id"))
+	inst, err := h.Store.GetInstanceInTenant(c.Param("id"), effectiveListTenantID(h.Store, c))
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"message": err.Error()})
 		return

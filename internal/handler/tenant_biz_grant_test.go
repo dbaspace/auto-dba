@@ -29,9 +29,15 @@ func TestTenantBizGrantPostgres(t *testing.T) {
 	defer db.Close()
 	owner := store.DefaultTenantID
 	key := uuid.NewString()[:8]
-	target := store.Tenant{Name: key, Code: key, Status: store.TenantStatusActive}
+	target := store.Tenant{Name: key, Code: key, Status: store.TenantStatusActive, DDLRequireService: 1}
 	must(db.CreateTenant(&target))
 	defer db.Exec("DELETE FROM tbl_tenants WHERE id=?", target.ID)
+	inst := store.Instance{TenantID: target.ID, Name: "ddl-" + key, DomainName: key + ".local", Host: "127.0.0.1", DBType: "mysql", Port: 3306, IDC: "default"}
+	must(db.CreateInstance(&inst))
+	defer db.DeleteInstance(inst.ID)
+	database := store.Database{TenantID: target.ID, DBName: "db_" + key, InstanceID: inst.ID}
+	must(db.CreateDatabase(&database))
+	defer db.DeleteDatabase(database.ID)
 	svc := store.BizService{TenantID: owner, Name: "授权测试" + key, Code: "api-" + key}
 	must(db.CreateBizService(&svc))
 	defer db.Exec("DELETE FROM tbl_tenant_grants WHERE resource_type=? AND resource_id=?", store.ResourceTypeBizService, svc.ID)
@@ -75,12 +81,20 @@ func TestTenantBizGrantPostgres(t *testing.T) {
 	if g == nil || g.Permission != "read" || g.FromTenantID != owner {
 		t.Fatal(g)
 	}
+	tickets := TicketHandler{Store: db}
+	ddl := ticketSubmitReq{Type: store.IssueTypeDDL, InstanceID: inst.ID, DBName: database.DBName, BizServiceID: bizServiceIDValue(svc.ID)}
+	if id, err := tickets.ddlServiceSaveID(ddl); err != nil || id != svc.ID {
+		t.Fatalf("DDL service %q: %v", id, err)
+	}
 	revoke := gin.H{"ids": []string{g.ID}}
 	if !strings.Contains(call(h.DeleteGrantBatch, target.ID, revoke, 200), `"deleted":0`) {
 		t.Fatal("wrong owner revoked")
 	}
 	if !strings.Contains(call(h.DeleteGrantBatch, owner, revoke, 200), `"deleted":1`) {
 		t.Fatal("revoke failed")
+	}
+	if _, err := tickets.ddlServiceSaveID(ddl); err == nil {
+		t.Fatal("revoked service accepted by DDL")
 	}
 	if _, err = db.CreateBizServiceGrant(&store.TenantGrant{ResourceType: store.ResourceTypeBizService, ResourceID: svc.ID, FromTenantID: target.ID, ToTenantID: owner}); err == nil {
 		t.Fatal("wrong owner granted")

@@ -28,8 +28,11 @@ func requireTenantID(c *gin.Context) (string, bool) {
 	return tid, true
 }
 
-// platformAdminAuditing 平台管理员处于租户审计（impersonate）会话。
+// platformAdminAuditing 资源管理按平台模式放行，其他业务保留原审计会话语义。
 func platformAdminAuditing(db *store.DB, c *gin.Context) bool {
+	if c != nil && middleware.ResourceOperator(c) {
+		return !middleware.IsImpersonating(c)
+	}
 	if db == nil || c == nil || !middleware.IsImpersonating(c) {
 		return false
 	}
@@ -37,7 +40,7 @@ func platformAdminAuditing(db *store.DB, c *gin.Context) bool {
 	return err == nil && ok
 }
 
-// effectiveListTenantID 列表过滤用租户：审计会话返回空串（appendTenantFilter 不过滤 = 全平台）。
+// effectiveListTenantID 列表过滤用租户：全平台范围返回空串（appendTenantFilter 不过滤 = 全平台）。
 func effectiveListTenantID(db *store.DB, c *gin.Context) string {
 	if platformAdminAuditing(db, c) {
 		return ""
@@ -85,10 +88,10 @@ func applyTenantName(names map[string]string, tenantID, tenantName *string) {
 	}
 }
 
-// parseAssignTenantID 仅平台审计可划拨；body.tenant_id 空则用当前 JWT tid。
+// parseAssignTenantID 仅平台管理员可划拨；body.tenant_id 空则用当前 JWT tid。
 func parseAssignTenantID(db *store.DB, c *gin.Context) (string, bool) {
 	if !platformAdminAuditing(db, c) {
-		c.JSON(http.StatusForbidden, gin.H{"message": "仅平台管理员在租户模式下可划拨资源"})
+		c.JSON(http.StatusForbidden, gin.H{"message": "仅平台管理员可在平台模式下划拨资源"})
 		return "", false
 	}
 	var req struct {

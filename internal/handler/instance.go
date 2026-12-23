@@ -349,6 +349,15 @@ func writeListErr(c *gin.Context, err error) bool {
 }
 
 func (h *InstanceHandler) VisibleTypes(c *gin.Context) {
+	if middleware.ResourceOperator(c) {
+		catalog, err := h.Store.ListTicketInstanceTypes()
+		if err != nil {
+			c.JSON(500, gin.H{"message": err.Error()})
+			return
+		}
+		c.JSON(200, gin.H{"data": catalog, "catalog": catalog})
+		return
+	}
 	allowed, catalog, err := h.Store.VisibleInstanceTypesForUser(middleware.UserID(c))
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"message": err.Error()})
@@ -365,6 +374,9 @@ func (h *InstanceHandler) VisibleTypes(c *gin.Context) {
 
 // rejectUngrantedType 拦住实例管理里对未授权类型的写入。目录外的类型仍按原来的「其他」处理。
 func (h *InstanceHandler) rejectUngrantedType(c *gin.Context, dbType string) bool {
+	if middleware.ResourceOperator(c) {
+		return false
+	}
 	dbType = strings.TrimSpace(dbType)
 	if dbType == "" {
 		return false
@@ -438,7 +450,7 @@ func (h *InstanceHandler) Get(c *gin.Context) {
 		c.JSON(http.StatusNotFound, gin.H{"message": "实例不存在"})
 		return
 	}
-	viewer := h.Store.ViewerOfInTenant(middleware.Username(c), middleware.Role(c), it.TenantID)
+	viewer := viewerForRequest(h.Store, c)(it.TenantID)
 	if !it.VisibleTo(viewer) {
 		c.JSON(http.StatusForbidden, gin.H{"message": "无权访问该实例"})
 		return
@@ -670,8 +682,8 @@ func (h *InstanceHandler) Create(c *gin.Context) {
 	if isClickHouseInstance(it.DBType) {
 		if err := dbprobe.PrepareClickHouseProtocol(&it, nil); err != nil {
 			c.JSON(http.StatusBadRequest, gin.H{"message": err.Error()})
-		return
-	}
+			return
+		}
 	}
 	if !h.prepareInstanceCredentials(c, &it, nil, false) {
 		return
@@ -1224,7 +1236,7 @@ func syncNormHost(s string) string {
 }
 
 func (h *InstanceHandler) Update(c *gin.Context) {
-	exist, err := h.loadInstance(c, c.Param("id"))
+	exist, err := h.Store.GetInstanceInTenant(c.Param("id"), effectiveListTenantID(h.Store, c))
 	if err != nil || exist == nil {
 		c.JSON(http.StatusNotFound, gin.H{"message": "实例不存在"})
 		return
@@ -1366,7 +1378,7 @@ func (h *InstanceHandler) Delete(c *gin.Context) {
 // AssignTenant POST /instances/:id/assign-tenant — 平台审计会话下将实例划拨到目标租户。
 func (h *InstanceHandler) AssignTenant(c *gin.Context) {
 	if !platformAdminAuditing(h.Store, c) {
-		c.JSON(http.StatusForbidden, gin.H{"message": "仅平台管理员在租户模式下可划拨资源"})
+		c.JSON(http.StatusForbidden, gin.H{"message": "仅平台管理员可在平台模式下划拨资源"})
 		return
 	}
 	var req struct {
@@ -1991,7 +2003,7 @@ func (h *DatabaseHandler) AssignTenant(c *gin.Context) {
 // AssignTenantBatch POST /databases/assign-tenant — 批量指定库归属租户。
 func (h *DatabaseHandler) AssignTenantBatch(c *gin.Context) {
 	if !platformAdminAuditing(h.Store, c) {
-		c.JSON(http.StatusForbidden, gin.H{"message": "仅平台管理员在租户模式下可划拨资源"})
+		c.JSON(http.StatusForbidden, gin.H{"message": "仅平台管理员可在平台模式下划拨资源"})
 		return
 	}
 	var req struct {

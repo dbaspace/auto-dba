@@ -950,6 +950,8 @@ func (h *AuthHandler) applyUserAccess(out gin.H, u *store.User, tenantID string,
 		}
 		return
 	}
+	out["platform_admin"] = acc.PlatformAdmin
+	out["resource_operator"] = acc.ResourceOperator
 	out["menus"] = acc.Menus
 	out["permissions"] = acc.Permissions
 	out["platform_permissions"] = acc.PlatformPermissions
