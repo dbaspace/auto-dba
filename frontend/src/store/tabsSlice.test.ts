@@ -1,5 +1,5 @@
-import { describe, expect, it } from 'vitest'
-import reducer, { openTab, resolveOpenTabTitle } from './tabsSlice'
+import { describe, expect, it, vi } from 'vitest'
+import reducer, { openTab, resolveOpenTabTitle, loadTabsState, saveTabsState } from './tabsSlice'
 
 describe('resolveOpenTabTitle', () => {
   it('ddl release tab follows the page route title', () => {
@@ -40,4 +40,39 @@ describe('openTab', () => {
     expect(tabs[0].key).toBe('/ops/cloud-apply')
     expect(tabs[0].search).toBe('?engine=mysql')
   })
+})
+
+it('restores independent tab order, query strings and selections over multiple releases', () => {
+  const storage = new Map<string, string>()
+  vi.stubGlobal('localStorage', {
+    getItem: (key: string) => storage.get(key) ?? null,
+    setItem: (key: string, value: string) => storage.set(key, value),
+  })
+  try {
+    const users = [
+      ['/ops/query', '/config/databases'],
+      ['/ops/ddl', '/tickets/detail'],
+      ['/ops/cdc', '/ops/migration'],
+      ['/config/instances', '/config/tenants'],
+      Array.from({ length: 12 }, (_, i) => '/tickets/detail/' + i),
+    ]
+    const snapshots = users.map((paths, id) => {
+      storage.set('user', JSON.stringify({ id: String(id) }))
+      let state = loadTabsState()
+      for (const path of paths) state = reducer(state, openTab({ path, search: '?id=' + id }))
+      saveTabsState(state)
+      return state
+    })
+    for (let release = 0; release < 4; release++) {
+      snapshots.forEach((snapshot, id) => {
+        storage.set('user', JSON.stringify({ id: String(id) }))
+        const restored = loadTabsState()
+        expect(restored.tabs.map(t => [t.key, t.search])).toEqual(snapshot.tabs.map(t => [t.key, t.search]))
+        expect(restored.activeKey).toBe(snapshot.activeKey)
+        saveTabsState(restored)
+      })
+    }
+  } finally {
+    vi.unstubAllGlobals()
+  }
 })

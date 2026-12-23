@@ -58,9 +58,9 @@ export function errorSummary(error: unknown): string {
     .replace(/[?#][^\s]*/g, '').slice(0, 300)
 }
 
-// 当前入口的分包也可能在滚动发布期间短暂不可用。只重试查询页自身，
-// 不用依赖模块替代页面组件，也不对模块执行异常或离线状态重试。
-export async function loadQueryPage<T>(
+// 所有路由共用一次局部重试。静态依赖或模块执行失败不能替代页面组件。
+export async function loadPageChunk<T>(
+  name: string,
   load: () => Promise<T>,
   retry: (url: string) => Promise<T>,
 ): Promise<T> {
@@ -69,11 +69,37 @@ export async function loadQueryPage<T>(
   } catch (error) {
     if (import.meta.env.DEV || !isChunkLoadError(error) || navigator.onLine === false) throw error
     const asset = failedAsset(error)
-    if (!/^\/assets\/CommonQuery-[\w-]{8}\.js$/.test(asset)) throw error
+    if (/^\/assets\/[\w.-]+-[\w-]{8}\.css$/.test(asset)) {
+      // Vite 会记住预加载过的样式。先补齐失败的 CSS，再让原工厂加载组件。
+      await retryStyle(asset, error)
+      return load()
+    }
+    const match = asset.match(/^\/assets\/([\w.-]+)-[\w-]{8}\.js$/)
+    if (!match || match[1] !== name) throw error
     await new Promise(resolve => setTimeout(resolve, 500))
     // 新 URL 避开浏览器记录的失败模块，仍然使用原版本的同源文件。
     return retry(asset + '?retry=' + Date.now())
   }
+}
+
+function retryStyle(asset: string, error: unknown): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const link = document.createElement('link')
+    const fail = () => {
+      clearTimeout(timer)
+      link.remove()
+      reject(error)
+    }
+    const timer = setTimeout(fail, 5000)
+    link.rel = 'stylesheet'
+    link.href = asset + '?retry=' + Date.now()
+    link.onload = () => {
+      clearTimeout(timer)
+      resolve()
+    }
+    link.onerror = fail
+    document.head.appendChild(link)
+  })
 }
 
 export async function newerEntry(asset: string, current: string): Promise<string> {
@@ -86,14 +112,35 @@ export async function newerEntry(asset: string, current: string): Promise<string
     // 部分网关会把缺失的 JS/CSS 回退到 SPA 首页，状态码仍然是 200。
     const htmlFallback = result.status === 200 && /^text\/html\b/i.test(result.headers.get('content-type') || '')
     if (!htmlFallback && result.status !== 404 && result.status !== 410) return ''
-    const index = await fetch('/?_=' + Date.now(), options)
-    if (!index.ok) return ''
-    const next = (await index.text()).match(/<script\b[^>]*\bsrc=["'](\/assets\/index-[\w-]+\.js)["']/i)?.[1]
-    if (!next || next === current) return ''
-    const script = await fetch(next, { ...options, method: 'HEAD' })
-    return script.ok && /javascript/i.test(script.headers.get('content-type') || '') ? next : ''
+    return await verifiedEntry(current, options)
   } catch {
     return ''
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
+async function verifiedEntry(current: string, options: RequestInit): Promise<string> {
+  const index = await fetch('/?_=' + Date.now(), options)
+  if (!index.ok) return ''
+  const next = (await index.text()).match(/<script\b[^>]*\bsrc=["'](\/assets\/index-[\w-]+\.js)["']/i)?.[1]
+  if (!next || next === current) return ''
+  const script = await fetch(next, { ...options, method: 'HEAD' })
+  return script.ok && /javascript/i.test(script.headers.get('content-type') || '') ? next : ''
+}
+
+// 仅在浏览器刷新、恢复旧文档时主动检查，正常切换工作区不强制重载。
+export async function checkRestoredEntry(): Promise<boolean> {
+  const current = entryPath()
+  if (import.meta.env.DEV || !current || navigator.onLine === false) return false
+  const route = window.location.href
+  const controller = new AbortController()
+  const timer = setTimeout(() => controller.abort(), 4000)
+  try {
+    const target = await verifiedEntry(current, { cache: 'no-store', redirect: 'error', signal: controller.signal })
+    return reloadVerifiedEntry(target, route)
+  } catch {
+    return false
   } finally {
     clearTimeout(timer)
   }
@@ -103,6 +150,10 @@ export async function reloadOnceForStaleChunk(error: unknown): Promise<boolean> 
   if (import.meta.env.DEV || !isChunkLoadError(error)) return false
   const route = window.location.href
   const target = await newerEntry(failedAsset(error), entryPath())
+  return reloadVerifiedEntry(target, route)
+}
+
+function reloadVerifiedEntry(target: string, route: string): boolean {
   if (!target || window.location.href !== route) return false
   try {
     const stamp = claimChunkReload(sessionStorage.getItem(CHUNK_RELOAD_KEY), Date.now())

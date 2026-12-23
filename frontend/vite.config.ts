@@ -1,3 +1,4 @@
+import { assetHistory } from './build/assetHistory.mjs'
 import { defineConfig } from 'vite'
 import react from '@vitejs/plugin-react'
 import { execFileSync } from 'node:child_process'
@@ -81,7 +82,7 @@ export default defineConfig(() => {
     `[vite] host=${ep.vite_host} port=${ep.vite_port} proxy→${ep.api_target}（Nacos/本地 config.Load）`,
   )
   return {
-    plugins: [react()],
+    plugins: [react(), assetHistory()],
     resolve: {
       alias: {
         '@': fileURLToPath(new URL('./src', import.meta.url)),

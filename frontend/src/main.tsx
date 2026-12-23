@@ -7,7 +7,7 @@ import { store } from './store'
 import router from './router'
 import { AppearanceProvider } from './theme/AppearanceProvider'
 import { applyAppearanceToDom, readAppearance } from './theme/appearance'
-import { handleVitePreloadError } from './router/chunkReload'
+import { checkRestoredEntry, handleVitePreloadError } from './router/chunkReload'
 import './styles/global.css'
 
 window.addEventListener('vite:preloadError', handleVitePreloadError)
@@ -85,5 +85,12 @@ function mountApp() {
 void handleSSOFrontendCallback().then((handled) => {
   if (!handled) {
     mountApp()
+    if (import.meta.env.PROD) {
+      const navigation = performance.getEntriesByType('navigation')[0] as PerformanceNavigationTiming | undefined
+      if (navigation?.type === 'reload') void checkRestoredEntry()
+      window.addEventListener('pageshow', event => {
+        if (event.persisted) void checkRestoredEntry()
+      })
+    }
   }
 })

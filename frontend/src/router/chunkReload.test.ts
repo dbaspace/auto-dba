@@ -8,7 +8,8 @@ import {
   isChunkLoadError,
   reloadForStaleChunkManual,
   failedAsset,
-  loadQueryPage,
+  loadPageChunk,
+  checkRestoredEntry,
   newerEntry,
   reloadOnceForStaleChunk,
   staleChunkReloadURL,
@@ -220,31 +221,54 @@ describe('分包加载与版本检查', () => {
     expect(replace).toHaveBeenCalledTimes(1)
   })
 
-  it('retries the same query chunk once without navigating or recursively retrying', async () => {
-    vi.useFakeTimers()
-    try {
-      const failure = new TypeError('Failed to fetch dynamically imported module: https://app.test/assets/CommonQuery-BEuzjLCs.js')
-      const load = vi.fn().mockRejectedValue(failure)
-      const retry = vi.fn().mockResolvedValueOnce('loaded').mockRejectedValue(failure)
-      const result = loadQueryPage(load, retry)
-      await vi.advanceTimersByTimeAsync(500)
-      expect(await result).toBe('loaded')
-      expect(retry).toHaveBeenCalledWith(expect.stringMatching(/^\/assets\/CommonQuery-BEuzjLCs\.js\?retry=\d+$/))
-      const rejected = expect(loadQueryPage(load, retry)).rejects.toBe(failure)
-      await vi.advanceTimersByTimeAsync(500)
-      await rejected
-      expect(retry).toHaveBeenCalledTimes(2)
-      expect(replace).not.toHaveBeenCalled()
-    } finally {
-      vi.useRealTimers()
-    }
+  it('restores cached documents only when a new executable entry is available', async () => {
+    request.mockResolvedValueOnce(new Response('<script src="/assets/index-old.js">'))
+    expect(await checkRestoredEntry()).toBe(false)
+    request.mockResolvedValueOnce(new Response('<script src="/assets/index-next.js">'))
+      .mockResolvedValueOnce(new Response('', { headers: { 'content-type': 'application/javascript' } }))
+    expect(await checkRestoredEntry()).toBe(true)
+    expect(replace).toHaveBeenCalledTimes(1)
+  })
+
+  it.each(['CommonQuery-BEuzjLCs', 'Databases-B5HHF-9d', 'ResourceList-1234abcd', 'DdlOrder-abcdefgh'])(
+    'retries only the matching page chunk %s once', async file => {
+      const name = file.slice(0, -9)
+      vi.useFakeTimers()
+      try {
+        const failure = new TypeError('Failed to fetch dynamically imported module: https://app.test/assets/' + file + '.js')
+        const load = vi.fn().mockRejectedValue(failure)
+        const retry = vi.fn().mockResolvedValueOnce('loaded').mockRejectedValue(failure)
+        const result = loadPageChunk(name, load, retry)
+        await vi.advanceTimersByTimeAsync(500)
+        expect(await result).toBe('loaded')
+        expect(retry).toHaveBeenCalledWith(expect.stringContaining('/assets/' + file + '.js?retry='))
+        const rejected = expect(loadPageChunk(name, load, retry)).rejects.toBe(failure)
+        await vi.advanceTimersByTimeAsync(500)
+        await rejected
+        expect(retry).toHaveBeenCalledTimes(2)
+        expect(replace).not.toHaveBeenCalled()
+      } finally {
+        vi.useRealTimers()
+      }
+    },
+  )
+
+  it('restores a failed stylesheet before running the original module factory', async () => {
+    const link = { href: '', onload: () => {} }
+    vi.stubGlobal('document', { createElement: () => link, head: { appendChild: () => link.onload() } })
+    const load = vi.fn().mockRejectedValueOnce(new Error('Unable to preload CSS for /assets/Tab-12345678.css'))
+      .mockResolvedValueOnce('styled')
+    const retry = vi.fn()
+    expect(await loadPageChunk('Tab', load, retry)).toBe('styled')
+    expect(link.href).toMatch(/^\/assets\/Tab-12345678.css\?retry=/)
+    expect(retry).not.toHaveBeenCalled()
   })
 
   it('never substitutes a dependency, external script or execution error for the query page', async () => {
     const retry = vi.fn()
     for (const err of [error, new ReferenceError('missing variable'),
       new TypeError('Failed to fetch dynamically imported module: https://other.test/assets/CommonQuery-BEuzjLCs.js')]) {
-      await expect(loadQueryPage(() => Promise.reject(err), retry)).rejects.toBe(err)
+      await expect(loadPageChunk('CommonQuery', () => Promise.reject(err), retry)).rejects.toBe(err)
     }
     expect(retry).not.toHaveBeenCalled()
   })
