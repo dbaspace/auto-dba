@@ -48,7 +48,7 @@ import {
 import axios from 'axios'
 import api from '../../api/request'
 import { useAppSelector } from '../../store'
-import { refreshQueryCatalog } from './queryTreeCache'
+import { dbTags, matchesQueryTarget, refreshQueryCatalog, resolveDbEnv } from './queryTreeCache'
 import { queryFavoriteKey, queryHistoryKey, queryWorkspaceKey, readQueryWorkspace, writeQueryWorkspace } from './querySession'
 import { sqlToExecute } from './sqlToExecute'
 import DbTypeIcon from '../../components/DbTypeIcon'
@@ -303,34 +303,6 @@ function envTagColor(env: any): string {
   return 'blue'
 }
 
-function dbTags(db: any): string[] {
-  const raw = db?.tags
-  if (Array.isArray(raw)) return raw.map((t) => String(t || '').trim()).filter(Boolean)
-  if (typeof raw === 'string') {
-    const s = raw.trim()
-    if (!s) return []
-    try {
-      const parsed = JSON.parse(s)
-      if (Array.isArray(parsed)) return dbTags({ tags: parsed })
-    } catch { /* ignore */ }
-    return s.split(/[,，]/).map((t) => t.trim()).filter(Boolean)
-  }
-  return []
-}
-
-/** 与已登记库 resolveRowEnv 一致：tags 的 idc= 优先，回退实例 idc。 */
-function resolveDbEnv(db: any, inst?: any): string {
-  for (const raw of dbTags(db)) {
-    const i = raw.indexOf('=')
-    if (i <= 0) continue
-    if (raw.slice(0, i).trim().toLowerCase() === 'idc') {
-      const v = raw.slice(i + 1).trim()
-      if (v) return v
-    }
-  }
-  return String(inst?.idc || '').trim()
-}
-
 /** 同名库里分开相同环境名：实例 domain=、库域名、实例域名、实例名，取第一个非空值。 */
 function peerMark(db: any, inst?: any): string {
   const fromTag = firstTagValue(inst, 'domain')
@@ -508,9 +480,19 @@ function QueryWorkspace({ userId, tenantId }: { userId: string; tenantId: string
   const saved = useMemo(() => loadWorkspace(userId, tenantId), [userId, tenantId])
   const [tabs, setTabs] = useState<TabItem[]>(saved.tabs)
   const [requestedKey, setActiveKey] = useState(saved.activeKey)
-  const allowed = useMemo(() => new Set(databases.map(db => db.id)), [databases])
+  const instMap = useMemo(() => {
+    const m: Record<string, any> = {}
+    for (const i of instances) m[i.id] = i
+    return m
+  }, [instances])
+
+  const dbById = useMemo(() => new Map(databases.map(db => [db.id, db])), [databases])
+  const allowed = useCallback((item: TabItem | FavItem | HistItem) => {
+    const db = dbById.get(item.dbId)
+    return matchesQueryTarget(item, db, instMap[db?.instance_id])
+  }, [dbById, instMap])
   // 无权限的旧页签不挂载，也不销毁原用户的 SQL 草稿。
-  const visibleTabs = useMemo(() => tabs.filter(t => allowed.has(t.dbId)), [tabs, allowed])
+  const visibleTabs = useMemo(() => tabs.filter(allowed), [tabs, allowed])
   const activeKey = visibleTabs.some(t => t.key === requestedKey) ? requestedKey : visibleTabs[0]?.key || ''
   const [sqlEpoch, setSqlEpoch] = useState(0)
   const [running, setRunning] = useState(false)
@@ -611,7 +593,7 @@ function QueryWorkspace({ userId, tenantId }: { userId: string; tenantId: string
   }, [location.state])
 
   const current = visibleTabs.find(t => t.key === activeKey) || null
-  const visibleHistory = useMemo(() => history.filter(item => allowed.has(item.dbId)), [history, allowed])
+  const visibleHistory = useMemo(() => history.filter(allowed), [history, allowed])
   useLayoutEffect(() => {
     suggest.close()
     setTableInfoOpen(false)
@@ -643,12 +625,6 @@ function QueryWorkspace({ userId, tenantId }: { userId: string; tenantId: string
     el.focus()
     el.setSelectionRange(saved.start, saved.end)
   }, [selectionEpoch, current?.sql, current?.key])
-
-  const instMap = useMemo(() => {
-    const m: Record<string, any> = {}
-    for (const i of instances) m[i.id] = i
-    return m
-  }, [instances])
 
   const dbTypeOf = useCallback((db: any) => normalizeType(instMap[db.instance_id]?.db_type), [instMap])
   const dbEnv = useCallback((db: any) => resolveDbEnv(db, instMap[db.instance_id]) || '未分组', [instMap])
@@ -987,7 +963,7 @@ function QueryWorkspace({ userId, tenantId }: { userId: string; tenantId: string
 
   const filteredFavs = useMemo(() => {
     const q = favKeyword.trim().toLowerCase()
-    return favorites.filter(f => allowed.has(f.dbId) && (!q || `${f.name} ${f.sql}`.toLowerCase().includes(q)))
+    return favorites.filter(f => allowed(f) && (!q || `${f.name} ${f.sql}`.toLowerCase().includes(q)))
   }, [favKeyword, favorites, allowed])
 
   const activeResult = useMemo(() => {
@@ -1385,7 +1361,7 @@ function QueryWorkspace({ userId, tenantId }: { userId: string; tenantId: string
   }
 
   function openDB(db: any, opt: { sql?: string; table?: string; run?: boolean; favId?: string } = {}): TabItem {
-    const exist = tabs.find((t) => t.dbId === db.id && !t.table)
+    const exist = visibleTabs.find((t) => t.dbId === db.id && !t.table)
     if (exist && !opt.table && opt.sql === undefined) {
       selectTab(exist.key)
       return exist
@@ -1450,11 +1426,27 @@ function QueryWorkspace({ userId, tenantId }: { userId: string; tenantId: string
     selectTab(tab.key)
   }
 
-  function switchEnv(db: any) {
-    if (!db || !current || db.id === current.dbId || !allowed.has(db.id)) return
+  const switchRequest = useRef(0)
+  useEffect(() => {
+    return () => { switchRequest.current++ }
+  }, [activeKey, current?.dbId, running, pageActive])
+
+  async function switchEnv(target: any) {
+    if (!target || !current || running || target.id === current.dbId) return
+    const request = ++switchRequest.current
+    const entry = await loadTree()
+    if (request !== switchRequest.current) return
+    const db = entry?.databases.find(d => d.id === target.id)
+    const inst = entry?.instances.find(i => i.id === db?.instance_id)
+    const expected = {
+      dbId: target.id, dbName: current.dbName, instanceId: target.instance_id, env: dbEnv(target),
+    }
+    if (!matchesQueryTarget(expected, db, inst)) {
+      message.warning('目标环境不可用或授权已变更，请重新选择数据库')
+      return
+    }
     const sql = editorSql(current.sql)
     flushSqlRef.current?.()
-    const inst = instMap[db.instance_id] || {}
     const key = current.key
     sqlLiveRef.current = { key, sql }
     setTabs((list) => list.map((t) => (t.key === key ? {
@@ -1673,7 +1665,7 @@ function QueryWorkspace({ userId, tenantId }: { userId: string; tenantId: string
       message.warning('请先输入 SQL')
       return
     }
-    if (!allowed.has(tab.dbId)) {
+    if (!allowed(tab)) {
       message.warning('请先选择数据库')
       return
     }
@@ -2012,7 +2004,7 @@ function QueryWorkspace({ userId, tenantId }: { userId: string; tenantId: string
   function openOrSwitchDB(db: any, sql: string, favId = '') {
     armCollapseSelection()
     flushSqlRef.current?.()
-    const exist = tabs.find((t) => t.dbId === db.id && !t.table)
+    const exist = visibleTabs.find((t) => t.dbId === db.id && !t.table)
     const cleared = {
       sql,
       favId,
@@ -2081,6 +2073,7 @@ function QueryWorkspace({ userId, tenantId }: { userId: string; tenantId: string
     }
     setCatalogError(!entry)
     setTreeLoading(false)
+    return entry
   }, [userId, tenantId])
 
   useEffect(() => {

@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import api from '../../api/request'
-import { clearQueryTreeCache, refreshQueryCatalog } from './queryTreeCache'
+import { buildQueryTreeCache, clearQueryTreeCache, matchesQueryTarget, refreshQueryCatalog } from './queryTreeCache'
 
 vi.mock('../../api/request', () => ({ default: { get: vi.fn() } }))
 const get = vi.mocked(api.get)
@@ -50,5 +50,25 @@ describe('query catalog identity', () => {
     const pending = refreshQueryCatalog('lixin', 'sc')
     clearQueryTreeCache()
     expect(await pending).toBeNull()
+  })
+})
+
+describe('query environment scope', () => {
+  it('counts distinct registrations and excludes empty environments and orphan rows', () => {
+    const pg = { id: 'pg', idc: 'sea' }
+    const a = { id: 'a', db_name: 'db_sc_order', instance_id: 'pg' }
+    const b = { ...a, id: 'b', tags: ['IDC = beijing'] }
+    const tree = buildQueryTreeCache('sc', {
+      instances: [pg, { id: 'unused', idc: 'unused' }],
+      databases: [a, a, b, { ...a, id: 'c', instance_id: 'missing' }],
+    })
+    expect(tree.databases).toEqual([a, b])
+    expect(tree.envOptions).toEqual(['beijing', 'sea'])
+    const target = { dbId: 'b', dbName: b.db_name, instanceId: 'pg', env: 'beijing' }
+    expect(matchesQueryTarget(target, b, pg)).toBe(true)
+    expect(matchesQueryTarget(target, a, pg)).toBe(false)
+    expect(matchesQueryTarget(target, { ...b, tags: [] }, pg)).toBe(false)
+    expect(matchesQueryTarget(target, { ...b, instance_id: 'new' }, { id: 'new' })).toBe(false)
+    expect(matchesQueryTarget(target, undefined, undefined)).toBe(false)
   })
 })

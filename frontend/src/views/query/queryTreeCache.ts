@@ -9,7 +9,7 @@ export type QueryTreeCache = {
 
 const STORAGE_PREFIX = 'auto-dba.query-tree.'
 
-function dbTags(db: any): string[] {
+export function dbTags(db: any): string[] {
   const raw = db?.tags
   if (Array.isArray(raw)) return raw.map((t) => String(t || '').trim()).filter(Boolean)
   if (typeof raw === 'string') {
@@ -24,7 +24,7 @@ function dbTags(db: any): string[] {
   return []
 }
 
-function resolveDbEnv(db: any, inst?: any): string {
+export function resolveDbEnv(db: any, inst?: any): string {
   for (const raw of dbTags(db)) {
     const i = raw.indexOf('=')
     if (i <= 0) continue
@@ -36,22 +36,33 @@ function resolveDbEnv(db: any, inst?: any): string {
   return String(inst?.idc || '').trim()
 }
 
+export function matchesQueryTarget(item: { dbId: string; dbName?: string; instanceId?: string; env?: string }, db: any, inst: any) {
+  return Boolean(db && inst && item.dbId === db.id && db.instance_id === inst.id &&
+    (!item.dbName || item.dbName === db.db_name) &&
+    (!item.instanceId || item.instanceId === db.instance_id) &&
+    (!item.env || item.env === (resolveDbEnv(db, inst) || '未分组')))
+}
+
 function engineName(t: any): string {
   return String(t || '').toLowerCase().trim()
 }
 
 export function buildQueryTreeCache(tenantId: string, payload: any): QueryTreeCache {
   const instances = Array.isArray(payload?.instances) ? payload.instances : []
-  const instById: Record<string, any> = {}
-  for (const inst of instances) instById[inst.id] = inst
+  const instById: Record<string, any> = Object.create(null)
+  const seen = new Set<string>()
+  for (const inst of instances) if (inst?.id) instById[inst.id] = inst
   const databases = (Array.isArray(payload?.databases) ? payload.databases : []).filter((db: any) => {
-    const t = engineName(instById[db.instance_id]?.db_type)
-    return t !== 'kafka' && t !== 'redis'
+    if (!db?.id || seen.has(db.id) || !instById[db.instance_id]) return false
+    const t = engineName(instById[db.instance_id].db_type)
+    if (t === 'kafka' || t === 'redis') return false
+    seen.add(db.id)
+    return true
   })
   const envSet = new Set<string>()
   for (const db of databases) {
     const env = resolveDbEnv(db, instById[db.instance_id])
-    if (env) envSet.add(env)
+    envSet.add(env || '未分组')
   }
   const envOptions = [...envSet].sort((a, b) => a.localeCompare(b, 'zh-CN', { numeric: true, sensitivity: 'base' }))
   return { tenantId, databases, instances, envOptions }

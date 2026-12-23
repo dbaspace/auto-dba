@@ -74,15 +74,67 @@ func (d *DB) BrowserQueryAllowed(rec *Database, tenantID, userID, username, role
 	if rec.TenantID == tenantID && rec.VisibleTo(d.ViewerOfInTenant(username, role, tenantID)) {
 		return true, nil
 	}
-	now := time.Now().UTC().Format(time.RFC3339)
-	const query = `SELECT EXISTS (SELECT 1` + catalogDbGrants + ` AND d.id=?
- UNION ALL SELECT 1` + catalogInstGrants + ` AND d.id=?
- UNION ALL SELECT 1` + catalogDomainGrants + ` AND d.id=?)`
-	var ok bool
-	err := d.QueryRow(query, tenantID, userID, now, rec.ID,
-		tenantID, tenantID, userID, now, rec.ID,
-		tenantID, tenantID, userID, now, rec.ID).Scan(&ok)
-	return ok, err
+	if rec.ID == "" {
+		return false, nil
+	}
+	rows, err := d.browserGrantRows(tenantID, userID, time.Now().UTC().Format(time.RFC3339), rec.ID)
+	return len(rows) > 0, err
+}
+
+// 目录和单库复核只在是否限定登记 ID 上有区别。直接授权跟随登记 ID，
+// 实例、域名授权展开时还要校验每个库的实际环境。
+func (d *DB) browserGrantRows(tenantID, userID, now, dbID string) ([]catalogRow, error) {
+	var queries []string
+	var args []any
+	for _, grant := range []struct{ kind, fields, joins string }{
+		{"database", "'',''", catalogDbGrants},
+		{"instance", "COALESCE(i.idc,''),''", catalogInstGrants},
+		{"domain", "COALESCE(NULLIF(TRIM(ad.env_code),''),i.idc,''),COALESCE(ad.domain,'')", catalogDomainGrants},
+	} {
+		q := catalogSelect + ", '" + grant.kind + "'," + grant.fields + grant.joins + catalogEngineSQL
+		if grant.kind != "database" {
+			args = append(args, tenantID)
+		}
+		args = append(args, tenantID, userID, now)
+		if dbID != "" {
+			q += " AND d.id=?"
+			args = append(args, dbID)
+		}
+		queries = append(queries, q)
+	}
+	return d.scanCatalogRows(strings.Join(queries, " UNION ALL "), args...)
+}
+
+func (row catalogRow) matchesGrant(kind, env, domain string) bool {
+	if kind == "" || kind == "database" {
+		return true
+	}
+	// 与查询树一致，登记库首个非空 idc 标签优先于实例 IDC。
+	actual := strings.TrimSpace(row.inst.IDC)
+	for _, tag := range row.db.Tags {
+		key, val, ok := strings.Cut(tag, "=")
+		if ok && strings.EqualFold(strings.TrimSpace(key), "idc") && strings.TrimSpace(val) != "" {
+			actual = strings.TrimSpace(val)
+			break
+		}
+	}
+	if actual != strings.TrimSpace(env) {
+		return false
+	}
+	if kind == "instance" {
+		return true
+	}
+	// 旧库未指定地址时沿用实例关联。已绑定地址的库只能由对应域名展开。
+	bound := uniqueTrimmed(row.db.Domains)
+	if len(bound) == 0 {
+		bound = tagDomainValues(row.db.Tags)
+	}
+	for _, host := range bound {
+		if normalizeAccessDomainHost(host) == normalizeAccessDomainHost(domain) {
+			return true
+		}
+	}
+	return len(bound) == 0
 }
 
 func (d *DB) ListQueryCatalog(tenantID, userID, username, jwtRole string) ([]QueryCatalogDB, []QueryCatalogInstance, error) {
@@ -92,7 +144,7 @@ func (d *DB) ListQueryCatalog(tenantID, userID, username, jwtRole string) ([]Que
 func (d *DB) listQueryCatalog(tenantID, userID, username, jwtRole string, includeOwnedDomains bool) ([]QueryCatalogDB, []QueryCatalogInstance, error) {
 	tenantID = strings.TrimSpace(tenantID)
 	userID = strings.TrimSpace(userID)
-	if tenantID == "" {
+	if tenantID == "" || (!includeOwnedDomains && userID == "") {
 		return []QueryCatalogDB{}, []QueryCatalogInstance{}, nil
 	}
 	now := time.Now().UTC().Format(time.RFC3339)
@@ -121,23 +173,29 @@ func (d *DB) listQueryCatalog(tenantID, userID, username, jwtRole string, includ
 		owned = rows
 		return err
 	})
-	run(func() error {
-		rows, err := d.listCatalogRows(catalogDbGrants+catalogEngineSQL, tenantID, userID, now)
-		dbGrants = rows
-		return err
-	})
-	run(func() error {
-		rows, err := d.listCatalogRows(catalogInstGrants+catalogEngineSQL, tenantID, tenantID, userID, now)
-		instGrants = rows
-		return err
-	})
-	run(func() error {
-		rows, err := d.listCatalogRows(catalogDomainGrants+catalogEngineSQL, tenantID, tenantID, userID, now)
-		domainGrants = rows
-		return err
-	})
-	// PAT 多租户目录保留原有域名展开规则，与其执行路径一致。
-	if includeOwnedDomains {
+	if !includeOwnedDomains {
+		run(func() error {
+			rows, err := d.browserGrantRows(tenantID, userID, now, "")
+			dbGrants = rows
+			return err
+		})
+	} else {
+		// PAT 多租户目录保留原有域名展开规则，与其执行路径一致。
+		run(func() error {
+			rows, err := d.listCatalogRows(catalogDbGrants+catalogEngineSQL, tenantID, userID, now)
+			dbGrants = rows
+			return err
+		})
+		run(func() error {
+			rows, err := d.listCatalogRows(catalogInstGrants+catalogEngineSQL, tenantID, tenantID, userID, now)
+			instGrants = rows
+			return err
+		})
+		run(func() error {
+			rows, err := d.listCatalogRows(catalogDomainGrants+catalogEngineSQL, tenantID, tenantID, userID, now)
+			domainGrants = rows
+			return err
+		})
 		run(func() error {
 			rows, err := d.listCatalogRows(` FROM tbl_access_domains ad
 		JOIN tbl_instances i ON i.id = ad.instance_id
@@ -251,7 +309,11 @@ func (d *DB) ListQueryCatalogForTenants(tenantIDs []string, userID, username, jw
 }
 
 func (d *DB) listCatalogRows(fromAndWhere string, args ...any) ([]catalogRow, error) {
-	rows, err := d.Query(catalogSelect+fromAndWhere, args...)
+	return d.scanCatalogRows(catalogSelect+", '', '', ''"+fromAndWhere, args...)
+}
+
+func (d *DB) scanCatalogRows(query string, args ...any) ([]catalogRow, error) {
+	rows, err := d.Query(query, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -259,11 +321,12 @@ func (d *DB) listCatalogRows(fromAndWhere string, args ...any) ([]catalogRow, er
 	var out []catalogRow
 	for rows.Next() {
 		var row catalogRow
+		var kind, env, domain string
 		var visibility, accessUsers, roleIDs, tags, domains string
 		if err := rows.Scan(
 			&row.db.ID, &row.db.TenantID, &row.db.InstanceID, &row.db.DBName,
 			&visibility, &accessUsers, &roleIDs, &tags, &domains,
-			&row.inst.ID, &row.inst.Name, &row.inst.DBType, &row.inst.IDC,
+			&row.inst.ID, &row.inst.Name, &row.inst.DBType, &row.inst.IDC, &kind, &env, &domain,
 		); err != nil {
 			return nil, err
 		}
@@ -281,7 +344,9 @@ func (d *DB) listCatalogRows(fromAndWhere string, args ...any) ([]catalogRow, er
 		if row.db.InstanceID == "" {
 			row.db.InstanceID = row.inst.ID
 		}
-		out = append(out, row)
+		if row.matchesGrant(kind, env, domain) {
+			out = append(out, row)
+		}
 	}
 	return out, rows.Err()
 }
