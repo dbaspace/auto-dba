@@ -1,5 +1,5 @@
 import { lazy, type ComponentType, type LazyExoticComponent } from 'react'
-import { reloadOnceForStaleChunk } from './chunkReload'
+import { loadQueryPage, reloadOnceForStaleChunk } from './chunkReload'
 
 function lazyPage<T extends ComponentType<any>>(
   factory: () => Promise<{ default: T }>,
@@ -101,7 +101,10 @@ export const ArchiveMonitor = lazyPage(() => import('../views/archive/Monitor'))
 export const ArchiveSettings = lazyPage(() => import('../views/archive/Settings'))
 export const KafkaQuery = lazyPage(() => import('../views/query/KafkaQuery'))
 export const RedisQuery = lazyPage(() => import('../views/query/RedisQuery'))
-export const CommonQuery = lazyPage(() => import('../views/query/CommonQuery'))
+export const CommonQuery = lazyPage(() => loadQueryPage(
+  () => import('../views/query/CommonQuery'),
+  url => import(/* @vite-ignore */ url),
+))
 export const Terminal = lazyPage(() => import('../views/ops/Terminal'))
 export const HaMaintain = lazyPage(() => import('../views/ops/HaMaintain'))
 export const BackupPolicies = lazyPage(() => import('../views/backup/Policies'))

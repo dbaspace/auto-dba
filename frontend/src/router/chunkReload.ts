@@ -58,6 +58,24 @@ export function errorSummary(error: unknown): string {
     .replace(/[?#][^\s]*/g, '').slice(0, 300)
 }
 
+// 当前入口的分包也可能在滚动发布期间短暂不可用。只重试查询页自身，
+// 不用依赖模块替代页面组件，也不对模块执行异常或离线状态重试。
+export async function loadQueryPage<T>(
+  load: () => Promise<T>,
+  retry: (url: string) => Promise<T>,
+): Promise<T> {
+  try {
+    return await load()
+  } catch (error) {
+    if (import.meta.env.DEV || !isChunkLoadError(error) || navigator.onLine === false) throw error
+    const asset = failedAsset(error)
+    if (!/^\/assets\/CommonQuery-[\w-]{8}\.js$/.test(asset)) throw error
+    await new Promise(resolve => setTimeout(resolve, 500))
+    // 新 URL 避开浏览器记录的失败模块，仍然使用原版本的同源文件。
+    return retry(asset + '?retry=' + Date.now())
+  }
+}
+
 export async function newerEntry(asset: string, current: string): Promise<string> {
   if (!asset || !current || navigator.onLine === false) return ''
   const controller = new AbortController()
@@ -65,7 +83,9 @@ export async function newerEntry(asset: string, current: string): Promise<string
   const options = { cache: 'no-store', redirect: 'error', signal: controller.signal } as const
   try {
     const result = await fetch(asset, { ...options, method: 'HEAD' })
-    if (result.status !== 404 && result.status !== 410) return ''
+    // 部分网关会把缺失的 JS/CSS 回退到 SPA 首页，状态码仍然是 200。
+    const htmlFallback = result.status === 200 && /^text\/html\b/i.test(result.headers.get('content-type') || '')
+    if (!htmlFallback && result.status !== 404 && result.status !== 410) return ''
     const index = await fetch('/?_=' + Date.now(), options)
     if (!index.ok) return ''
     const next = (await index.text()).match(/<script\b[^>]*\bsrc=["'](\/assets\/index-[\w-]+\.js)["']/i)?.[1]

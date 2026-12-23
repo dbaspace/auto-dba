@@ -8,6 +8,7 @@ import {
   isChunkLoadError,
   reloadForStaleChunkManual,
   failedAsset,
+  loadQueryPage,
   newerEntry,
   reloadOnceForStaleChunk,
   staleChunkReloadURL,
@@ -207,6 +208,45 @@ describe('分包加载与版本检查', () => {
       .mockResolvedValueOnce({ status: 410 }).mockResolvedValueOnce(new Response('<script src="/assets/index-old.js">'))
     for (let i = 0; i < 3; i++) expect(await reloadOnceForStaleChunk(error)).toBe(false)
     expect(replace).not.toHaveBeenCalled()
+  })
+
+  it('recovers a missing chunk served as SPA HTML only with a different verified entry', async () => {
+    const html = () => new Response('<html>', { headers: { 'content-type': 'text/html; charset=utf-8' } })
+    request.mockResolvedValueOnce(html()).mockResolvedValueOnce(new Response('<script src="/assets/index-old.js">'))
+    expect(await reloadOnceForStaleChunk(error)).toBe(false)
+    request.mockResolvedValueOnce(html()).mockResolvedValueOnce(new Response('<script src="/assets/index-next.js">'))
+      .mockResolvedValueOnce(new Response('', { headers: { 'content-type': 'application/javascript' } }))
+    expect(await reloadOnceForStaleChunk(error)).toBe(true)
+    expect(replace).toHaveBeenCalledTimes(1)
+  })
+
+  it('retries the same query chunk once without navigating or recursively retrying', async () => {
+    vi.useFakeTimers()
+    try {
+      const failure = new TypeError('Failed to fetch dynamically imported module: https://app.test/assets/CommonQuery-BEuzjLCs.js')
+      const load = vi.fn().mockRejectedValue(failure)
+      const retry = vi.fn().mockResolvedValueOnce('loaded').mockRejectedValue(failure)
+      const result = loadQueryPage(load, retry)
+      await vi.advanceTimersByTimeAsync(500)
+      expect(await result).toBe('loaded')
+      expect(retry).toHaveBeenCalledWith(expect.stringMatching(/^\/assets\/CommonQuery-BEuzjLCs\.js\?retry=\d+$/))
+      const rejected = expect(loadQueryPage(load, retry)).rejects.toBe(failure)
+      await vi.advanceTimersByTimeAsync(500)
+      await rejected
+      expect(retry).toHaveBeenCalledTimes(2)
+      expect(replace).not.toHaveBeenCalled()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('never substitutes a dependency, external script or execution error for the query page', async () => {
+    const retry = vi.fn()
+    for (const err of [error, new ReferenceError('missing variable'),
+      new TypeError('Failed to fetch dynamically imported module: https://other.test/assets/CommonQuery-BEuzjLCs.js')]) {
+      await expect(loadQueryPage(() => Promise.reject(err), retry)).rejects.toBe(err)
+    }
+    expect(retry).not.toHaveBeenCalled()
   })
 
   it('blocks HTML returned instead of the new entry', async () => {
