@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"strings"
 	"time"
 
@@ -261,11 +262,15 @@ type issueSummaryFilter struct {
 	Offset              int
 }
 
+func (d *DB) excludeCDCByDefault(issueType string) bool {
+	return strings.TrimSpace(issueType) == "" && d.BoolArg("ticket_exclude_cdc_when_empty", true)
+}
+
 // ListIssueSummariesInTenant 工单列表用，不含 SQL 正文。环境、库类型来自关联实例。
 func (d *DB) ListIssueSummariesInTenant(tenantID, issueType, status, q, viewer string, viewAll bool) ([]Issue, error) {
 	return d.listIssueSummaries(issueSummaryFilter{
 		TenantID: tenantID, IssueType: issueType, Status: status, Q: q, Viewer: viewer, ViewAll: viewAll,
-		ExcludeCDC: true,
+		ExcludeCDC: d.excludeCDCByDefault(issueType),
 	})
 }
 
@@ -290,43 +295,94 @@ func (d *DB) ListIssueSummariesAssignedToAcrossTenants(assignee, issueType, stat
 // ListMemberIssueSummaries 当前成员租户的工单列表，按页返回。
 // 同时带上指派给 viewer 的其它租户工单。不读非执行中的进度。
 func (d *DB) ListMemberIssueSummaries(tenantID, issueType, status, q, viewer string, viewAll bool, limit, offset int) ([]Issue, int, error) {
+	return d.ListMemberIssueSummariesContext(context.Background(), tenantID, issueType, status, q, viewer, viewAll, limit, offset)
+}
+
+func (d *DB) ListMemberIssueSummariesContext(ctx context.Context, tenantID, issueType, status, q, viewer string, viewAll bool, limit, offset int) ([]Issue, int, error) {
+	if strings.TrimSpace(tenantID) == "" || strings.TrimSpace(viewer) == "" {
+		return nil, 0, errors.New("工单列表缺少租户或用户")
+	}
 	if limit <= 0 {
 		limit = 20
 	}
 	if offset < 0 {
 		offset = 0
 	}
-	return d.listIssueSummariesCounted(issueSummaryFilter{
+	return d.listIssueSummariesCounted(ctx, issueSummaryFilter{
 		TenantID: tenantID, IssueType: issueType, Status: status, Q: q, Viewer: viewer, ViewAll: viewAll,
-		ExcludeCDC: true, CrossTenantAssignee: viewer, RunningProgressOnly: true,
+		ExcludeCDC:          d.excludeCDCByDefault(issueType),
+		CrossTenantAssignee: viewer, RunningProgressOnly: true,
 		Limit: limit, Offset: offset,
 	}, true)
 }
 
+// ListPlatformIssueSummaries 按旧列表顺序返回全平台摘要。limit=0 仅用于兼容未请求分页的审计客户端。
+func (d *DB) ListPlatformIssueSummaries(ctx context.Context, issueType, status, q, viewer string, limit, offset int) ([]Issue, int, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, 0, err
+	}
+	paged := limit > 0
+	excludeCDC := d.excludeCDCByDefault(issueType)
+	main := issueSummaryFilter{
+		IssueType: issueType, Status: status, Q: q, ViewAll: true, ExcludeCDC: excludeCDC,
+		Limit: limit, Offset: offset,
+	}
+	items, total, err := d.listIssueSummariesCounted(ctx, main, paged)
+	if err != nil || !excludeCDC || strings.TrimSpace(viewer) == "" {
+		return items, total, err
+	}
+
+	// 普通工单已覆盖所有审批补查，只有本人被指派的 CDC 可能不在主集内。
+	extra := issueSummaryFilter{
+		IssueType: IssueTypeCDC, Assignee: viewer, Status: status, Q: q, ViewAll: true,
+		Limit: max(0, limit-len(items)), Offset: max(0, offset-total),
+	}
+	more, count, err := d.listIssueSummariesCounted(ctx, extra, paged)
+	if err != nil {
+		if ctx.Err() != nil {
+			return nil, 0, ctx.Err()
+		}
+		// 与旧版指派补查一致，失败时仍展示已取得的主集。
+		log.Printf("ticket list assigned CDC: %v", err)
+		return items, total, nil
+	}
+	return append(items, more...), total + count, nil
+}
+
 func (d *DB) listIssueSummaries(f issueSummaryFilter) ([]Issue, error) {
-	items, _, err := d.listIssueSummariesCounted(f, false)
+	items, _, err := d.listIssueSummariesCounted(context.Background(), f, false)
 	return items, err
 }
 
-func (d *DB) listIssueSummariesCounted(f issueSummaryFilter, withTotal bool) ([]Issue, int, error) {
+func (d *DB) listIssueSummariesCounted(ctx context.Context, f issueSummaryFilter, withTotal bool) ([]Issue, int, error) {
 	from, args := d.issueSummaryFrom(f)
 	total := 0
 	if withTotal {
-		if err := d.QueryRow(`SELECT COUNT(1) `+from, args...).Scan(&total); err != nil {
+		if err := d.QueryRowContext(ctx, `SELECT COUNT(1) `+from, args...).Scan(&total); err != nil {
 			return nil, 0, err
+		}
+		// 主集已填满本页时，只计入补集总数。
+		if f.Limit == 0 || f.Offset >= total {
+			return []Issue{}, total, nil
 		}
 	}
 	progressExpr := `COALESCE(i.exec_progress,'')`
 	if f.RunningProgressOnly {
 		progressExpr = `CASE WHEN i.status='running' THEN COALESCE(i.exec_progress,'') ELSE '' END`
 	}
-	query := `SELECT i.id, i.ticket_no, i.issue_type, i.instance_id, COALESCE(i.domain,''), i.database_id, i.db_name, i.description, i.status, i.submitter, i.assigned_to, i.reject_reason, i.need_rollback, i.scheduled_at, i.created_at, i.updated_at, COALESCE(i.tenant_id,''), ` + progressExpr + `, COALESCE(inst.idc,''), COALESCE(inst.db_type,'') ` + from + ` ORDER BY i.created_at DESC`
-	qargs := append([]any{}, args...)
+	// 先截取当前页，再关联实例。计数无需关联，子查询不返回 SQL 正文。
+	page := `SELECT i.id, i.ticket_no, i.issue_type, i.instance_id, COALESCE(i.domain,'') AS domain,
+		i.database_id, i.db_name, i.description, i.status, i.submitter, i.assigned_to, i.reject_reason,
+		i.need_rollback, i.scheduled_at, i.created_at, i.updated_at, COALESCE(i.tenant_id,'') AS tenant_id,
+		` + progressExpr + ` AS exec_progress ` + from
 	if f.Limit > 0 {
-		query += ` LIMIT ? OFFSET ?`
-		qargs = append(qargs, f.Limit, f.Offset)
+		page += ` ORDER BY i.created_at DESC, i.id DESC LIMIT ? OFFSET ?`
+		args = append(args, f.Limit, f.Offset)
 	}
-	rows, err := d.Query(query, qargs...)
+	query := `SELECT p.*, COALESCE(inst.idc,''), COALESCE(inst.db_type,'')
+		FROM (` + page + `) p LEFT JOIN tbl_instances inst ON inst.id = p.instance_id
+		ORDER BY p.created_at DESC, p.id DESC`
+	rows, err := d.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -358,7 +414,7 @@ func (d *DB) listIssueSummariesCounted(f issueSummaryFilter, withTotal bool) ([]
 }
 
 func (d *DB) issueSummaryFrom(f issueSummaryFilter) (string, []any) {
-	query := `FROM tbl_issues i LEFT JOIN tbl_instances inst ON inst.id = i.instance_id WHERE 1=1`
+	query := `FROM tbl_issues i WHERE 1=1`
 	var args []any
 	if assignee := strings.TrimSpace(f.Assignee); assignee != "" {
 		query += ` AND LOWER(i.assigned_to)=LOWER(?)`
@@ -385,7 +441,7 @@ func (d *DB) issueSummaryFrom(f issueSummaryFilter) (string, []any) {
 	} else if f.ExcludeResourceApply {
 		query += ` AND i.issue_type<>?`
 		args = append(args, IssueTypeResourceApply)
-	} else if f.ExcludeCDC && d.BoolArg("ticket_exclude_cdc_when_empty", true) {
+	} else if f.ExcludeCDC {
 		query += ` AND i.issue_type<>?`
 		args = append(args, IssueTypeCDC)
 	}
@@ -407,6 +463,10 @@ func (d *DB) issueSummaryFrom(f issueSummaryFilter) (string, []any) {
 
 // ListIssueSQLPrefixes 只取仍缺展示字段的工单正文前 4096 个字符。
 func (d *DB) ListIssueSQLPrefixes(ids []string) (map[string]string, error) {
+	return d.ListIssueSQLPrefixesContext(context.Background(), ids)
+}
+
+func (d *DB) ListIssueSQLPrefixesContext(ctx context.Context, ids []string) (map[string]string, error) {
 	out := map[string]string{}
 	if d == nil || len(ids) == 0 {
 		return out, nil
@@ -425,7 +485,7 @@ func (d *DB) ListIssueSQLPrefixes(ids []string) (map[string]string, error) {
 			args[i] = id
 		}
 		q := `SELECT id, LEFT(COALESCE(sql_content,''), 4096) FROM tbl_issues WHERE id IN (` + strings.Join(ph, ",") + `) AND LEFT(COALESCE(sql_content,''), 1)='{'`
-		rows, err := d.Query(q, args...)
+		rows, err := d.QueryContext(ctx, q, args...)
 		if err != nil {
 			return nil, err
 		}

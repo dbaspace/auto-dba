@@ -1,6 +1,7 @@
 package handler
 
 import (
+	"context"
 	"net/http"
 	"strings"
 
@@ -61,11 +62,15 @@ func listScopeTenant(c *gin.Context) bool {
 }
 
 func tenantNameMap(db *store.DB) map[string]string {
+	return tenantNameMapContext(context.Background(), db)
+}
+
+func tenantNameMapContext(ctx context.Context, db *store.DB) map[string]string {
 	out := map[string]string{}
 	if db == nil {
 		return out
 	}
-	list, err := db.ListTenants()
+	list, err := db.ListTenantsContext(ctx)
 	if err != nil {
 		return out
 	}

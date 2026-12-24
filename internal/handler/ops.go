@@ -1595,6 +1595,9 @@ func (h *KafkaHandler) Create(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"message": err.Error()})
 		return
 	}
+	if !validateTicketSchedule(c, &req.ScheduledAt) {
+		return
+	}
 	t := req.KafkaOrder
 	instanceID := strings.TrimSpace(req.InstanceID)
 	domain := strings.TrimSpace(req.Domain)
@@ -1641,7 +1644,11 @@ func (h *KafkaHandler) Create(c *gin.Context) {
 	}
 	params := kafkaTicketParams{
 		Action: strings.ToLower(strings.TrimSpace(t.Action)), Topic: strings.TrimSpace(t.Topic),
-		ScheduledAt: normalizeScheduledAt(req.ScheduledAt),
+		ScheduledAt: req.ScheduledAt,
+	}
+	// 保留旧 Kafka 客户端的本地时间转换，带时区的值已规范化，不再截断小数秒。
+	if params.ScheduledAt != "" && !strings.HasSuffix(params.ScheduledAt, "Z") {
+		params.ScheduledAt = normalizeScheduledAt(params.ScheduledAt)
 	}
 	if params.Action == kafkaActionCreateTopic {
 		params.Partitions = req.Partition

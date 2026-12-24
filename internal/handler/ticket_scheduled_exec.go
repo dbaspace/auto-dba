@@ -13,13 +13,15 @@ func RunDueScheduledIssuesOnce(ctx context.Context, h *TicketHandler) error {
 	if h == nil || h.Store == nil {
 		return nil
 	}
-	_ = ctx
-	list, err := h.Store.ListDueScheduledIssues(time.Now(), 50)
+	list, err := h.Store.ListDueScheduledIssuesContext(ctx, time.Now(), 50)
 	if err != nil {
 		return err
 	}
 	started := 0
 	for i := range list {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		it := &list[i]
 		if !ticketexec.ShouldAutoRun(it.IssueType) {
 			continue
@@ -27,7 +29,7 @@ func RunDueScheduledIssuesOnce(ctx context.Context, h *TicketHandler) error {
 		if ticketexec.IsExecuting(it.Status) {
 			continue
 		}
-		if err := h.beginAsyncAutoExec(it); err != nil {
+		if err := h.beginAsyncAutoExec(ctx, it); err != nil {
 			log.Printf("ticket_scheduled_exec: id=%s: %v", it.ID, err)
 			continue
 		}

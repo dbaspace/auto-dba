@@ -44,8 +44,8 @@ const tableColumns = [
     ellipsis: true,
     render: (v: string) => <span className="exec-cell-error">{v}</span>,
   },
-  { title: '开始执行时间', dataIndex: 'start', width: 190 },
-  { title: '结束执行时间', dataIndex: 'end', width: 190 },
+  { title: '开始执行时间', dataIndex: 'start', width: 260 },
+  { title: '结束执行时间', dataIndex: 'end', width: 260 },
   {
     title: '执行时间',
     dataIndex: 'cost',

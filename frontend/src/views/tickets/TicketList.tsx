@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react'
+import React, { useEffect, useRef, useState } from 'react'
 import { useNavigate, useSearchParams } from 'react-router-dom'
 import { Button, Input, Pagination, Progress, Select, Space, Tag } from 'antd'
 import ResponsiveTable from '../../components/ResponsiveTable'
@@ -103,11 +103,14 @@ export default function TicketList() {
   const [pageSize, setPageSize] = useState(20)
   const [total, setTotal] = useState(0)
   const [serverPaged, setServerPaged] = useState(false)
+  const requestId = useRef(0)
 
   async function load(next = filters, pageNo = 1, size = pageSize) {
+    const id = ++requestId.current
     setLoading(true)
     try {
       const { data } = await api.get('/tickets', { params: { ...next, page: pageNo, page_size: size } })
+      if (id !== requestId.current) return
       const list = data.data || []
       const paged = Boolean(data.paged)
       setRows(list)
@@ -115,8 +118,10 @@ export default function TicketList() {
       setTotal(paged ? Number(data.total || 0) : list.length)
       setPage(paged ? pageNo : 1)
       setPageSize(size)
+    } catch {
+      // 请求拦截器已提示，保留上次成功的页面，允许重新查询。
     } finally {
-      setLoading(false)
+      if (id === requestId.current) setLoading(false)
     }
   }
 
@@ -127,26 +132,33 @@ export default function TicketList() {
   }
 
   useEffect(() => {
-    load()
+    void load()
+    return () => { requestId.current++ }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
 
   const hasRunning = rows.some((r) => r.status === 'running')
   useEffect(() => {
-    if (!hasRunning) return
+    if (!hasRunning || loading) return
+    let active = true
     const timer = window.setInterval(() => {
+      const id = requestId.current
       const params = serverPaged ? { ...filters, page, page_size: pageSize } : filters
       api
         .get('/tickets', { params, silent: true })
         .then(({ data }) => {
+          if (!active || id !== requestId.current) return
           const list = data.data || []
           setRows(list)
           if (data.paged) setTotal(Number(data.total || 0))
         })
         .catch(() => undefined)
     }, 3000)
-    return () => window.clearInterval(timer)
-  }, [hasRunning, filters, serverPaged, page, pageSize])
+    return () => {
+      active = false
+      window.clearInterval(timer)
+    }
+  }, [hasRunning, loading, filters, serverPaged, page, pageSize])
 
   return (
     <div className="ops-page" style={{ overflow: 'auto' }}>

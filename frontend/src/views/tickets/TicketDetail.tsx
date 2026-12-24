@@ -9,6 +9,7 @@ import { closeTab, openTab, tabKey } from '../../store/tabsSlice'
 import CollapsibleSqlBlock from '../../components/CollapsibleSqlBlock'
 import DqlDataPreview from './DqlDataPreview'
 import DdlExecImpact from './DdlExecImpact'
+import { formatTicketTime } from './ticketTime'
 import { normalizeExecHost } from './ddlExecGroups'
 import { currentExecLine, ddlProgressView, finishedInstanceIDs } from './execProgress'
 import DnsChangeDiff, { payloadRows } from '../dns/DnsChangeDiff'
@@ -610,7 +611,7 @@ export default function TicketDetail() {
           key: 'schedule',
           label: 'SQL执行时间',
           kind: 'schedule',
-          value: it.scheduled_at ? `定时 ${fmtTime(it.scheduled_at)}` : '审批完立即执行',
+          value: it.scheduled_at ? `定时 ${formatTicketTime(it.scheduled_at)}` : '审批完立即执行',
         },
         { key: 'created', label: '申请时间', value: fmtTime(it.created_at) },
       )
@@ -837,7 +838,7 @@ export default function TicketDetail() {
                     : it.issue_type === 'ha'
                       ? '审批通过后自动执行高可用变更'
                       : it.scheduled_at
-                        ? `定时 ${fmtTime(it.scheduled_at)}`
+                        ? `定时 ${formatTicketTime(it.scheduled_at)}`
                         : '审批完立即执行',
       })
     }
@@ -2370,8 +2371,8 @@ export default function TicketDetail() {
                           </Tag>
                         ),
                       },
-                      { title: '开始', dataIndex: 'started_at', width: 170, render: (v: string) => fmtTime(v) },
-                      { title: '结束', dataIndex: 'ended_at', width: 170, render: (v: string) => fmtTime(v) },
+                      { title: '开始', dataIndex: 'started_at', width: 260, render: (v: string) => formatTicketTime(v, true) },
+                      { title: '结束', dataIndex: 'ended_at', width: 260, render: (v: string) => formatTicketTime(v, true) },
                       {
                         title: '错误',
                         dataIndex: 'error_message',

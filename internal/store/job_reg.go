@@ -1,6 +1,7 @@
 package store
 
 import (
+	"context"
 	"database/sql"
 	"errors"
 	"fmt"
@@ -487,10 +488,14 @@ func (d *DB) ReleaseJobLeasesByOwner(ownerID string) (int64, error) {
 
 // ListDueScheduledIssues 已通过且 scheduled_at 已到期、仍待执行的工单。
 func (d *DB) ListDueScheduledIssues(now time.Time, limit int) ([]Issue, error) {
+	return d.ListDueScheduledIssuesContext(context.Background(), now, limit)
+}
+
+func (d *DB) ListDueScheduledIssuesContext(ctx context.Context, now time.Time, limit int) ([]Issue, error) {
 	if limit <= 0 || limit > 200 {
 		limit = 50
 	}
-	rows, err := d.Query(`
+	rows, err := d.QueryContext(ctx, `
 		SELECT id, ticket_no, issue_type, instance_id, COALESCE(domain,''), database_id, db_name, sql_content, description,
 		       status, submitter, assigned_to, reject_reason, need_rollback, scheduled_at, execute_result, created_at, updated_at
 		FROM tbl_issues
@@ -521,8 +526,7 @@ func (d *DB) ListDueScheduledIssues(now time.Time, limit int) ([]Issue, error) {
 		if strings.TrimSpace(it.ScheduledAt) == "" {
 			continue
 		}
-		// 未到期则跳过；到期（或解析失败按 DueOrEmpty）纳入
-		if !ScheduledAtDueOrEmpty(it.ScheduledAt, now) {
+		if !it.AutomaticExecutionDue(now) {
 			continue
 		}
 		out = append(out, it)

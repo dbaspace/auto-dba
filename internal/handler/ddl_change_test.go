@@ -19,6 +19,19 @@ import (
 	"github.com/google/uuid"
 )
 
+func TestDDLMissingTargetLabels(t *testing.T) {
+	it := &store.Issue{InstanceID: "primary", Domain: "main.example", DBName: "orders_001"}
+	msg := missingPublicationTargets(it, []string{"primary", "secondary"}, "orders_").Error()
+	for _, want := range []string{"main.example", "实例 secondary", "前缀为「orders_」的数字分库"} {
+		if !strings.Contains(msg, want) {
+			t.Fatalf("missing %q in %s", want, msg)
+		}
+	}
+	if strings.Count(msg, "main.example") != 1 || strings.Contains(msg, it.DBName) {
+		t.Fatal(msg)
+	}
+}
+
 func TestDDLChangePostgres(t *testing.T) {
 	dsn := os.Getenv("AUTO_DBA_TEST_DSN")
 	if dsn == "" {
@@ -806,6 +819,53 @@ func TestDDLChangePostgres(t *testing.T) {
 		must(db.InsertDBRevision(foreign, src.InstanceID, src.ID, src.DBName, foreign.VersionLogicalSHA))
 		prod := issue(dst, create+alter+index)
 		prod.Submitter, prod.Status = "dave", store.StatusPending
+		t.Run("report every missing production target before listing tickets", func(t *testing.T) {
+			base, err := db.GetInstance(dst.InstanceID)
+			must(err)
+			another := func(domain string) string {
+				inst := &store.Instance{TenantID: ten.ID, DBType: base.DBType, Name: domain + key, DomainName: domain + key, EnvID: base.EnvID, IDC: base.IDC, Port: 3306}
+				must(db.CreateInstance(inst))
+				t.Cleanup(func() { db.DeleteInstance(inst.ID) })
+				return inst.ID
+			}
+			empty, other := another("empty"), another("other")
+			d := &store.Database{TenantID: ten.ID, InstanceID: other, DBName: "other_db"}
+			must(db.CreateDatabase(d))
+			defer db.DeleteDatabase(d.ID)
+			sources, err := json.Marshal(gin.H{"data_sources": []ddlCheckSource{
+				{InstanceID: dst.InstanceID, Domain: "ok.example"},
+				{InstanceID: empty, Domain: "empty.example"},
+				{InstanceID: other, Domain: "other.example"},
+				{InstanceID: empty, Domain: "empty.example"},
+				{InstanceID: empty, Domain: "alias.example"},
+			}})
+			must(err)
+			payload, err := json.Marshal(ticketSubmitReq{
+				Type: store.IssueTypeDDL, InstanceID: dst.InstanceID, DatabaseID: dst.ID,
+				DBName: dst.DBName, Domain: "ok.example", NeedRollback: string(sources),
+			})
+			must(err)
+			w := httptest.NewRecorder()
+			ctx, _ := gin.CreateTestContext(w)
+			ctx.Set(middleware.CtxTenantID, ten.ID)
+			ctx.Set(middleware.CtxUserID, uuid.NewString())
+			ctx.Request = httptest.NewRequest("POST", "/tickets/ddl-match", strings.NewReader(string(payload)))
+			h.PreviewPublication(ctx)
+			var result struct {
+				Message string
+				Valid   bool
+				Items   []publicationCandidate
+			}
+			must(json.Unmarshal(w.Body.Bytes(), &result))
+			if w.Code != 200 || result.Valid || len(result.Items) != 0 || strings.Contains(result.Message, "ok.example") {
+				t.Fatal(w.Body.String())
+			}
+			for _, name := range []string{dst.DBName, "empty.example", "alias.example", "other.example"} {
+				if strings.Count(result.Message, name) != 1 {
+					t.Fatalf("expected %s once in %s", name, result.Message)
+				}
+			}
+		})
 		body, err := json.Marshal(ticketSubmitReq{
 			Type: store.IssueTypeDDL, InstanceID: dst.InstanceID, DatabaseID: dst.ID,
 			DBName: dst.DBName, SQLContent: prod.SQLContent, NeedRollback: "{}", TestTicketIDs: ids,

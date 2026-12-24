@@ -85,28 +85,57 @@
   gap: 8px;
   margin: 12px 0;
 }
+.dml-order .order-split {
+  container: dml-split / size;
+}
 .dml-order .order-aside {
+  align-self: flex-start;
+  box-sizing: border-box;
+  height: auto;
+  max-height: 100%;
+  min-height: 0;
   overflow: hidden;
 }
 @media (max-width: 1100px) {
   .dml-order .order-aside {
-    height: 38%;
-    min-height: 0;
+    width: 100%;
+    max-height: 38%;
   }
 }
 .dml-order .order-aside > form {
   display: flex;
   flex-direction: column;
-  overflow: hidden;
+  flex: 0 1 auto;
+  min-height: 0;
+  overflow-y: auto;
 }
 .dml-order .ticket-form-scroll {
-  flex: 1 1 0;
+  flex: 0 1 auto;
   min-height: 0;
-  overflow: auto;
+  overflow-y: auto;
+}
+.dml-order .ticket-form-scroll > .ant-form-item:last-child {
+  margin-bottom: 0;
 }
 .dml-order .ticket-form-actions {
-  flex-shrink: 0;
+  flex: 0 0 auto;
+  padding-top: 8px;
   background: var(--app-content-bg, #fff);
+}
+/* 上下布局只分到 38% 高度。连按钮和一行字段都放不下时，整张表单一起滚动。 */
+@media (max-width: 1100px) {
+  @container dml-split (max-height: 620px) {
+    .dml-order .ticket-form-scroll {
+      flex-shrink: 0;
+      overflow: visible;
+    }
+  }
+}
+@container dml-split (max-height: 236px) {
+  .dml-order .ticket-form-scroll {
+    flex-shrink: 0;
+    overflow: visible;
+  }
 }
 .dml-order .ticket-form-actions .ant-form-item {
   margin-bottom: 8px;

@@ -6,7 +6,6 @@ import {
   Alert,
   Button,
   Checkbox,
-  DatePicker,
   Empty,
   Form,
   Input,
@@ -22,7 +21,8 @@ import type { InputRef } from 'antd/es/input'
 import CheckResultFilterBar from '../../components/CheckResultFilterBar'
 import ResponsiveTable from '../../components/ResponsiveTable'
 import type { ColumnsType } from 'antd/es/table'
-import dayjs, { Dayjs } from 'dayjs'
+import TicketScheduleField from './TicketScheduleField'
+import { ticketSchedule } from './ticketTime'
 import api, { getAuthEpoch } from '../../api/request'
 import { resolveService, serviceBlock, splitServiceIds, type ServiceView } from './ddlService'
 import { canPrepare, type Release } from './ddlRelease'
@@ -871,6 +871,11 @@ export default function DdlOrder() {
       return
     }
     const f = formRef.current
+    const schedule = ticketSchedule(f.scheduled_at)
+    if (schedule.error) {
+      message.warning(schedule.error)
+      return
+    }
     const sql = String(f.sql_content || '').trim()
     if (!sql) {
       message.error('请填写 SQL')
@@ -945,7 +950,7 @@ export default function DdlOrder() {
           description: f.description,
           assigned_to: flowStages.length ? stageAssignees[0] || '' : f.assigned_to,
           approval_assignees: flowStages.length ? stageAssignees : undefined,
-          scheduled_at: f.scheduled_at || '',
+          scheduled_at: schedule.payload,
           need_rollback: JSON.stringify(extra),
           biz_service_id: serviceID,
         },
@@ -1397,18 +1402,10 @@ export default function DdlOrder() {
               />
             </Form.Item>
 
-            <Form.Item label="定时执行">
-              <DatePicker
-                showTime={{ format: 'HH:mm' }}
-                format="YYYY-MM-DD HH:mm"
-                placeholder="年/月/日 --:--"
-                style={{ width: '100%' }}
-                value={form.scheduled_at ? dayjs(form.scheduled_at) : null}
-                onChange={(d: Dayjs | null) =>
-                  patchForm({ scheduled_at: d ? d.format('YYYY-MM-DD HH:mm:ss') : '' })
-                }
-              />
-            </Form.Item>
+            <TicketScheduleField
+              value={form.scheduled_at}
+              onChange={(scheduled_at) => patchForm({ scheduled_at })}
+            />
 
             <Form.Item label="是否调测" name="is_debug" rules={[{ required: true, message: '请选择' }]}>
               <Radio.Group value={form.is_debug} onChange={(e) => patchForm({ is_debug: e.target.value })}>

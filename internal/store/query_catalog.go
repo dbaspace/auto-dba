@@ -1,6 +1,7 @@
 package store
 
 import (
+	"database/sql"
 	"strings"
 	"sync"
 	"time"
@@ -24,8 +25,9 @@ type QueryCatalogInstance struct {
 }
 
 type catalogRow struct {
-	db   Database
-	inst QueryCatalogInstance
+	db        Database
+	inst      QueryCatalogInstance
+	grantKind string
 }
 
 const catalogSelect = `SELECT d.id, COALESCE(d.tenant_id,''), d.instance_id, d.db_name,
@@ -89,6 +91,11 @@ func (d *DB) BrowserQueryAllowed(rec *Database, tenantID, userID, username, role
 // 目录和单库复核只在是否限定登记 ID 上有区别。直接授权跟随登记 ID，
 // 实例、域名授权展开时还要校验每个库的实际环境。
 func (d *DB) browserGrantRows(tenantID, userID, now, dbID string) ([]catalogRow, error) {
+	query, args := browserGrantQuery(tenantID, userID, now, dbID)
+	return d.scanCatalogRows(query, args...)
+}
+
+func browserGrantQuery(tenantID, userID, now, dbID string) (string, []any) {
 	var queries []string
 	var args []any
 	for _, grant := range []struct{ kind, fields, joins string }{
@@ -107,13 +114,10 @@ func (d *DB) browserGrantRows(tenantID, userID, now, dbID string) ([]catalogRow,
 		}
 		queries = append(queries, q)
 	}
-	return d.scanCatalogRows(strings.Join(queries, " UNION ALL "), args...)
+	return strings.Join(queries, " UNION ALL "), args
 }
 
-func (row catalogRow) matchesGrant(kind, env, domain string) bool {
-	if kind == "" || kind == "database" {
-		return true
-	}
+func (row catalogRow) environment() string {
 	// 与查询树一致，登记库首个非空 idc 标签优先于实例 IDC。
 	actual := strings.TrimSpace(row.inst.IDC)
 	for _, tag := range row.db.Tags {
@@ -123,7 +127,14 @@ func (row catalogRow) matchesGrant(kind, env, domain string) bool {
 			break
 		}
 	}
-	if actual != strings.TrimSpace(env) {
+	return actual
+}
+
+func (row catalogRow) matchesGrant(kind, env, domain string) bool {
+	if kind == "" || kind == "database" {
+		return true
+	}
+	if row.environment() != strings.TrimSpace(env) {
 		return false
 	}
 	if kind == "instance" {
@@ -326,6 +337,10 @@ func (d *DB) scanCatalogRows(query string, args ...any) ([]catalogRow, error) {
 	if err != nil {
 		return nil, err
 	}
+	return readCatalogRows(rows)
+}
+
+func readCatalogRows(rows *sql.Rows) ([]catalogRow, error) {
 	defer rows.Close()
 	var out []catalogRow
 	for rows.Next() {
@@ -354,6 +369,7 @@ func (d *DB) scanCatalogRows(query string, args ...any) ([]catalogRow, error) {
 			row.db.InstanceID = row.inst.ID
 		}
 		if row.matchesGrant(kind, env, domain) {
+			row.grantKind = kind
 			out = append(out, row)
 		}
 	}

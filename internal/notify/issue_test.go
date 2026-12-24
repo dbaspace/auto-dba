@@ -27,16 +27,17 @@ func TestAwaitExecNotifyReason(t *testing.T) {
 }
 
 func TestScheduledInFuture(t *testing.T) {
-	if scheduledInFuture("") {
-		t.Fatal("empty")
-	}
-	past := time.Now().Add(-time.Hour).UTC().Format(time.RFC3339)
-	if scheduledInFuture(past) {
-		t.Fatal("past")
-	}
-	future := time.Now().Add(2 * time.Hour).UTC().Format(time.RFC3339)
-	if !scheduledInFuture(future) {
-		t.Fatal("future")
+	for _, tc := range []struct {
+		when, want string
+	}{
+		{"", "审批已通过，等待执行"},
+		{time.Now().Add(-time.Hour).Format(time.RFC3339), "审批已通过，等待执行"},
+		{time.Now().Add(2 * time.Hour).Format(time.RFC3339), "已预约，到期后请关注或手动执行"},
+		{"invalid", "预约时间无效，已跳过自动执行，请核对工单"},
+	} {
+		if got := AwaitExecNotifyReason(&store.Issue{IssueType: store.IssueTypeDML, ScheduledAt: tc.when}); got != tc.want {
+			t.Errorf("scheduled_at=%q got %q want %q", tc.when, got, tc.want)
+		}
 	}
 }
 

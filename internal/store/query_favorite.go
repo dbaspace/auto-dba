@@ -1,15 +1,12 @@
 package store
 
 import (
-	"database/sql"
-	"fmt"
+	"context"
 	"strings"
-	"time"
-
-	"github.com/google/uuid"
 )
 
 type QueryFavorite struct {
+	Version    string `json:"version,omitempty"`
 	ID         string `json:"id"`
 	TenantID   string `json:"tenant_id,omitempty"`
 	UserID     string `json:"user_id"`
@@ -49,17 +46,20 @@ func (d *DB) ensureQueryFavoritesTable() error {
 	return err
 }
 
-func (d *DB) ListQueryFavorites(username, tenantID string, limit int) ([]QueryFavorite, error) {
-	username = strings.TrimSpace(username)
-	tenantID = strings.TrimSpace(tenantID)
-	if username == "" || tenantID == "" {
+// 旧客户端和 PAT 仍使用原有返回格式和条数上限，也要排除同名重建的账号。
+func (d *DB) ListQueryFavorites(ctx context.Context, owner FavoriteOwner, limit int) ([]QueryFavorite, error) {
+	if owner.Username == "" || owner.TenantID == "" || owner.UserID == "" {
 		return []QueryFavorite{}, nil
 	}
 	if limit <= 0 || limit > 200 {
 		limit = 100
 	}
-	rows, err := d.Query(`SELECT id, COALESCE(tenant_id,''), user_id, username, name, database_id, db_name, COALESCE(env,''), sql_text, created_at, updated_at
-		FROM tbl_query_favorites WHERE username=? AND tenant_id=? ORDER BY updated_at DESC LIMIT ?`, username, tenantID, limit)
+	rows, err := d.QueryContext(ctx, `SELECT f.id, f.tenant_id, f.user_id, f.username, f.name, f.database_id, f.db_name,
+		COALESCE(f.env,''), f.sql_text, f.created_at, f.updated_at
+		FROM tbl_query_favorites f JOIN tbl_users u ON u.id=? AND u.username=?
+		WHERE f.tenant_id=? AND (f.user_id=u.id OR
+			(f.user_id='' AND f.username=u.username AND (f.created_at='' OR f.created_at>=u.created_at)))
+		ORDER BY f.updated_at DESC, f.id DESC LIMIT ?`, owner.UserID, owner.Username, owner.TenantID, limit)
 	if err != nil {
 		return nil, err
 	}
@@ -76,65 +76,6 @@ func (d *DB) ListQueryFavorites(username, tenantID string, limit int) ([]QueryFa
 		out = []QueryFavorite{}
 	}
 	return out, rows.Err()
-}
-
-func (d *DB) CreateQueryFavorite(it *QueryFavorite) error {
-	if it == nil {
-		return fmt.Errorf("nil favorite")
-	}
-	if strings.TrimSpace(it.ID) == "" {
-		it.ID = uuid.NewString()
-	}
-	now := time.Now().UTC().Format(time.RFC3339)
-	if it.CreatedAt == "" {
-		it.CreatedAt = now
-	}
-	it.UpdatedAt = now
-	it.TenantID = strings.TrimSpace(it.TenantID)
-	if err := d.fillFavoriteEnv(it); err != nil {
-		return err
-	}
-	_, err := d.Exec(`INSERT INTO tbl_query_favorites(id, tenant_id, user_id, username, name, database_id, db_name, env, sql_text, created_at, updated_at)
-		VALUES(?,?,?,?,?,?,?,?,?,?,?)`,
-		it.ID, it.TenantID, it.UserID, it.Username, it.Name, it.DatabaseID, it.DBName, it.Env, it.SQL, it.CreatedAt, it.UpdatedAt)
-	return err
-}
-
-func (d *DB) UpdateQueryFavorite(it *QueryFavorite) error {
-	if it == nil || strings.TrimSpace(it.ID) == "" || strings.TrimSpace(it.Username) == "" || strings.TrimSpace(it.TenantID) == "" {
-		return sql.ErrNoRows
-	}
-	it.TenantID = strings.TrimSpace(it.TenantID)
-	it.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
-	if err := d.fillFavoriteEnv(it); err != nil {
-		return err
-	}
-	res, err := d.Exec(`UPDATE tbl_query_favorites SET name=?, database_id=?, db_name=?, env=?, sql_text=?, tenant_id=?, updated_at=? WHERE id=? AND username=? AND tenant_id=?`,
-		it.Name, it.DatabaseID, it.DBName, it.Env, it.SQL, it.TenantID, it.UpdatedAt, strings.TrimSpace(it.ID), strings.TrimSpace(it.Username), it.TenantID)
-	if err != nil {
-		return err
-	}
-	n, _ := res.RowsAffected()
-	if n == 0 {
-		return sql.ErrNoRows
-	}
-	return nil
-}
-
-func (d *DB) DeleteQueryFavorite(id, username, tenantID string) error {
-	tenantID = strings.TrimSpace(tenantID)
-	if tenantID == "" {
-		return sql.ErrNoRows
-	}
-	res, err := d.Exec(`DELETE FROM tbl_query_favorites WHERE id=? AND username=? AND tenant_id=?`, strings.TrimSpace(id), strings.TrimSpace(username), tenantID)
-	if err != nil {
-		return err
-	}
-	n, _ := res.RowsAffected()
-	if n == 0 {
-		return sql.ErrNoRows
-	}
-	return nil
 }
 
 func (d *DB) ListMyQueryAudits(username, tenantID string, pageSize int) ([]QueryAudit, error) {
@@ -167,36 +108,6 @@ func (d *DB) ListMyQueryAudits(username, tenantID string, pageSize int) ([]Query
 		out = append(out, it)
 	}
 	return out, rows.Err()
-}
-
-// fillFavoriteEnv 收藏未带环境时，从已登记库的 idc 标签或实例 idc 补上。已有环境则不改。
-func (d *DB) fillFavoriteEnv(it *QueryFavorite) error {
-	if it == nil || strings.TrimSpace(it.Env) != "" {
-		return nil
-	}
-	id := strings.TrimSpace(it.DatabaseID)
-	if id == "" {
-		return nil
-	}
-	db, err := d.GetDatabase(id)
-	if err != nil || db == nil {
-		return err
-	}
-	if strings.TrimSpace(it.DBName) == "" {
-		it.DBName = db.DBName
-	}
-	env := catalogTag(db.Tags, "idc")
-	if env == "" && strings.TrimSpace(db.InstanceID) != "" {
-		inst, ierr := d.GetInstance(db.InstanceID)
-		if ierr != nil {
-			return ierr
-		}
-		if inst != nil {
-			env = strings.TrimSpace(inst.IDC)
-		}
-	}
-	it.Env = env
-	return nil
 }
 
 // BackfillQueryFavoriteDatabaseIDs 给旧收藏补上唯一匹配的已登记库 id。同名多条且环境对不上时跳过。

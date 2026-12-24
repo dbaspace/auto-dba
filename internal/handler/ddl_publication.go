@@ -90,12 +90,44 @@ func (h *TicketHandler) productionDDL(it *store.Issue) (bool, error) {
 	}
 	return group == ticketenv.CodeProd, nil
 }
+
+// 只列出本次选择的域名或实例标识，不暴露其他租户的登记信息。
+func missingPublicationTargets(it *store.Issue, ids []string, prefix string) error {
+	target := "目标库「" + it.DBName + "」"
+	if prefix != "" {
+		target = "前缀为「" + prefix + "」的数字分库"
+	}
+	var extra struct {
+		Sources []ddlCheckSource `json:"data_sources"`
+	}
+	_ = json.Unmarshal([]byte(it.NeedRollback), &extra)
+	domains := map[string][]string{}
+	for _, src := range extra.Sources {
+		id, domain := strings.TrimSpace(src.InstanceID), strings.TrimSpace(src.Domain)
+		if domain != "" && !slices.Contains(domains[id], domain) {
+			domains[id] = append(domains[id], domain)
+		}
+	}
+	var sources []string
+	for _, id := range ids {
+		if len(domains[id]) > 0 {
+			sources = append(sources, domains[id]...)
+		} else if id == it.InstanceID && strings.TrimSpace(it.Domain) != "" {
+			sources = append(sources, strings.TrimSpace(it.Domain))
+		} else {
+			sources = append(sources, "实例 "+id)
+		}
+	}
+	return fmt.Errorf("暂时无法关联测试工单。以下数据源在当前租户下未找到已登记的%s。\n%s\n请核对库登记和所属租户，或取消勾选不参与本次发布的数据源。", target, strings.Join(sources, "\n"))
+}
+
 func (h *TicketHandler) publicationTargets(it *store.Issue) ([]store.Database, string, error) {
 	dbs, err := h.Store.ReleaseDatabases(it.TenantID)
 	if err != nil {
 		return nil, "", err
 	}
 	var targets []store.Database
+	var missing []string
 	prefix := ddlShardDBPrefix(it.NeedRollback)
 	engine := ""
 	primary := false
@@ -118,8 +150,11 @@ func (h *TicketHandler) publicationTargets(it *store.Issue) ([]store.Database, s
 			}
 		}
 		if len(targets) == before {
-			return nil, "", errors.New("请先在当前租户登记所有目标库")
+			missing = append(missing, id)
 		}
+	}
+	if len(missing) > 0 {
+		return nil, "", missingPublicationTargets(it, missing, prefix)
 	}
 	if !primary {
 		return nil, "", errors.New("请选择已登记的生产库")

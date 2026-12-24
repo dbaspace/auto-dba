@@ -96,6 +96,13 @@ type Result = {
   message: string
 }
 
+// 完成扫描后接口会返回 excluded（可能为 null）。此前的校验提示适用于全部分类和筛选条件。
+export function scanWarning(result?: Result) {
+  if (!result?.message || result.valid || result.excluded !== undefined || result.items?.length) return null
+  return <Alert type="warning" showIcon message={result.message}
+    style={{ textAlign: 'left', whiteSpace: 'pre-line', overflowWrap: 'anywhere' }} />
+}
+
 export function historyRows(items: Candidate[], excluded: Candidate[], query: string, author = 'all') {
   const names = [...new Set([...items, ...excluded].map((t) => t.user).filter(Boolean))].sort()
   const authors = [
@@ -196,6 +203,7 @@ export function useDdlMatch(
   }, [key, ready])
   const items = result?.scope === serviceScope ? result.items || [] : []
   const pending = !ready || result?.key !== key
+  const warning = pending ? null : scanWarning(result)
   const selected = items.filter((t) => ids.includes(t.id))
   const summaryOnly = selected.some((t) => t.summary_only)
   const text = publicationSQL(items, ids)
@@ -209,6 +217,7 @@ export function useDdlMatch(
   const available = tab === 'available'
   const filtered = available ? visible : tab === 'blocked' ? unavailable : released
   function emptyMessage() {
+    if (warning) return warning
     if (author !== 'all') return '当前提交人筛选下无匹配工单，可切换为全部提交人'
     if (query) {
       if (visible.length || unavailable.length || released.length) return '当前分类无搜索结果，请查看其他分类'
@@ -259,7 +268,7 @@ export function useDdlMatch(
       ) : result?.valid ? (
         <Alert type="success" message={result.confirmation ? '关联校验通过，提交时需确认差异' : '关联校验通过'} />
       ) : (
-        <Alert type="warning" message={result?.message} />
+        warning || <Alert type="warning" message={result?.message} />
       )}
       <Modal
         title="关联测试工单"
@@ -329,7 +338,7 @@ export function useDdlMatch(
           )}
           {!pending && result?.analysis && <div>已选工单合计 · <MatchSummary a={result.analysis} /></div>}
         </Space>
-        {!pending && ids.length > 0 && !result?.valid && result?.message && (
+        {!pending && !warning && ids.length > 0 && !result?.valid && result?.message && (
           <Alert type="warning" message={result.message} />
         )}
         <Table<Candidate>

@@ -1,3 +1,5 @@
+import { formatTicketTime } from './ticketTime'
+
 export type DdlExecTab = 'all' | 'ok' | 'fail'
 
 export interface DdlExecGroup {
@@ -36,15 +38,6 @@ export interface DdlExecStats {
 }
 
 export const NO_DETAIL_ERROR = '执行失败但未记录错误详情，请联系管理员查看后端日志'
-
-function fmtTimeMs(v: any): string {
-  if (!v) return '-'
-  const d = new Date(v)
-  if (Number.isNaN(d.getTime())) return String(v)
-  const p = (n: number) => String(n).padStart(2, '0')
-  const ms = String(d.getMilliseconds()).padStart(3, '0')
-  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}.${ms}`
-}
 
 function costMs(start: string, end: string): string {
   if (!start || !end) return '-'
@@ -199,8 +192,8 @@ export function buildDdlExecGroups(
         sql: r.sql || '-',
         status: String(r.status || '').toLowerCase(),
         error: r.error_message ? String(r.error_message) : '-',
-        start: fmtTimeMs(start),
-        end: fmtTimeMs(end),
+        start: formatTicketTime(start, true),
+        end: formatTicketTime(end, true),
         cost: costMs(start, end),
         affected: r.affected_row ?? 0,
       }

@@ -30,7 +30,7 @@ func TestSrTwoVoterInput(t *testing.T) {
 func TestSrTwoVoterRetryRequiresApproval(t *testing.T) {
 	h := &TicketHandler{Store: &store.DB{}}
 	it := &store.Issue{IssueType: store.IssueTypeSrCluster, Status: store.StatusFailed, SQLContent: `{"action":"remove_node","two_voter_approval":{}}`}
-	if err := h.beginAsyncAutoExec(it); err == nil {
+	if err := h.beginAsyncAutoExec(t.Context(), it); err == nil {
 		t.Fatal("failed special ticket retried directly")
 	}
 }

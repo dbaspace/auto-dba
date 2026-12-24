@@ -1,9 +1,10 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react'
 import { useLocation, useNavigate } from 'react-router-dom'
-import { Alert, Button, DatePicker, Form, Input, Select, Space, Tooltip, message } from 'antd'
+import { Alert, Button, Form, Input, Select, Space, Tooltip, message } from 'antd'
 import CheckResultFilterBar from '../../components/CheckResultFilterBar'
 import ResponsiveTable from '../../components/ResponsiveTable'
-import dayjs, { Dayjs } from 'dayjs'
+import TicketScheduleField from './TicketScheduleField'
+import { ticketSchedule } from './ticketTime'
 import api from '../../api/request'
 import { formatSqlContent } from '../../utils/formatSql'
 import { filterPermissions, permissionOptions } from '../../utils/dbPermissions'
@@ -283,6 +284,11 @@ export default function CreateDb() {
       message.warning('请完善表单必填项后再提交')
       return
     }
+    const schedule = ticketSchedule(form.scheduled_at)
+    if (schedule.error) {
+      message.warning(schedule.error)
+      return
+    }
     const sql = String(form.sql_content || '').trim()
     if (!sql) {
       message.error('请填写 SQL')
@@ -311,7 +317,7 @@ export default function CreateDb() {
         permissions: form.permissions,
         assigned_to: form.assigned_to,
         description: form.description,
-        scheduled_at: form.scheduled_at || '',
+        scheduled_at: schedule.payload,
         sql_content: sql,
       })
       const no = data.ticket_no || data.data?.ticket_no || ''
@@ -378,8 +384,6 @@ export default function CreateDb() {
   useEffect(() => {
     antdForm.setFieldsValue(form)
   }, [form, antdForm])
-
-  const scheduledValue: Dayjs | null = form.scheduled_at ? dayjs(form.scheduled_at) : null
 
   return (
     <div className="order-page">
@@ -519,16 +523,10 @@ export default function CreateDb() {
                 onChange={(e) => patchForm({ description: e.target.value })}
               />
             </Form.Item>
-            <Form.Item label="定时执行">
-              <DatePicker
-                showTime
-                format="YYYY-MM-DD HH:mm"
-                style={{ width: '100%' }}
-                placeholder="年/月/日 --:--"
-                value={scheduledValue}
-                onChange={(v) => patchForm({ scheduled_at: v ? v.format('YYYY-MM-DD HH:mm:ss') : '' })}
-              />
-            </Form.Item>
+            <TicketScheduleField
+              value={form.scheduled_at}
+              onChange={(scheduled_at) => patchForm({ scheduled_at })}
+            />
             <p className="hint">提交后超过 8 小时未审核完成，系统将自动取消。</p>
             <Form.Item className="aside-actions">
               <Space wrap>

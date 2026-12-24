@@ -477,7 +477,10 @@ func AwaitExecNotifyReason(issue *store.Issue) string {
 	if issue == nil {
 		return "审批已通过，等待执行"
 	}
-	if scheduledInFuture(issue.ScheduledAt) {
+	switch store.IssueScheduleAt(issue.ScheduledAt, time.Now()) {
+	case store.ScheduleInvalid:
+		return "预约时间无效，已跳过自动执行，请核对工单"
+	case store.ScheduleFuture:
 		return "已预约，到期后请关注或手动执行"
 	}
 	switch strings.ToLower(strings.TrimSpace(issue.IssueType)) {
@@ -488,29 +491,6 @@ func AwaitExecNotifyReason(issue *store.Issue) string {
 	default:
 		return "审批已通过，等待执行"
 	}
-}
-
-func scheduledInFuture(raw string) bool {
-	raw = strings.TrimSpace(raw)
-	if raw == "" {
-		return false
-	}
-	now := time.Now()
-	layouts := []string{
-		time.RFC3339,
-		time.RFC3339Nano,
-		"2006-01-02 15:04:05",
-		"2006-01-02T15:04:05",
-	}
-	for _, layout := range layouts {
-		if t, err := time.ParseInLocation(layout, raw, time.Local); err == nil {
-			return t.After(now)
-		}
-		if t, err := time.Parse(layout, raw); err == nil {
-			return t.After(now)
-		}
-	}
-	return false
 }
 
 func loadSMTP(db *store.DB, encKey, ticketNo, tag string) (*store.SMTPConfig, mail.Config, bool) {

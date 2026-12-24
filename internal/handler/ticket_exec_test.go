@@ -14,26 +14,30 @@ import (
 )
 
 func TestScheduledInFuture(t *testing.T) {
-	if scheduledInFuture("") || scheduledInFuture("   ") {
-		t.Fatal("empty should not be future")
-	}
-	past := time.Now().Add(-time.Hour).Format(time.RFC3339)
-	if scheduledInFuture(past) {
-		t.Fatal("past should not block auto exec")
-	}
-	future := time.Now().Add(2 * time.Hour).Format(time.RFC3339)
-	if !scheduledInFuture(future) {
-		t.Fatal("future scheduled_at should delay auto exec")
+	now := time.Date(2026, 12, 23, 14, 0, 0, 0, time.UTC)
+	for _, tc := range []struct {
+		when string
+		due  bool
+	}{
+		{"", true}, {"   ", true},
+		{now.Add(-time.Hour).Format(time.RFC3339), true},
+		{now.Add(2 * time.Hour).Format(time.RFC3339), false},
+		{"invalid", false},
+	} {
+		it := store.Issue{Status: store.StatusApproved, ScheduledAt: tc.when}
+		if it.AutomaticExecutionDue(now) != tc.due {
+			t.Errorf("scheduled_at=%q want due=%v", tc.when, tc.due)
+		}
 	}
 }
 
 func TestBeginAsyncAutoExecNilGuard(t *testing.T) {
 	var h *TicketHandler
-	if err := h.beginAsyncAutoExec(nil); err == nil {
+	if err := h.beginAsyncAutoExec(t.Context(), nil); err == nil {
 		t.Fatal("nil handler should error")
 	}
 	h = &TicketHandler{}
-	if err := h.beginAsyncAutoExec(nil); err == nil {
+	if err := h.beginAsyncAutoExec(t.Context(), nil); err == nil {
 		t.Fatal("nil issue should error")
 	}
 }
@@ -65,7 +69,7 @@ func TestBeginAsyncAutoExecReturnsImmediately(t *testing.T) {
 	t.Cleanup(func() { _, _ = db.Exec(`DELETE FROM tbl_issues WHERE id=?`, it.ID) })
 
 	start := time.Now()
-	if err := h.beginAsyncAutoExec(it); err != nil {
+	if err := h.beginAsyncAutoExec(t.Context(), it); err != nil {
 		t.Fatal(err)
 	}
 	if time.Since(start) > 500*time.Millisecond {

@@ -4,7 +4,6 @@ import {
   Alert,
   Button,
   Checkbox,
-  DatePicker,
   Form,
   Input,
   Select,
@@ -15,7 +14,8 @@ import type { InputRef } from 'antd/es/input'
 import CheckResultFilterBar from '../../components/CheckResultFilterBar'
 import ResponsiveTable from '../../components/ResponsiveTable'
 import type { ColumnsType } from 'antd/es/table'
-import dayjs, { Dayjs } from 'dayjs'
+import TicketScheduleField from './TicketScheduleField'
+import { ticketSchedule } from './ticketTime'
 import api from '../../api/request'
 import { dbLabel } from '../../utils/db'
 import { domainMatchesKeyword, keywordIncludes } from '../../utils/keywordMatch'
@@ -727,6 +727,11 @@ export default function DmlOrder() {
       return
     }
     const f = formRef.current
+    const schedule = ticketSchedule(f.scheduled_at)
+    if (schedule.error) {
+      message.warning(schedule.error)
+      return
+    }
     const sql = String(f.sql_content || '').trim()
     if (!sql) {
       message.error('请填写 SQL')
@@ -754,7 +759,7 @@ export default function DmlOrder() {
         description: f.description,
         assigned_to: flowStages.length ? stageAssignees[0] || '' : f.assigned_to,
         approval_assignees: flowStages.length ? stageAssignees : undefined,
-        scheduled_at: f.scheduled_at || '',
+        scheduled_at: schedule.payload,
         need_rollback: JSON.stringify({
           env: f.env,
           instance_type: f.instance_type,
@@ -1091,18 +1096,11 @@ export default function DmlOrder() {
               />
             </Form.Item>
 
-            <Form.Item label="定时执行">
-              <DatePicker
-                showTime={{ format: 'HH:mm' }}
-                format="YYYY-MM-DD HH:mm"
-                placeholder="年/月/日 --:--"
-                style={{ width: '100%' }}
-                value={form.scheduled_at ? dayjs(form.scheduled_at) : null}
-                onChange={(d: Dayjs | null) =>
-                  patchForm({ scheduled_at: d ? d.format('YYYY-MM-DD HH:mm:ss') : '' })
-                }
-              />
-            </Form.Item>
+            <TicketScheduleField
+              hideEmptyHint
+              value={form.scheduled_at}
+              onChange={(scheduled_at) => patchForm({ scheduled_at })}
+            />
             </div>
 
             <div className="ticket-form-actions">

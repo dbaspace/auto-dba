@@ -334,6 +334,9 @@ func (h *CreateDBHandler) Submit(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"message": err.Error()})
 		return
 	}
+	if !validateTicketSchedule(c, &req.ScheduledAt) {
+		return
+	}
 	ids := uniqueIDs(req.InstanceIDs, req.InstanceID)
 	for _, ds := range req.DataSources {
 		ids = uniqueIDs(ids, ds.InstanceID)

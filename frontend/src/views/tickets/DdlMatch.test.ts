@@ -1,7 +1,7 @@
 import React from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { afterAll, describe, expect, it, vi } from 'vitest'
-import { historyRows, PublicationReport, type Analysis } from './DdlMatch'
+import { historyRows, PublicationReport, scanWarning, type Analysis } from './DdlMatch'
 import { publicationSQL } from './ddlRelease'
 
 vi.mock('../../api/request', () => ({ default: {} }))
@@ -9,6 +9,18 @@ vi.mock('../../api/request', () => ({ default: {} }))
 describe('生产 DDL 关联历史测试工单', () => {
   vi.stubGlobal('React', React)
   afterAll(() => vi.unstubAllGlobals())
+
+  it('未完成目标校验时原样显示所有缺库域名，不增加操作入口', () => {
+    const message = '未登记目标库「db_financial_split」\npg-a.example\npg-b.example'
+    const result = { valid: false, items: null, message }
+    const html = renderToStaticMarkup(scanWarning(result))
+    expect(html).toContain(message)
+    expect(html).not.toContain('<button')
+    expect(html).not.toContain('<a ')
+    expect(scanWarning({ ...result, excluded: [] })).toBeNull()
+    expect(scanWarning({ ...result, excluded: null })).toBeNull()
+    expect(scanWarning({ ...result, valid: true })).toBeNull()
+  })
 
   const table = {
     id: 'a', no: 'T111111111111', user: 'owner', mine: true, at: '2026-12-09',

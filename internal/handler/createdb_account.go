@@ -2,7 +2,9 @@ package handler
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"log"
 	"strings"
 	"time"
 
@@ -498,11 +500,13 @@ func (h *TicketHandler) maybeFinishApprovedCreateDB(ctx context.Context, it *sto
 	if it == nil || it.IssueType != store.IssueTypeCreateDB || it.Status != store.StatusApproved {
 		return it
 	}
-	if scheduledInFuture(it.ScheduledAt) {
+	if !it.AutomaticExecutionDue(time.Now()) {
 		return it
 	}
 	// 历史卡在「已通过」的建库单：后台异步补执行，避免详情页同步跑被 HTTP 超时掐断
-	_ = h.beginAsyncAutoExec(it)
+	if err := h.beginAsyncAutoExec(ctx, it); err != nil && !errors.Is(err, store.ErrScheduleChanged) {
+		log.Printf("createdb auto execution id=%s: %v", it.ID, err)
+	}
 	if latest, err := h.Store.GetIssue(it.ID); err == nil && latest != nil {
 		it = latest
 	}

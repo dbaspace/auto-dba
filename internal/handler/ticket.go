@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"math"
 	"net/http"
 	"regexp"
 	"strconv"
@@ -869,6 +870,9 @@ func (h *TicketHandler) Submit(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"message": err.Error()})
 		return
 	}
+	if !validateTicketSchedule(c, &req.ScheduledAt) {
+		return
+	}
 	username := middleware.Username(c)
 	if err := h.Store.CheckTicketSubmitAllowed(username); err != nil {
 		c.JSON(http.StatusForbidden, gin.H{"message": err.Error()})
@@ -1345,136 +1349,84 @@ func ticketListPage(c *gin.Context) (page, size int) {
 	if size > 100 {
 		size = 100
 	}
+	if page-1 > math.MaxInt/size {
+		page = 1
+	}
 	return page, size
 }
 
-func (h *TicketHandler) listMemberTickets(c *gin.Context, tid, user string, viewAll bool) {
+func ticketListPaged(c *gin.Context, global bool) bool {
+	// 旧审计客户端未传分页参数时仍接收完整 data，成员客户端沿用默认分页。
+	_, page := c.GetQuery("page")
+	_, size := c.GetQuery("page_size")
+	return page || size || !global || !(middleware.IsImpersonating(c) || middleware.ResourceOperator(c))
+}
+
+func (h *TicketHandler) List(c *gin.Context) {
+	user := strings.TrimSpace(middleware.Username(c))
+	if user == "" || strings.TrimSpace(middleware.UserID(c)) == "" {
+		c.JSON(http.StatusUnauthorized, gin.H{"message": "缺少工单查看人身份"})
+		return
+	}
+	global := h.canViewPlatformWorkbench(c)
+	tid := middleware.TenantID(c)
+	if !global && tid == "" {
+		c.JSON(http.StatusBadRequest, gin.H{"message": "请先选择租户"})
+		return
+	}
 	page, size := ticketListPage(c)
-	list, total, err := h.Store.ListMemberIssueSummaries(tid, c.Query("type"), c.Query("status"), c.Query("q"), user, viewAll, size, (page-1)*size)
+	paged := ticketListPaged(c, global)
+	if !paged {
+		page, size = 1, 0
+	}
+	ctx := c.Request.Context()
+	typ, status, q := c.Query("type"), c.Query("status"), c.Query("q")
+	var list []store.Issue
+	var total int
+	var err error
+	if global {
+		list, total, err = h.Store.ListPlatformIssueSummaries(ctx, typ, status, q, user, size, (page-1)*size)
+	} else {
+		list, total, err = h.Store.ListMemberIssueSummariesContext(ctx, tid, typ, status, q, user, middleware.IsPrivileged(middleware.Role(c)), size, (page-1)*size)
+	}
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"message": err.Error()})
 		return
 	}
-	if list == nil {
-		list = []store.Issue{}
+	if len(list) != 0 {
+		h.fillTicketListFields(ctx, list, global)
 	}
-	names := tenantNameMap(h.Store)
-	for i := range list {
-		if n := names[list[i].TenantID]; n != "" {
-			list[i].TenantName = n
-		}
-		list[i].SQLContent = ""
+	if !paged {
+		c.JSON(http.StatusOK, gin.H{"data": list})
+		return
 	}
 	c.JSON(http.StatusOK, gin.H{
 		"data": list, "total": total, "page": page, "page_size": size, "paged": true,
 	})
 }
 
-func (h *TicketHandler) List(c *gin.Context) {
-	role := middleware.Role(c)
-	user := middleware.Username(c)
-	auditing := platformAdminAuditing(h.Store, c)
-	tid := effectiveListTenantID(h.Store, c)
-	if !auditing {
-		h.listMemberTickets(c, tid, user, middleware.IsPrivileged(role))
-		return
-	}
-	list, err := h.Store.ListIssueSummariesInTenant(tid, c.Query("type"), c.Query("status"), c.Query("q"), user, middleware.IsPrivileged(role))
-	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"message": err.Error()})
-		return
-	}
-	if list == nil {
-		list = []store.Issue{}
-	}
-	// 跨租可见：
-	// 1) 平台资源申请：平台管理员/白名单看全平台该类；其它人看 assigned_to=自己
-	// 2) 其它类型：授权库工单指派给资源方成员时，审批人在本租也能看到 assigned_to=自己的异租单
-	typeQ := c.Query("type")
-	seen := map[string]struct{}{}
-	for _, it := range list {
-		seen[it.ID] = struct{}{}
-	}
-	mergeExtra := func(extra []store.Issue) {
-		for _, it := range extra {
-			if tid != "" && strings.TrimSpace(it.TenantID) == tid {
-				continue
-			}
-			if _, ok := seen[it.ID]; ok {
-				continue
-			}
-			seen[it.ID] = struct{}{}
-			list = append(list, it)
-		}
-	}
-	if typeQ == "" || typeQ == store.IssueTypeResourceApply {
-		if h.isPlatformResourceApplyReviewer(c) {
-			if extra, e2 := h.Store.ListResourceApplySummariesAcrossTenants(c.Query("status"), c.Query("q")); e2 == nil {
-				mergeExtra(extra)
-			}
-		} else if user != "" {
-			if extra, e2 := h.Store.ListIssueSummariesAssignedToAcrossTenants(user, store.IssueTypeResourceApply, c.Query("status"), c.Query("q")); e2 == nil {
-				mergeExtra(extra)
-			}
-		}
-	}
-	if user != "" && typeQ != store.IssueTypeResourceApply {
-		if extra, e2 := h.Store.ListIssueSummariesAssignedToAcrossTenants(user, typeQ, c.Query("status"), c.Query("q")); e2 == nil {
-			mergeExtra(extra)
-		}
-	}
-	if user != "" && (typeQ == "" || typeQ == store.IssueTypeDQL) {
-		st := strings.TrimSpace(c.Query("status"))
-		if st == "" || st == store.StatusPending {
-			if extra, e2 := h.Store.ListIssueSummariesInTenant("", store.IssueTypeDQL, store.StatusPending, c.Query("q"), "", true); e2 == nil {
-				dba, sec, nerr := h.Store.ActiveDQLApproverNames()
-				if nerr != nil {
-					dba, sec = nil, nil
-				}
-				kept := make([]store.Issue, 0, len(extra))
-				for i := range extra {
-					if store.UserCanReviewDQLWith(&extra[i], user, dba, sec) {
-						kept = append(kept, extra[i])
-					}
-				}
-				mergeExtra(kept)
-			}
-		}
-	}
-	if (typeQ == "" || typeQ == store.IssueTypeDCL) && h.canReviewDCLAcrossTenants(c) {
-		if extra, e2 := h.Store.ListIssueSummariesInTenant("", store.IssueTypeDCL, c.Query("status"), c.Query("q"), "", true); e2 == nil {
-			for _, it := range extra {
-				if _, ok := seen[it.ID]; ok {
-					continue
-				}
-				seen[it.ID] = struct{}{}
-				list = append(list, it)
-			}
-		}
-	}
-	names := tenantNameMap(h.Store)
+func (h *TicketHandler) fillTicketListFields(ctx context.Context, list []store.Issue, global bool) {
+	names := tenantNameMapContext(ctx, h.Store)
 	var prefixIDs []string
 	for i := range list {
-		if n := names[list[i].TenantID]; n != "" {
-			list[i].TenantName = n
-		}
-		list[i].SQLContent = ""
-		if list[i].Env == "" || list[i].DBType == "" {
-			prefixIDs = append(prefixIDs, list[i].ID)
-		}
-	}
-	if len(prefixIDs) > 0 {
-		prefixes, perr := h.Store.ListIssueSQLPrefixes(prefixIDs)
-		if perr != nil {
-			log.Printf("ticket list sql prefix: %v", perr)
-		} else {
-			for i := range list {
-				applyIssueListPrefix(&list[i], prefixes[list[i].ID])
-				list[i].SQLContent = ""
-			}
+		it := &list[i]
+		it.TenantName = names[it.TenantID]
+		it.SQLContent = ""
+		if global && (it.Env == "" || it.DBType == "") {
+			prefixIDs = append(prefixIDs, it.ID)
 		}
 	}
-	c.JSON(http.StatusOK, gin.H{"data": list})
+	if len(prefixIDs) == 0 {
+		return
+	}
+	prefixes, err := h.Store.ListIssueSQLPrefixesContext(ctx, prefixIDs)
+	if err != nil {
+		log.Printf("ticket list sql prefix: %v", err)
+		return
+	}
+	for i := range list {
+		applyIssueListPrefix(&list[i], prefixes[list[i].ID])
+	}
 }
 
 func (h *TicketHandler) GetDetail(c *gin.Context) {
@@ -1647,7 +1599,16 @@ func (h *TicketHandler) Approve(c *gin.Context) {
 			return
 		}
 	}
-	if err := h.Store.UpdateIssueStatus(it.ID, store.StatusApproved, ""); err != nil {
+	if ticketexec.ShouldAutoRun(it.IssueType) && strings.TrimSpace(it.ScheduledAt) != "" {
+		err = h.Store.ApproveScheduledIssue(c.Request.Context(), it.ID, it.ScheduledAt)
+	} else {
+		err = h.Store.UpdateIssueStatus(it.ID, store.StatusApproved, "")
+	}
+	if errors.Is(err, store.ErrScheduleChanged) {
+		c.JSON(http.StatusConflict, gin.H{"message": err.Error()})
+		return
+	}
+	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"message": err.Error()})
 		return
 	}
@@ -1671,8 +1632,15 @@ func (h *TicketHandler) Approve(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, gin.H{"message": "工单已通过，但启动迁移任务失败: " + err.Error()})
 		return
 	}
-	if ticketexec.ShouldAutoRun(it.IssueType) && !scheduledInFuture(it.ScheduledAt) {
-		if err := h.beginAsyncAutoExec(it); err != nil {
+	if ticketexec.ShouldAutoRun(it.IssueType) && it.AutomaticExecutionDue(time.Now()) {
+		if err := h.beginAsyncAutoExec(c.Request.Context(), it); err != nil {
+			if errors.Is(err, store.ErrScheduleChanged) {
+				if latest, e := h.Store.GetIssue(it.ID); e == nil && latest != nil {
+					it = latest
+				}
+				c.JSON(http.StatusOK, gin.H{"data": it, "message": err.Error()})
+				return
+			}
 			NotifyIssueAwaitExecAsync(h.Store, h.Secret, it)
 			c.JSON(http.StatusOK, gin.H{"data": it, "message": "已通过，启动后台执行失败: " + err.Error()})
 			return
@@ -2068,7 +2036,11 @@ func (h *TicketHandler) Execute(c *gin.Context) {
 		c.JSON(http.StatusOK, gin.H{"ok": true, "message": "已标记执行"})
 		return
 	}
-	if err := h.beginAsyncAutoExec(it); err != nil {
+	if err := h.beginAsyncAutoExec(c.Request.Context(), it); err != nil {
+		if errors.Is(err, store.ErrScheduleChanged) {
+			c.JSON(http.StatusConflict, gin.H{"message": err.Error()})
+			return
+		}
 		c.JSON(http.StatusInternalServerError, gin.H{"message": err.Error(), "data": it})
 		return
 	}
@@ -2079,7 +2051,7 @@ func (h *TicketHandler) Execute(c *gin.Context) {
 }
 
 // beginAsyncAutoExec 将 DDL/DML/建库执行放到后台，避免 HTTP WriteTimeout 切断大 SQL。
-func (h *TicketHandler) beginAsyncAutoExec(it *store.Issue) error {
+func (h *TicketHandler) beginAsyncAutoExec(ctx context.Context, it *store.Issue) error {
 	if h == nil || h.Store == nil || it == nil {
 		return errors.New("工单无效")
 	}
@@ -2095,7 +2067,11 @@ func (h *TicketHandler) beginAsyncAutoExec(it *store.Issue) error {
 			return errors.New("高风险 FE 缩容失败后须重新审批，不能直接重试")
 		}
 	}
-	if err := h.Store.UpdateIssueStatus(it.ID, store.StatusRunning, ""); err != nil {
+	if it.Status == store.StatusApproved && strings.TrimSpace(it.ScheduledAt) != "" {
+		if err := h.Store.ClaimScheduledIssue(ctx, it.ID, it.ScheduledAt); err != nil {
+			return err
+		}
+	} else if err := h.Store.UpdateIssueStatus(it.ID, store.StatusRunning, ""); err != nil {
 		return err
 	}
 	it.Status = store.StatusRunning
@@ -3271,17 +3247,14 @@ func reviewGateResult(check sqlcheck.Result) *ticketexec.Result {
 	return res
 }
 
-func scheduledInFuture(raw string) bool {
-	raw = strings.TrimSpace(raw)
-	if raw == "" {
+func validateTicketSchedule(c *gin.Context, raw *string) bool {
+	value, err := store.NormalizeIssueSchedule(*raw)
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"message": err.Error()})
 		return false
 	}
-	for _, layout := range []string{time.RFC3339, time.RFC3339Nano, "2006-01-02 15:04:05", "2006-01-02T15:04:05"} {
-		if tm, err := time.ParseInLocation(layout, raw, time.Local); err == nil {
-			return tm.After(time.Now())
-		}
-	}
-	return false
+	*raw = value
+	return true
 }
 
 func (h *TicketHandler) Stats(c *gin.Context) {

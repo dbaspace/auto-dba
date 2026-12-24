@@ -136,6 +136,7 @@
 }
 .empty-main {
   flex: 1;
+  min-height: 0;
   display: flex;
   align-items: center;
   justify-content: center;
@@ -772,3 +773,78 @@
   background: rgba(0, 0, 0, 0.06);
 }
 .hit { color: #ef4444; }
+
+.favorite-status {
+  font-size: 12px;
+  line-height: 18px;
+  color: var(--app-text-secondary, #737986);
+  overflow-wrap: anywhere;
+}
+.favorite-placeholder {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  max-width: min(520px, 90%);
+  max-height: 100%;
+  overflow: auto;
+  gap: 6px;
+}
+.favorite-unavailable {
+  flex: 0 1 auto;
+  min-height: 0;
+  max-height: 33%;
+  overflow: auto;
+  overflow-wrap: anywhere;
+  font-size: 12px;
+  line-height: 18px;
+  color: var(--app-text-secondary, #737986);
+  border-bottom: 1px solid var(--app-border, #e5e7eb);
+}
+.favorite-placeholder .favorite-unavailable { max-height: 50vh; }
+.favorite-unavailable.favorite-unavailable-all { max-height: none; }
+.favorite-unavailable-item { padding: 6px 8px; }
+.favorite-unavailable-title {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 6px;
+  margin-bottom: 2px;
+  font-size: 13px;
+  color: var(--app-text, #1f2937);
+}
+.favorite-unavailable-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.favorite-unavailable-actions .ant-btn { padding-inline: 0; }
+.favorite-content-name {
+  font-weight: 500;
+  overflow-wrap: anywhere;
+  max-height: 15vh;
+  overflow-y: auto;
+}
+.favorite-content-sql.ant-input {
+  max-height: 46vh;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  line-height: 1.6;
+  resize: vertical;
+}
+.favorite-unavailable-tag {
+  flex: none;
+  padding: 0 4px;
+  border-radius: 3px;
+  font-size: 12px;
+  color: var(--app-text-secondary, #606775);
+  background: var(--app-sider-active-bg, #f1f3f5);
+}
+.favorite-item { position: absolute; inset-inline: 0; box-sizing: border-box; overflow: hidden; }
+.favorite-item .store-title > span, .favorite-item .store-sub {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.favorite-item .store-title button { flex-shrink: 0; }
+.favorite-item .store-sub, .favorite-item .store-sql { line-height: 17px; }

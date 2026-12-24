@@ -49,7 +49,11 @@ import axios from 'axios'
 import api from '../../api/request'
 import { useAppSelector } from '../../store'
 import { dbTags, matchesQueryTarget, refreshQueryCatalog, resolveDbEnv } from './queryTreeCache'
-import { queryFavoriteKey, queryHistoryKey, queryWorkspaceKey, readQueryWorkspace, writeQueryWorkspace } from './querySession'
+import FavoriteList, { FavoriteContentModal, FavoriteStatus } from './FavoriteList'
+import { favoriteItem, sameTarget, type FavItem } from './queryFavorites'
+import { currentFavoriteOwner, markFavoriteKnown } from './localFavorites'
+import { useQueryFavorites } from './useQueryFavorites'
+import { queryHistoryKey, queryWorkspaceKey, readQueryWorkspace, writeQueryWorkspace } from './querySession'
 import { sqlToExecute } from './sqlToExecute'
 import DbTypeIcon from '../../components/DbTypeIcon'
 import { QueryFontSize, useQueryFontSize } from './QueryFontSize'
@@ -104,6 +108,8 @@ interface TabItem {
   sql: string
   ts: number
   favId?: string
+  favVersion?: string
+  localFavorite?: { id: string; name: string }
   /** 未收藏时的页签自定义名；空则显示库名 */
   alias?: string
   /** 最近一次成功执行并写出结果的语句 */
@@ -116,16 +122,6 @@ interface TabItem {
   /** 结果区当前页，跟页签走 */
   resultPage?: number
   error: string
-}
-
-interface FavItem {
-  id: string
-  name: string
-  dbId: string
-  dbName: string
-  env?: string
-  sql: string
-  ts: number
 }
 
 interface HistItem {
@@ -368,6 +364,9 @@ function normalizeSavedTab(t: any): TabItem | null {
     sql: t.sql || '',
     ts: t.ts || Date.now(),
     favId: t.favId || '',
+    favVersion: t.favVersion || '',
+    localFavorite: !t.favId && typeof t.localFavorite?.id === 'string' && typeof t.localFavorite.name === 'string'
+      ? { id: t.localFavorite.id, name: t.localFavorite.name } : undefined,
     alias: t.alias || '',
     executedSql: t.executedSql || '',
     result: t.result && Array.isArray(t.result.columns) ? t.result : null,
@@ -453,7 +452,6 @@ function QueryWorkspace({ userId, tenantId }: { userId: string; tenantId: string
   const navigate = useNavigate()
   const location = useLocation()
   const fontSize = useQueryFontSize(userId)
-  const favStoreKey = queryFavoriteKey(userId, tenantId)
   const histStoreKey = queryHistoryKey(userId, tenantId)
   const pageActive = useAppSelector(s => s.tabs.tabs.find(t => t.key === s.tabs.activeKey)?.path.split('?')[0] === '/ops/query')
 
@@ -571,13 +569,38 @@ function QueryWorkspace({ userId, tenantId }: { userId: string; tenantId: string
     const tab = (location.state as { storeTab?: string } | null)?.storeTab
     return tab === 'hist' || tab === 'fav' ? tab : 'fav'
   })
-  const [favorites, setFavorites] = useState<FavItem[]>(() => loadJSON<FavItem[]>(favStoreKey, []))
+  const [favoriteBusy, setFavoriteBusy] = useState(false)
+  const writingFavorite = useRef(false)
+  const favorites = useQueryFavorites({
+    userId, tenantId, active: pageActive, allowed, catalogError, catalogLoading: treeLoading,
+    showStatus: storeTab === 'fav' || !visibleTabs.length,
+    showPage: storeTab === 'fav' && (visibleTabs.length > 0 || (treeLoading && !databases.length && tabs.length > 0)),
+    boundIds: [tabs.find(t => t.key === activeKey)?.favId, ...tabs.map(t => t.favId)].filter(Boolean),
+  })
+  const favoriteFor = (tab: TabItem) => {
+    const item = tab.favId ? favorites.byId.get(tab.favId) : undefined
+    return item && sameTarget(item, tab) ? item : undefined
+  }
+  // 兼容旧工作区的收藏绑定。已有基准版本的编辑器不会被后台刷新推进版本。
+  useEffect(() => {
+    if (favorites.state.loading || favorites.state.legacy) return
+    setTabs(list => {
+      let changed = false
+      const next = list.map(t => {
+        const item = !t.favVersion && favoriteFor(t)
+        if (!item?.version) return t
+        changed = true
+        return { ...t, favVersion: item.version }
+      })
+      return changed ? next : list
+    })
+  }, [favorites.byId, favorites.state.loading, favorites.state.legacy])
   const [history, setHistory] = useState<HistItem[]>(() => loadJSON<HistItem[]>(histStoreKey, []))
   const [favVisible, setFavVisible] = useState(false)
+  const favoriteFormTab = useRef<Pick<TabItem, 'key' | 'dbId' | 'localFavorite'>>()
   const [favMode, setFavMode] = useState<'create' | 'saveas'>('create')
   const [favName, setFavName] = useState('')
   const [favSql, setFavSql] = useState('')
-  const [favKeyword, setFavKeyword] = useState('')
   const [treeData, setTreeData] = useState<DataNode[]>([])
   const [manualKeys, setManualKeys] = useState<React.Key[]>([])
   const [searchKeys, setSearchKeys] = useState<React.Key[]>([])
@@ -961,11 +984,6 @@ function QueryWorkspace({ userId, tenantId }: { userId: string; tenantId: string
     })
   }
 
-  const filteredFavs = useMemo(() => {
-    const q = favKeyword.trim().toLowerCase()
-    return favorites.filter(f => allowed(f) && (!q || `${f.name} ${f.sql}`.toLowerCase().includes(q)))
-  }, [favKeyword, favorites, allowed])
-
   const activeResult = useMemo(() => {
     if (!current) return null
     const list = current.results?.length ? current.results : current.result ? [current.result] : []
@@ -1177,36 +1195,6 @@ function QueryWorkspace({ userId, tenantId }: { userId: string; tenantId: string
   }, [databases, instMap, histStoreKey])
 
   useEffect(() => {
-    if (!databases.length) return
-    // 合并服务端收藏 / 历史，保留本地数据，不破坏现有能力
-    ;(async () => {
-      try {
-        const { data: favRes } = await api.get('/query/favorites').catch(() => ({ data: { data: [] } }))
-        const remoteFavs: FavItem[] = (favRes?.data || []).map((f: any) => ({
-          id: f.id,
-          name: f.name || f.db_name || '未命名',
-          dbId: f.database_id || '',
-          dbName: f.db_name || '',
-          env: f.env || '',
-          sql: f.sql || '',
-          ts: Date.parse(f.updated_at || f.created_at) || Date.now(),
-        }))
-        if (remoteFavs.length) {
-          setFavorites((local) => {
-            const map = new Map<string, FavItem>()
-            for (const f of [...remoteFavs, ...local]) map.set(f.id, f)
-            const next = Array.from(map.values()).sort((a, b) => b.ts - a.ts)
-            saveJSON(favStoreKey, next)
-            return next
-          })
-        }
-      } catch {
-        /* ignore */
-      }
-    })()
-  }, [databases, favStoreKey])
-
-  useEffect(() => {
     if (storeTab === 'hist' && databases.length) void mergeRemoteHistory()
   }, [storeTab, mergeRemoteHistory])
 
@@ -1263,6 +1251,8 @@ function QueryWorkspace({ userId, tenantId }: { userId: string; tenantId: string
             sql: t.sql,
             ts: t.ts,
             favId: t.favId || '',
+            favVersion: t.favVersion || '',
+            localFavorite: t.localFavorite,
             alias: t.alias || '',
             executedSql: t.executedSql || '',
             error: t.error || '',
@@ -1341,7 +1331,8 @@ function QueryWorkspace({ userId, tenantId }: { userId: string; tenantId: string
     return name
   }
 
-  function newTab(db: any, opt: { sql?: string; table?: string; favId?: string } = {}): TabItem {
+  type TabOptions = Pick<TabItem, 'favId' | 'favVersion' | 'localFavorite'> & { sql?: string; table?: string; run?: boolean }
+  function newTab(db: any, opt: TabOptions = {}): TabItem {
     const inst = instMap[db.instance_id] || {}
     return {
       key: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
@@ -1355,12 +1346,14 @@ function QueryWorkspace({ userId, tenantId }: { userId: string; tenantId: string
       sql: opt.sql || '',
       ts: Date.now(),
       favId: opt.favId || '',
+      favVersion: opt.favVersion || '',
+      localFavorite: opt.localFavorite,
       result: null,
       error: '',
     }
   }
 
-  function openDB(db: any, opt: { sql?: string; table?: string; run?: boolean; favId?: string } = {}): TabItem {
+  function openDB(db: any, opt: TabOptions = {}): TabItem {
     const exist = visibleTabs.find((t) => t.dbId === db.id && !t.table)
     if (exist && !opt.table && opt.sql === undefined) {
       selectTab(exist.key)
@@ -1369,7 +1362,7 @@ function QueryWorkspace({ userId, tenantId }: { userId: string; tenantId: string
     const sql = opt.sql ?? (opt.table
       ? `SELECT * FROM ${quoteTable(opt.table, instMap[db.instance_id]?.db_type)} LIMIT 50;`
       : '')
-    const tab = newTab(db, { sql, table: opt.table, favId: opt.favId })
+    const tab = newTab(db, { ...opt, sql })
     setTabs((list) => [...list, tab])
     selectTab(tab.key)
     if (opt.run) runSQL(tab)
@@ -1434,7 +1427,8 @@ function QueryWorkspace({ userId, tenantId }: { userId: string; tenantId: string
   async function switchEnv(target: any) {
     if (!target || !current || running || target.id === current.dbId) return
     const request = ++switchRequest.current
-    const entry = await loadTree()
+    favorites.cancelDetail()
+    const entry = await loadTree(true)
     if (request !== switchRequest.current) return
     const db = entry?.databases.find(d => d.id === target.id)
     const inst = entry?.instances.find(i => i.id === db?.instance_id)
@@ -1452,6 +1446,9 @@ function QueryWorkspace({ userId, tenantId }: { userId: string; tenantId: string
     setTabs((list) => list.map((t) => (t.key === key ? {
       ...t,
       dbId: db.id,
+      favId: '',
+      favVersion: '',
+      localFavorite: undefined,
       dbName: db.db_name || t.dbName,
       dbType: inst.db_type || t.dbType,
       env: resolveDbEnv(db, inst),
@@ -1567,6 +1564,7 @@ function QueryWorkspace({ userId, tenantId }: { userId: string; tenantId: string
   }
 
   function onSqlKey(e: React.KeyboardEvent<HTMLTextAreaElement>) {
+    if (favorites.view) return
     if (suggest.onKeyDown(e)) return
     if ((e.ctrlKey || e.metaKey) && !e.altKey && e.key.toLowerCase() === 'z' && !e.nativeEvent.isComposing) {
       e.preventDefault()
@@ -1840,7 +1838,8 @@ function QueryWorkspace({ userId, tenantId }: { userId: string; tenantId: string
     }
     flushSqlRef.current?.()
     setFavMode('create')
-    setFavName('')
+    favoriteFormTab.current = current && { key: current.key, dbId: current.dbId, localFavorite: current.localFavorite }
+    setFavName(current?.localFavorite?.name || '')
     setFavSql(sql)
     setFavVisible(true)
   }
@@ -1853,110 +1852,87 @@ function QueryWorkspace({ userId, tenantId }: { userId: string; tenantId: string
     }
     flushSqlRef.current?.()
     setFavMode('saveas')
+    favoriteFormTab.current = current && { key: current.key, dbId: current.dbId, localFavorite: current.localFavorite }
     setFavName('')
     setFavSql(sql)
     setFavVisible(true)
   }
 
-  async function writeFavorite(name: string, sql: string) {
-    const tab = current
-    if (!tab) return
-    const trimmed = name.trim()
-    if (!trimmed) {
-      message.warning('请输入名称')
-      return
-    }
-    const sqlText = sql.trim()
-    if (!sqlText) {
-      message.warning('请先输入 SQL')
-      return
-    }
-    if (favMode === 'saveas') {
-      const bound = favorites.find((f) => f.id === tab.favId)
-      if (bound && bound.name.trim() === trimmed) {
-        message.warning('请换一个名称')
-        return
-      }
-    }
-    const body = {
-      name: trimmed,
-      database_id: tab.dbId,
-      db_name: tab.dbName,
-      env: tab.env || '',
-      sql: sqlText,
-    }
-    const same = favorites.filter((f) => f.name.trim() === trimmed)
-    const now = Date.now()
+  async function mutateFavorite(action: () => Promise<void>) {
+    if (writingFavorite.current) return
+    writingFavorite.current = true
+    setFavoriteBusy(true)
+    favorites.cancelDetail()
     try {
-      if (same.length) {
-        const keep = same[0]
-        await api.put(`/query/favorites/${keep.id}`, body)
-        await Promise.all(same.slice(1).map((f) => api.delete(`/query/favorites/${f.id}`).catch(() => undefined)))
-        const item: FavItem = { id: keep.id, name: trimmed, dbId: tab.dbId, dbName: tab.dbName, env: tab.env || '', sql: sqlText, ts: now }
-        const drop = new Set(same.map((f) => f.id))
-        setFavorites((list) => {
-          const next = [item, ...list.filter((f) => !drop.has(f.id))]
-          saveJSON(favStoreKey, next)
-          return next
-        })
-        updateCurrent({ favId: keep.id })
-        message.success('已更新收藏')
-      } else {
-        let id = `${now}`
-        const { data } = await api.post('/query/favorites', body)
-        if (data?.data?.id) id = data.data.id
-        const item: FavItem = { id, name: trimmed, dbId: tab.dbId, dbName: tab.dbName, env: tab.env || '', sql: sqlText, ts: now }
-        setFavorites((list) => {
-          const next = [item, ...list]
-          saveJSON(favStoreKey, next)
-          return next
-        })
-        updateCurrent({ favId: id })
-        message.success('已收藏')
-      }
-      setFavVisible(false)
-    } catch (e: any) {
-      message.error(e?.response?.data?.message || '保存失败')
+      await action()
+      favorites.refresh()
+    } catch (error: any) {
+      message.error(error?.response?.data?.message || error?.message || '收藏操作失败')
+      if (!error.response || [403, 404, 409].includes(error.response.status)) favorites.refresh()
+    } finally {
+      writingFavorite.current = false
+      setFavoriteBusy(false)
     }
   }
 
-  async function updateBoundFavorite() {
+  function bindSaved(tab: TabItem, item: FavItem) {
+    setTabs(list => list.map(t => t.key === tab.key && t.dbId === tab.dbId && t.favId === tab.favId &&
+      t.localFavorite?.id === tab.localFavorite?.id
+      ? { ...t, favId: item.id, favVersion: item.version, localFavorite: undefined } : t))
+  }
+
+  function writeFavorite(name: string, sql: string) {
     const tab = current
-    if (!tab?.favId) {
-      message.warning('请先点「收藏」起名')
-      return
+    const origin = favoriteFormTab.current
+    if (!tab || !origin || tab.key !== origin.key || tab.dbId !== origin.dbId ||
+      tab.localFavorite?.id !== origin.localFavorite?.id) {
+      return message.warning('收藏目标已变化，请取消后重新打开收藏')
     }
-    const fav = favorites.find((f) => f.id === tab.favId)
-    if (!fav) {
-      message.warning('请先点「收藏」起名')
-      updateCurrent({ favId: '' })
-      return
+    const trimmed = name.trim()
+    if (!trimmed) return message.warning('请输入名称')
+    if (!sql.trim()) return message.warning('请先输入 SQL')
+    const body = {
+      name: trimmed, database_id: tab.dbId, db_name: tab.dbName, env: tab.env || '', sql: sql.trim(),
+      operation: favMode === 'saveas' ? 'saveas' : 'save',
     }
+    if (favorites.state.legacy) {
+      const same = [...favorites.byId.values()].filter(f => sameTarget(f, tab) && f.name.trim() === trimmed)
+      if (same.length) return message.warning('旧接口无法确认同名目标，请打开原收藏更新或换名')
+    }
+    void mutateFavorite(async () => {
+      const local = tab.localFavorite
+      if (local && !currentFavoriteOwner(userId, tenantId)) throw new Error('账号或租户已变化，请重新进入页面')
+      const { data } = local
+        ? await api.post('/query/favorites/local/save', {
+          user_id: userId, tenant_id: tenantId, source_id: local.id, database_id: tab.dbId,
+          db_name: tab.dbName, env: tab.env || '未分组', name: trimmed, sql,
+        }, { silent: true })
+        : await api.post('/query/favorites', body, { silent: true })
+      if (local && (data?.data?.user_id !== userId || data.data.tenant_id !== tenantId || !data.data.id ||
+        !data.data.version || !currentFavoriteOwner(userId, tenantId))) throw new Error('无法确认收藏结果，请重新核对')
+      const item = favoriteItem(data.data)
+      if (local) markFavoriteKnown(userId, tenantId, [local.id])
+      bindSaved(tab, item)
+      setFavVisible(false)
+      message.success('收藏已保存')
+    })
+  }
+
+  function updateBoundFavorite() {
+    const tab = current
+    const fav = tab && favoriteFor(tab)
+    if (!fav) return message.warning('收藏暂不可用，请重新核对')
     flushSqlRef.current?.()
-    const sqlText = editorSql(tab.sql || '').trim()
-    if (!sqlText) {
-      message.warning('请先输入 SQL')
-      return
-    }
-    try {
-      await api.put(`/query/favorites/${fav.id}`, {
-        name: fav.name,
-        database_id: tab.dbId,
-        db_name: tab.dbName,
-        env: tab.env || '',
-        sql: sqlText,
-      })
-      setFavorites((list) => {
-        const next = list.map((f) => (f.id === fav.id
-          ? { ...f, dbId: tab.dbId, dbName: tab.dbName, env: tab.env || '', sql: sqlText, ts: Date.now() }
-          : f))
-        saveJSON(favStoreKey, next)
-        return next
-      })
+    const sql = editorSql(tab.sql || '').trim()
+    if (!sql) return message.warning('请先输入 SQL')
+    void mutateFavorite(async () => {
+      const { data } = await api.put('/query/favorites/' + fav.id, {
+        operation: 'update', version: tab.favVersion || fav.version, name: fav.name,
+        database_id: tab.dbId, db_name: tab.dbName, env: tab.env || '', sql,
+      }, { silent: true })
+      bindSaved(tab, favoriteItem(data.data))
       message.success('已更新收藏')
-    } catch (e: any) {
-      message.error(e?.response?.data?.message || '更新失败')
-    }
+    })
   }
 
   function saveFavorite() {
@@ -1967,6 +1943,10 @@ function QueryWorkspace({ userId, tenantId }: { userId: string; tenantId: string
     const onKey = (e: KeyboardEvent) => {
       const meta = e.metaKey || e.ctrlKey
       if (!meta) return
+      if (!pageActive || favorites.view) {
+        if (favorites.view && (e.key.toLowerCase() === 's' || e.key === 'Enter')) e.preventDefault()
+        return
+      }
       if (e.key === 'Enter' && e.shiftKey) {
         if (favVisible) return
         const target = e.target as HTMLElement | null
@@ -1982,7 +1962,7 @@ function QueryWorkspace({ userId, tenantId }: { userId: string; tenantId: string
       if (e.key.toLowerCase() !== 's' || e.shiftKey || e.altKey) return
       if (favVisible) return
       const bound = current?.favId
-        ? favorites.find((f) => f.id === current.favId)
+        ? favoriteFor(current)
         : undefined
       if (!bound) return
       e.preventDefault()
@@ -1990,24 +1970,25 @@ function QueryWorkspace({ userId, tenantId }: { userId: string; tenantId: string
     }
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
-  }, [favVisible, current, favorites, running])
+  }, [favVisible, current, favorites, running, pageActive])
 
-  function removeFav(id: string) {
-    api.delete(`/query/favorites/${id}`).catch(() => { /* ignore */ })
-    setFavorites((list) => {
-      const next = list.filter((f) => f.id !== id)
-      saveJSON(favStoreKey, next)
-      return next
+  function removeFav(item: FavItem) {
+    if (item.local) return
+    void mutateFavorite(async () => {
+      await api.delete('/query/favorites/' + item.id, { params: { version: item.version }, silent: true })
+      setTabs(list => list.map(t => t.favId === item.id ? { ...t, favId: '', favVersion: '' } : t))
     })
   }
 
-  function openOrSwitchDB(db: any, sql: string, favId = '') {
+  function openOrSwitchDB(db: any, sql: string, favId = '', favVersion = '') {
     armCollapseSelection()
     flushSqlRef.current?.()
     const exist = visibleTabs.find((t) => t.dbId === db.id && !t.table)
     const cleared = {
       sql,
       favId,
+      favVersion,
+      localFavorite: undefined,
       result: null as TabItem['result'],
       results: undefined as TabItem['results'],
       resultIdx: 0,
@@ -2015,19 +1996,69 @@ function QueryWorkspace({ userId, tenantId }: { userId: string; tenantId: string
       executedSql: '',
     }
     if (exist) {
+      sqlLiveRef.current = { key: exist.key, sql }
       setSqlEpoch((n) => n + 1)
       setTabs((list) => list.map((t) => (t.key === exist.key ? { ...t, ...cleared } : t)))
       selectTab(exist.key)
       return
     }
-    openDB(db, { sql, favId })
+    openDB(db, { sql, favId, favVersion })
   }
 
-  function applyStore(item: FavItem | HistItem, source: 'fav' | 'hist') {
-    // 不能把已撤权的 ID 按同名库重定向到另一环境。
-    const db = databases.find(d => d.id === item.dbId)
-    if (!db) return message.warning('当前数据库不可用或未授权')
-    openOrSwitchDB(db, item.sql, source === 'fav' ? item.id : '')
+  function applyHistory(item: HistItem) {
+    switchRequest.current++
+    favorites.cancelDetail()
+    const db = dbById.get(item.dbId)
+    if (!db || !allowed(item)) return message.warning('当前数据库不可用或未授权')
+    openOrSwitchDB(db, item.sql)
+  }
+
+  const latestEditor = useRef({ activeKey, allowed, sqlEpoch, dbById, favorites })
+  latestEditor.current = { activeKey, allowed, sqlEpoch, dbById, favorites }
+  async function applyFavorite(item: FavItem) {
+    const request = ++switchRequest.current
+    if (item.local) {
+      // 保留已有编辑器草稿，本机记录既不绑定旧编号，也不自动执行。
+      if (!item.sql || !allowed(item) || !currentFavoriteOwner(userId, tenantId)) {
+        return message.warning('本机收藏或原数据库暂不可用')
+      }
+      favorites.cancelDetail()
+      const entry = await refreshQueryCatalog(userId, tenantId)
+      const latest = latestEditor.current
+      if (request !== switchRequest.current || latest.favorites.view || !latest.favorites.rows.includes(item) ||
+          !currentFavoriteOwner(userId, tenantId)) return
+      const db = entry?.databases.find(d => d.id === item.dbId)
+      const inst = entry?.instances.find(i => i.id === db?.instance_id)
+      if (!latest.allowed(item) || db?.instance_id !== latest.dbById.get(item.dbId)?.instance_id ||
+          !matchesQueryTarget(item, db, inst)) {
+        message.warning('原数据库权限或登记信息已变化，请重新核对')
+        void loadTree(true)
+        return
+      }
+      flushSqlRef.current?.()
+      const opened = visibleTabs.find(t => t.localFavorite?.id === item.id && t.dbId === item.dbId)
+      if (opened) selectTab(opened.key)
+      else openDB(db, { sql: item.sql, localFavorite: { id: item.id, name: item.name } })
+      return
+    }
+    const before = editorSql()
+    const draft = sqlLiveRef.current
+    try {
+      const result = await favorites.detail(item)
+      if (!result) return
+      const latest = latestEditor.current
+      if (latest.activeKey !== activeKey || latest.sqlEpoch !== sqlEpoch ||
+        draft !== sqlLiveRef.current || editorSql() !== before) return
+      if (!latest.allowed(result) || !result.sql) {
+        message.warning('当前数据库不可用或未授权')
+        favorites.refresh()
+        return
+      }
+      openOrSwitchDB(latest.dbById.get(result.dbId), result.sql, result.id, result.version)
+    } catch (err: any) {
+      message.error(err?.response?.data?.message || err?.message || '收藏加载失败')
+      favorites.refresh()
+    }
   }
 
   // drag
@@ -2058,13 +2089,14 @@ function QueryWorkspace({ userId, tenantId }: { userId: string; tenantId: string
   }
 
   const catalogSnapshot = useRef('')
-  const loadTree = useCallback(async () => {
+  const loadTree = useCallback(async (refreshOnChange = false) => {
     setTreeLoading(true)
     const entry = await refreshQueryCatalog(userId, tenantId)
     const snapshot = JSON.stringify(entry)
     // 焦点切回后若权限及目录不变，保留展开状态，不重复加载收藏和历史。
     if (catalogSnapshot.current !== snapshot) {
       catalogSnapshot.current = snapshot
+      if (refreshOnChange) favorites.refresh()
       flushSqlRef.current?.()
       setDatabases(entry?.databases || [])
       setInstances(entry?.instances || [])
@@ -2074,14 +2106,18 @@ function QueryWorkspace({ userId, tenantId }: { userId: string; tenantId: string
     setCatalogError(!entry)
     setTreeLoading(false)
     return entry
-  }, [userId, tenantId])
+  }, [userId, tenantId, favorites.refresh])
 
   useEffect(() => {
     if (!pageActive) return
     void loadTree()
-    window.addEventListener('focus', loadTree)
-    return () => window.removeEventListener('focus', loadTree)
-  }, [pageActive, loadTree])
+    const onFocus = () => {
+      favorites.refresh()
+      void loadTree()
+    }
+    window.addEventListener('focus', onFocus)
+    return () => window.removeEventListener('focus', onFocus)
+  }, [pageActive, loadTree, favorites.refresh])
 
   useEffect(() => () => { dragRef.current?.() }, [])
 
@@ -2125,7 +2161,7 @@ function QueryWorkspace({ userId, tenantId }: { userId: string; tenantId: string
   }
 
   function tabLabelOf(t: TabItem): { text: string; showTag: boolean } {
-    const fav = t.favId ? favorites.find((f) => f.id === t.favId) : undefined
+    const fav = t.favId ? favoriteFor(t) : undefined
     if (fav?.name) return { text: fav.name, showTag: false }
     const alias = String(t.alias || '').trim()
     if (alias) return { text: alias, showTag: false }
@@ -2146,22 +2182,18 @@ function QueryWorkspace({ userId, tenantId }: { userId: string; tenantId: string
     if (renameLockRef.current || renamingKey !== t.key) return
     renameLockRef.current = true
     const name = renameDraft.trim()
-    const fav = t.favId ? favorites.find((f) => f.id === t.favId) : undefined
+    const fav = t.favId ? favoriteFor(t) : undefined
     setRenamingKey(null)
     try {
       if (fav) {
         if (!name || name === fav.name) return
-        await api.put(`/query/favorites/${fav.id}`, {
-          name,
-          database_id: t.dbId,
-          db_name: t.dbName,
-          env: t.env || '',
-          sql: fav.sql,
-        })
-        setFavorites((list) => {
-          const next = list.map((f) => (f.id === fav.id ? { ...f, name, ts: Date.now() } : f))
-          saveJSON(favStoreKey, next)
-          return next
+        await mutateFavorite(async () => {
+          const { data } = await api.put('/query/favorites/' + fav.id, {
+            operation: 'rename', version: t.favVersion || fav.version,
+            name, database_id: t.dbId, db_name: t.dbName, env: t.env || '',
+            ...(favorites.state.legacy ? { sql: fav.sql } : {}),
+          }, { silent: true })
+          bindSaved(t, favoriteItem(data.data))
         })
         return
       }
@@ -2199,9 +2231,7 @@ function QueryWorkspace({ userId, tenantId }: { userId: string; tenantId: string
   }
 
   const hasTreeData = treeData.length > 0
-  const boundFav = current?.favId
-    ? favorites.find((f) => f.id === current.favId)
-    : undefined
+  const boundFav = current && favoriteFor(current)
 
   return (
     <div className="query-page">
@@ -2255,7 +2285,7 @@ function QueryWorkspace({ userId, tenantId }: { userId: string; tenantId: string
                   blockNode
                 />
               ) : (!treeLoading && !hasTreeData ? <div className="tree-empty">
-                {catalogError ? <Button type="link" onClick={loadTree}>目录加载失败，点击重试</Button> : filtering ? '无匹配数据库' : '暂无授权资源'}
+                {catalogError ? <Button type="link" onClick={() => { favorites.refresh(); void loadTree() }}>目录加载失败，点击重试</Button> : filtering ? '无匹配数据库' : '暂无授权资源'}
               </div> : null)}
             </div>
           </Spin>
@@ -2282,7 +2312,9 @@ function QueryWorkspace({ userId, tenantId }: { userId: string; tenantId: string
               <svg className="bolt" viewBox="0 0 24 24" fill="none">
                 <path d="M13 2 4 14h7l-1 8 10-14h-7l0-6Z" fill="#2563eb" />
               </svg>
-              <span>先从左侧选择一个数据库进行操作</span>
+              <div className="favorite-placeholder">先从左侧选择一个数据库进行操作
+                <FavoriteStatus favorites={favorites} formatTime={fmtTime} />
+              </div>
             </div>
           ) : (
             <>
@@ -2421,7 +2453,7 @@ function QueryWorkspace({ userId, tenantId }: { userId: string; tenantId: string
                     <Space>
                       {boundFav ? (
                         <>
-                          <Button onClick={() => void updateBoundFavorite()}>更新收藏 ({/Mac/i.test(navigator.userAgent) ? '⌘+S' : 'Ctrl+S'})</Button>
+                          <Button disabled={favoriteBusy} onClick={() => void updateBoundFavorite()}>更新收藏 ({/Mac/i.test(navigator.userAgent) ? '⌘+S' : 'Ctrl+S'})</Button>
                           <Button onClick={openSaveAs}>另存为</Button>
                           <span className="fav-bound-name" title={boundFav.name}>
                             <StarOutlined />
@@ -2539,35 +2571,8 @@ function QueryWorkspace({ userId, tenantId }: { userId: string; tenantId: string
                         key: 'fav',
                         label: '我的收藏',
                         children: (
-                          <>
-                            <Input
-                              value={favKeyword}
-                              size="small"
-                              allowClear
-                              placeholder="搜索收藏（收藏名称、SQL内容）"
-                              onChange={(e) => setFavKeyword(e.target.value)}
-                            />
-                            <div className="store-list">
-                              {filteredFavs.map((item) => (
-                                <div key={item.id} className="store-item" onClick={() => applyStore(item, 'fav')}>
-                                  <div className="store-title">
-                                    <span>{item.name}</span>
-                                    <Button
-                                      type="text"
-                                      danger
-                                      size="small"
-                                      onClick={(e) => { e.stopPropagation(); removeFav(item.id) }}
-                                    >
-                                      删除
-                                    </Button>
-                                  </div>
-                                  <div className="store-sub">{item.dbName}{item.env ? ` · ${item.env}` : ''} · {fmtTime(item.ts)}</div>
-                                  <div className="store-sql">{item.sql}</div>
-                                </div>
-                              ))}
-                              {!filteredFavs.length ? <div className="store-empty">暂无收藏</div> : null}
-                            </div>
-                          </>
+                          <FavoriteList favorites={favorites} busy={favoriteBusy} formatTime={fmtTime}
+                            open={applyFavorite} remove={removeFav} />
                         ),
                       },
                       {
@@ -2576,7 +2581,7 @@ function QueryWorkspace({ userId, tenantId }: { userId: string; tenantId: string
                         children: (
                           <div className="store-list">
                             {visibleHistory.map((item) => (
-                              <div key={item.id} className="store-item" onClick={() => applyStore(item, 'hist')}>
+                              <div key={item.id} className="store-item" onClick={() => applyHistory(item)}>
                                 <div className="store-title">
                                   <span>{item.dbName}</span>
                                   <span className="store-sub">{fmtTime(item.ts)}</span>
@@ -2791,16 +2796,26 @@ function QueryWorkspace({ userId, tenantId }: { userId: string; tenantId: string
         </div>
       </Drawer>
 
+      <FavoriteContentModal view={favorites.view} formatTime={fmtTime} onClose={() => {
+        const restored = favorites.view?.content?.reason === 'restored'
+        const failed = !!favorites.view?.error
+        favorites.closeContent()
+        if (restored || failed) favorites.refresh()
+        if (restored) void loadTree()
+      }} />
+
       <Modal
         open={favVisible}
         title={favMode === 'saveas' ? '另存为' : '创建收藏'}
         width={640}
         onCancel={() => setFavVisible(false)}
         onOk={saveFavorite}
+        confirmLoading={favoriteBusy}
         okText="确定"
         cancelText="取消"
         destroyOnClose
       >
+        {current?.localFavorite && <p className="favorite-status">仅本机收藏。确认后新增到服务端，不会覆盖已有收藏。</p>}
         <div style={{ marginBottom: 12 }}>
           <div style={{ marginBottom: 6 }}>SQL 语句</div>
           <Input.TextArea value={favSql} readOnly autoSize={{ minRows: 4, maxRows: 10 }} />

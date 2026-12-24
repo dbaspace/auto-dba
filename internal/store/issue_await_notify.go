@@ -154,26 +154,7 @@ func mergeExecNotifyAwaitStuck(execResult, value string) (string, bool) {
 	return string(b), true
 }
 
-// ScheduledAtDueOrEmpty scheduled_at 为空或已到期则视为可计超时。
+// ScheduledAtDueOrEmpty 仅用于超时告警。异常预约仍需告警，不可据此触发执行。
 func ScheduledAtDueOrEmpty(scheduledAt string, now time.Time) bool {
-	raw := strings.TrimSpace(scheduledAt)
-	if raw == "" {
-		return true
-	}
-	layouts := []string{
-		time.RFC3339,
-		time.RFC3339Nano,
-		"2006-01-02 15:04:05",
-		"2006-01-02T15:04:05",
-	}
-	for _, layout := range layouts {
-		if t, err := time.ParseInLocation(layout, raw, time.Local); err == nil {
-			return !t.After(now)
-		}
-		if t, err := time.Parse(layout, raw); err == nil {
-			return !t.After(now)
-		}
-	}
-	// 无法解析则按已到期处理，避免永久跳过告警
-	return true
+	return IssueScheduleAt(scheduledAt, now) != ScheduleFuture
 }
