@@ -175,7 +175,7 @@ func (h *TicketHandler) PreviewPublication(c *gin.Context) {
 	}
 	it := publicationPreviewIssue(c, req)
 	preview := gin.H{}
-	items, err := h.analyzePublication(c, it, req.TestTicketIDs, "", preview)
+	items, err := h.reviewPublication(c, it, req.TestTicketIDs, "", preview, nil, nil, referenceRequest{req.IncludeReferences, req.DDLTestRef})
 	msg := ""
 	if err != nil {
 		msg = err.Error()
@@ -189,12 +189,12 @@ func (h *TicketHandler) publication(c *gin.Context, it *store.Issue, ids []strin
 	return h.analyzePublication(c, it, ids, "", nil)
 }
 func (h *TicketHandler) analyzePublication(c *gin.Context, it *store.Issue, ids []string, confirmation string, preview gin.H) ([]publicationCandidate, error) {
-	return h.reviewPublication(c, it, ids, confirmation, preview, nil, nil)
+	return h.reviewPublication(c, it, ids, confirmation, preview, nil, nil, referenceRequest{})
 }
 
 // Service discovery is read-scoped. Only the production picker and its
 // submission check may use another member's ticket as evidence.
-func (h *TicketHandler) reviewPublication(c *gin.Context, it *store.Issue, ids []string, confirmation string, preview gin.H, discovery *ddlServiceView, choice *scopeChoice) ([]publicationCandidate, error) {
+func (h *TicketHandler) reviewPublication(c *gin.Context, it *store.Issue, ids []string, confirmation string, preview gin.H, discovery *ddlServiceView, choice *scopeChoice, ref referenceRequest) ([]publicationCandidate, error) {
 	it.Publications = nil
 	it.MatchStamp = ""
 	prod, err := h.productionDDL(it)
@@ -202,10 +202,13 @@ func (h *TicketHandler) reviewPublication(c *gin.Context, it *store.Issue, ids [
 		return nil, err
 	}
 	if !prod {
-		if len(ids) > 0 || choice != nil {
+		if len(ids) > 0 || choice != nil || ref.token != "" {
 			return nil, errors.New("非生产工单不能关联测试工单")
 		}
 		return nil, nil
+	}
+	if ref.token != "" && (len(ids) != 0 || discovery != nil) {
+		return nil, errReference
 	}
 	tid := it.TenantID
 	if tid == "" || tid != middleware.TenantID(c) || !h.changeSession(c) || middleware.UserID(c) == "" {
@@ -273,7 +276,7 @@ func (h *TicketHandler) reviewPublication(c *gin.Context, it *store.Issue, ids [
 		if e.Kind == "intent" {
 			intents[e.TestID] = e.Value
 		}
-		if e.Kind == store.PublicationKind && slices.Contains(ids, e.TestID) {
+		if e.Kind == store.PublicationKind && (slices.Contains(ids, e.TestID) || ref.token != "" && e.Publication != nil && e.Publication.SourceTenantID != "") {
 			previous[e.ProdID] = releaseSide{}
 		}
 	}
@@ -293,7 +296,7 @@ func (h *TicketHandler) reviewPublication(c *gin.Context, it *store.Issue, ids [
 		lookup = strings.TrimSpace(c.Query("ticket_no"))
 	}
 	reject := func(t store.ReleaseDDL, reason string, published bool) {
-		if preview != nil {
+		if preview != nil && (discovery != nil || t.Submitter == user) {
 			excluded = append(excluded, publicationCandidate{ID: t.ID, No: t.TicketNo, User: t.Submitter, DB: t.DBName, At: times[t.ID], Mine: t.Submitter == user, Basis: basis[t.DatabaseID], Reason: reason, Published: published})
 		}
 	}
@@ -380,6 +383,15 @@ func (h *TicketHandler) reviewPublication(c *gin.Context, it *store.Issue, ids [
 	}
 	// Do not reuse a legacy association on a target that already has a live release.
 	historical := map[string]bool{}
+	// A statement publication would suppress the repaired row and its audit.
+	// Only an effective repair reserves the ticket, never an old undone pair.
+	if discovery == nil {
+		for pair, active := range activeHistoryPairs(events) {
+			if active {
+				historical[pair[0]] = true
+			}
+		}
+	}
 	for _, ch := range changes {
 		if len(ch.Targets) > 0 && !slices.ContainsFunc(keys, func(id string) bool { return slices.Contains(ch.Targets, id) }) {
 			continue
@@ -495,12 +507,23 @@ func (h *TicketHandler) reviewPublication(c *gin.Context, it *store.Issue, ids [
 	score := ddlmatch.Scorer(prodParts, cfg)
 	for i, t := range items {
 		configs[t.ID] = ddlmatch.Config(t.ticket.NeedRollback)
-		if preview != nil && parseErr == nil {
+		if discovery == nil && parseErr == nil {
 			items[i].Score, items[i].Matched, items[i].Production = score(t.proof, configs[t.ID])
 		}
 	}
 	if discovery != nil {
 		return items, nil
+	}
+	items = filterPublicationItems(items, parseErr)
+	if ref.token != "" && parseErr != nil {
+		return items, errReference
+	}
+	if ref.token != "" || ref.include && preview != nil && len(ids) == 0 && parseErr == nil {
+		input := referenceInput{it: it, targets: targets, databases: dbs, logical: logical, engine: engine, events: events, parts: prodParts, user: user, uid: middleware.UserID(c), lookup: lookup}
+		err := h.reviewReferences(c, input, ref, previous, reader, preview, choice, confirmation)
+		if ref.token != "" {
+			return items, err
+		}
 	}
 	if preview != nil && !cfg.Table {
 		preview["suggestion"] = ddlmatch.Suggest(prodParts)
@@ -600,6 +623,9 @@ func publicationHash(it *store.Issue, v int) string {
 	return releaseHash([]string{it.DatabaseID, it.Domain, store.ChangeFingerprint(it.SQLContent, it.InstanceID, it.DBName, it.NeedRollback, it.BizServiceID, v)})
 }
 func (h *TicketHandler) checkPublication(it *store.Issue) (map[string]bool, error) {
+	return h.checkPublicationContext(context.Background(), it)
+}
+func (h *TicketHandler) checkPublicationContext(ctx context.Context, it *store.Issue) (map[string]bool, error) {
 	prod, err := h.productionDDL(it)
 	if err != nil {
 		return nil, err
@@ -620,13 +646,21 @@ func (h *TicketHandler) checkPublication(it *store.Issue) (map[string]bool, erro
 	if !prod || len(links) == 0 {
 		return nil, errors.New("生产工单缺少有效测试关联或环境已变化，请重新提交")
 	}
-	dbs, err := h.Store.ReleaseDatabases(it.TenantID)
+	dbs, err := h.Store.ReleaseDatabasesContext(ctx, it.TenantID)
 	if err != nil {
 		return nil, err
 	}
 	targets, engine, err := h.publicationTargets(it, dbs)
 	if err != nil {
 		return nil, err
+	}
+	for _, e := range links {
+		if e.Publication != nil && (e.Publication.SourceTenantID != "" || e.Publication.Rule == autoReferenceRule || e.Publication.Rule == referenceRule) {
+			if len(links) != 1 {
+				return nil, errReference
+			}
+			return validateStoredReference(ctx, referenceInput{it: it, targets: targets, databases: dbs, engine: engine, events: events, user: it.Submitter, uid: e.Publication.ReferenceUser}, e, h.resolveStoredReference)
+		}
 	}
 	logical, err := h.Store.LogicalDatabases(it.TenantID)
 	if err != nil {
@@ -635,7 +669,7 @@ func (h *TicketHandler) checkPublication(it *store.Issue) (map[string]bool, erro
 	allowed, basis := resolvePublicationSources(it.TenantID, engine, targets, events, ddlShardDBPrefix(it.NeedRollback), dbs, logical)
 	env := h.tenantEnvGroup(it.TenantID)
 	frozen := map[string]bool{}
-	times, _, err := h.publicationTimes(context.Background(), it.TenantID)
+	times, _, err := h.publicationTimes(ctx, it.TenantID)
 	if err != nil {
 		return nil, err
 	}

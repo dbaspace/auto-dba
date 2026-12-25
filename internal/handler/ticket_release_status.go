@@ -23,6 +23,10 @@ const (
 // results. Resolve it before viewer redaction, after mapping and link checks.
 func (r *releaseRow) resolveCompleteness() {
 	switch {
+	case r.Referenced && r.Review:
+		r.Completeness, r.CompletenessReason = "待核实", "请核对已引用测试单的生产范围。"
+	case r.Referenced:
+		r.Completeness, r.CompletenessReason = "完整", "已引用跨租户测试单，仅统计当前租户的生产执行记录。"
 	case r.Kind == "prod":
 		r.Completeness, r.CompletenessReason = "独立生产单", "仅有生产工单，不计入测试工单的完整性判断。"
 	case r.Kind == "other":

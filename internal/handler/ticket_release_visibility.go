@@ -163,6 +163,7 @@ func (h *TicketHandler) visibleReleaseBoard(c *gin.Context, tid string) *release
 			granted[db.ID] = db.InstanceID + "\x00" + db.DBName
 		}
 	}
+	allowHistory := historyAdmin(c, h.Store)
 	for i := range board.Data {
 		r := &board.Data[i]
 		local := tid != "" && r.TenantID == tid
@@ -184,7 +185,7 @@ func (h *TicketHandler) visibleReleaseBoard(c *gin.Context, tid string) *release
 			allowed[m.ID] = crossDetail || (local && available) || (!local && (own || reviewer))
 		}
 
-		r.Writable = local && !audit && (r.Kind == "test" || r.Kind == "prod")
+		r.Writable = !r.Referenced && local && !audit && (r.Kind == "test" || r.Kind == "prod")
 		r.CanCreate = local && (r.Writable || changeAdmin) && r.Kind == "test" && r.Override == "" && (changeAdmin || r.TestSubmitter == user)
 		for _, refs := range [][]prodTicket{r.TestTickets, r.ProdTickets} {
 			for j := range refs {
@@ -193,6 +194,9 @@ func (h *TicketHandler) visibleReleaseBoard(c *gin.Context, tid string) *release
 					r.Restricted = true
 				}
 			}
+		}
+		if allowHistory && !r.Restricted && !board.blockedHistory[r.TestTicketID] && len(r.members) > 0 && board.historyOwned(r.members[0], r.TenantID) {
+			r.setHistoryActions(tid, uid)
 		}
 		if r.Restricted {
 			r.CanCreate = false

@@ -33,6 +33,12 @@ func ValidIssueType(t string) bool {
 }
 
 func (d *DB) CreateIssue(it *Issue) error {
+	return d.CreateIssueContext(context.Background(), it, nil)
+}
+
+// The optional check only reads the in-process configuration. Run it after
+// taking both tenant locks so a queued request cannot outlive a grant.
+func (d *DB) CreateIssueContext(ctx context.Context, it *Issue, referenceCurrent func() bool) error {
 	if it == nil {
 		return errors.New("issue 必填")
 	}
@@ -59,7 +65,7 @@ func (d *DB) CreateIssue(it *Issue) error {
 	return d.withTx(func(tx *sql.Tx) error {
 		if len(it.Publications) > 0 {
 			// Serialize validation + insert across workers, including concurrent partial releases.
-			if _, err := d.txExec(tx, "SELECT pg_advisory_xact_lock(hashtext(?))", "publish/"+it.TenantID); err != nil {
+			if err := d.lockPublication(ctx, tx, it); err != nil {
 				return err
 			}
 			if it.MatchStamp == "" {
@@ -67,11 +73,11 @@ func (d *DB) CreateIssue(it *Issue) error {
 			}
 		}
 		if it.MatchStamp != "" {
-			rev, err := d.boardRevision(context.Background(), tx, it.TenantID)
+			rev, err := d.boardRevision(ctx, tx, it.TenantID)
 			if err != nil {
 				return err
 			}
-			if rev != it.MatchStamp {
+			if rev != it.MatchStamp || referenceCurrent != nil && !referenceCurrent() {
 				return ErrChangeConflict
 			}
 		}

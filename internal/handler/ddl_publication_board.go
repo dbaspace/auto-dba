@@ -16,6 +16,29 @@ func (b *boardIndex) publicationGroups(rows []releaseSide, events []store.DDLEve
 		if e.Kind != store.PublicationKind || e.Publication == nil {
 			continue
 		}
+		if e.Publication.SourceTenantID != "" {
+			p, ok := b.byID[e.ProdID]
+			if !ok || p.issue.TenantID != e.TenantID || used[e.ProdID] {
+				continue
+			}
+			// The representative and all visible members are production tickets in
+			// the destination tenant, even when this is a platform-wide board.
+			key := releaseHash([]string{e.TenantID, e.Publication.SourceTenantID, e.TestID, e.Publication.TestHash})
+			i, exists := index[key]
+			if !exists {
+				i = len(groups)
+				index[key] = i
+				groups = append(groups, boardGroup{method: referenceMethod, releaseGroup: releaseGroup{tests: []releaseSide{p}, sha: p.sha, explicit: true, confirmed: true}})
+			}
+			g := &groups[i]
+			g.links = append(g.links, e)
+			g.prods = append(g.prods, p)
+			used[e.ProdID] = true
+			if p.group != ticketenv.CodeProd || e.Publication.SourceTenantID == e.TenantID {
+				g.flag("引用工单环境或归属已变化")
+			}
+			continue
+		}
 		test, ok := b.byID[e.TestID]
 		if !ok || test.issue.TenantID != e.TenantID {
 			continue
@@ -101,7 +124,11 @@ func (r *releaseRow) applyPublicationPlan(g boardGroup) {
 		return
 	}
 	total := g.links[0].Publication.Total
-	trail, ok := replayScope(g.links, g.prods, g.tests[0].fingerprint, total)
+	hash := g.tests[0].fingerprint
+	if g.method == referenceMethod {
+		hash = g.links[0].Publication.TestHash
+	}
+	trail, ok := replayScope(g.links, g.prods, hash, total)
 	if !ok {
 		r.Review = true
 		r.Reasons = append(r.Reasons, "生产范围确认记录或关联版本已变化，请核实")
@@ -148,4 +175,30 @@ func (r *releaseRow) applyPublicationPlan(g boardGroup) {
 	}
 	plan.Envs = len(envs)
 	r.Plan = plan
+}
+
+const referenceMethod = "已引用跨租户测试单"
+
+func referenceBoardScope(g boardGroup, targets []releaseTarget) ([]prodDB, string) {
+	latest := g.links[len(g.links)-1]
+	s := latest.Publication.ReleaseScope
+	const problem = "引用时的生产范围缺失或登记信息已变化"
+	if s == nil {
+		return nil, problem
+	}
+	var out []prodDB
+	for _, d := range targets {
+		if d.Tenant != latest.TenantID || d.Engine != g.tests[0].engine {
+			continue
+		}
+		if slices.ContainsFunc(s.Matched, func(t store.PublicationTarget) bool {
+			return sameRegistration(t, store.PublicationTarget{ID: d.ID, Instance: d.Instance, DB: d.DB, Env: d.Env})
+		}) {
+			out = append(out, prodDB{InstanceID: d.Instance, InstName: d.Name, DBName: d.DB})
+		}
+	}
+	if len(out) == 0 || len(out) != len(s.Matched) {
+		return out, problem
+	}
+	return out, ""
 }

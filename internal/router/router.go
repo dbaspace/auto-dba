@@ -694,6 +694,8 @@ func Init(e *gin.Engine, d Deps) {
 	t.GET("/env-groups", d.Ticket.EnvGroups)
 	t.GET("/ddl-release-check", d.Ticket.DDLReleaseCheck)
 	t.POST("/ddl-release-events", d.Ticket.EditDDLRelease)
+	t.GET("/:id/ddl-history-link", d.Ticket.DDLHistoryLink)
+	t.POST("/:id/ddl-history-link", d.Ticket.DDLHistoryLink)
 	t.GET("/logical-databases", d.Ticket.LogicalDatabases)
 	t.POST("/logical-databases", d.Ticket.LogicalDatabases)
 	t.GET("/ddl-publication-policy", d.Ticket.PublicationPolicy)

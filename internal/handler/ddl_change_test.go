@@ -307,6 +307,12 @@ func TestDDLChangePostgres(t *testing.T) {
 			i := slices.IndexFunc(result.Items, func(item publicationCandidate) bool {
 				return item.ID == test.ID && item.No == test.TicketNo
 			})
+			if name != test.Submitter {
+				if i >= 0 || strings.Contains(w.Body.String(), test.TicketNo) {
+					t.Fatal("other submitter was shown before SQL was supplied")
+				}
+				continue
+			}
 			if i < 0 {
 				t.Fatalf("user %q missing test ticket: %s", name, result.Message)
 			}
@@ -591,6 +597,12 @@ func TestDDLChangePostgres(t *testing.T) {
 		}
 		view = gin.H{}
 		_, _ = h.analyzePublication(member, prod, nil, "", view)
+		if slices.ContainsFunc(view["excluded"].([]publicationCandidate), func(x publicationCandidate) bool { return x.ID == table.ID }) {
+			t.Fatal("invalid mapping disclosed another submitter's ticket")
+		}
+		member.Set(middleware.CtxUsername, table.Submitter)
+		view = gin.H{}
+		_, _ = h.analyzePublication(member, prod, nil, "", view)
 		if !slices.ContainsFunc(view["excluded"].([]publicationCandidate), func(x publicationCandidate) bool {
 			return x.ID == table.ID && strings.Contains(x.Reason, "映射")
 		}) {
@@ -640,6 +652,17 @@ func TestDDLChangePostgres(t *testing.T) {
 		}
 		preview = gin.H{}
 		items, _ = h.analyzePublication(c, issue(dst, raw), nil, "", preview)
+		if len(items) != 0 || slices.ContainsFunc(preview["excluded"].([]publicationCandidate), func(x publicationCandidate) bool { return x.ID == hist.ID }) {
+			t.Fatal("invalid evidence leaked to another submitter")
+		}
+		owner, _ := gin.CreateTestContext(httptest.NewRecorder())
+		owner.Set(middleware.CtxTenantID, ten.ID)
+		owner.Set(middleware.CtxUserID, uuid.NewString())
+		owner.Set(middleware.CtxUsername, hist.Submitter)
+		owner.Set(middleware.CtxRole, "member")
+		owner.Request = httptest.NewRequest("POST", "/tickets/ddl-match", nil)
+		preview = gin.H{}
+		items, _ = h.analyzePublication(owner, issue(dst, raw), nil, "", preview)
 		if len(items) != 0 || !slices.ContainsFunc(preview["excluded"].([]publicationCandidate), func(x publicationCandidate) bool { return x.ID == hist.ID && strings.Contains(x.Reason, "明细") }) {
 			t.Fatal("missing diagnostic")
 		}
@@ -906,8 +929,8 @@ func TestDDLChangePostgres(t *testing.T) {
 		if _, err := h.publication(member, prod, ids); err == nil {
 			t.Fatal("missing difference confirmation")
 		}
-		if _, err := h.analyzePublication(member, issue(dst, create), ids, "", gin.H{}); err == nil || !strings.Contains(err.Error(), "关联性低") {
-			t.Fatal("minimum score bypassed", err)
+		if visible, err := h.analyzePublication(member, issue(dst, create), ids, "", gin.H{}); err == nil || len(visible) != 1 || visible[0].ID != ids[0] {
+			t.Fatal("zero-hit selections must be rejected before scoring", err, visible)
 		}
 		_, err = h.analyzePublication(member, prod, ids, result.Confirmation, nil)
 		must(err)

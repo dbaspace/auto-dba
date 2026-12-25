@@ -955,6 +955,7 @@ export default function DdlOrder() {
         {
           type: 'ddl',
           test_ticket_ids: f.env==='prod'?match.ids:undefined,
+          ddl_test_ref: f.env === 'prod' ? match.reference : undefined,
           ...approval,
           db_type: f.instance_type,
           instance_id: rec.instance_id,

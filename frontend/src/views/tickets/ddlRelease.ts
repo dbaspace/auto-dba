@@ -25,6 +25,7 @@ export type Target = {
 }
 export type ProductionDB = { env?: string; id: string; instance: string; name: string; db: string; engine: string }
 export type ChangeEvent = {
+  history_versions?: number[]
   prod_id?: string
   publication?: { analysis?: import('./DdlMatch').Analysis; confirmation?: string; Production: number[]; Ordinals: number[] }
   previous?: string
@@ -51,6 +52,10 @@ export function completenessOptions(counts: Partial<Record<Completeness, number>
 }
 
 export type Release = {
+  history_link?: boolean
+  history_undo?: string[]
+  history_switch?: boolean
+  referenced?: boolean
   release_scopes?: import('./DdlScope').ScopeSummary[]
   release_plan?: { done: number; total: number; envs: number; statement_done: number; statement_total: number; added?: number }
   statement_done?: number
@@ -142,6 +147,8 @@ export function targetProgress(targets: Target[]) {
 }
 
 export function correctionHint(row: Release, correct: boolean, audit: boolean) {
+  if (audit && row.history_undo?.length) return '租户模式仅允许解除本人补上的关联，不能修正状态。'
+  if (row.referenced) return '跨租户测试引用在提单时已确认，请核对本租户生产记录。'
   if (audit) return '审计模式仅可查看。请在工单所属租户的正常会话中核实。'
   if (row.restricted) return '当前仅可查看摘要，需先核对库授权。'
   if (row.kind !== 'test' && row.kind !== 'prod') return '请先核对工单执行状态与环境分组。'

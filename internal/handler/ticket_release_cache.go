@@ -132,10 +132,8 @@ func (h *TicketHandler) listReleaseGroups(ctx context.Context, key boardAudience
 		}
 		return build(ctx)
 	}
-	if live := config.Live(); live != nil {
-		groups, _ := json.Marshal(live.Ticket.EnvGroups)
-		revision += string(groups)
-	}
+	groups, _ := json.Marshal(config.Snapshot().Ticket.EnvGroups)
+	revision += string(groups)
 	return h.releaseCache.get(ctx, key, revision, force, build)
 }
 

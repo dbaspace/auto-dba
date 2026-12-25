@@ -48,9 +48,19 @@ type TicketEnvGroup struct {
 	Codes []string `yaml:"codes" json:"codes"`
 }
 
+// DDLTestReference 保留旧版跨租户引用的执行复核依据。
+type DDLTestReference struct {
+	TestTenantID          string   `yaml:"test_tenant_id"`
+	TestDatabaseID        string   `yaml:"test_database_id"`
+	ProductionTenantID    string   `yaml:"production_tenant_id"`
+	ProductionDatabaseIDs []string `yaml:"production_database_ids"`
+}
+
 // TicketConfig 工单申请相关配置。EnvGroups 为空时申请页按编码规则归入生产/测试。
 type TicketConfig struct {
-	EnvGroups []TicketEnvGroup `yaml:"env_groups"`
+	// 仅用于已提交的 ddl-reference-v1 工单。新生产 DDL 自动匹配，无需配置。
+	DDLTestReferences []DDLTestReference `yaml:"ddl_test_references"`
+	EnvGroups         []TicketEnvGroup   `yaml:"env_groups"`
 }
 
 // DNSConfig 解析库。DSN 给平台读写；节点账号只授予 hdns 需要的表。

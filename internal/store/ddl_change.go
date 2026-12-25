@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 )
 
@@ -99,6 +100,11 @@ func (d *DB) writeChange(tx *sql.Tx, e DDLChangeEdit, it *Issue) error {
 	}
 	if len(g.Tests) == 0 || g.Tenant == "" || strings.TrimSpace(e.Reason) == "" {
 		return ErrChangeConflict
+	}
+	if !e.Remove {
+		if err := d.guardHistoryOwnership(tx, g.Tenant, "", "", append(slices.Clone(g.Tests), g.Prods...)); err != nil {
+			return err
+		}
 	}
 	g.Revision++
 	data, err := json.Marshal(g)

@@ -1,6 +1,7 @@
 import React, { useState } from 'react'
 import { Checkbox, Button, Input, Modal, Select, Space, message } from 'antd'
 import api from '../../api/request'
+import HistoryLink from './HistoryLink'
 import { coverage, labels, ProductionDB, Release, statusOf } from './ddlRelease'
 
 const names = {
@@ -54,6 +55,8 @@ export default function ReleaseActions({
   }
   return (
     <>
+      {row.history_switch && <div>请先切换到工单所属租户「{row.tenant}」再关联或解除。</div>}
+      {(row.history_link || !!row.history_undo?.length) && <HistoryLink row={row} reload={reload} />}
       {manage && (
         <Space wrap>
           {row.prod_tickets
@@ -64,6 +67,7 @@ export default function ReleaseActions({
               </Button>
             ))}
           {(Object.keys(names) as Kind[])
+            .filter((k) => !(k === 'link' && row.history_link) && !(k === 'unlink' && row.history_undo?.length && row.history_undo.length === row.prod_tickets?.length))
             .filter(k=>(!row.change && !row.statement_total) || !['link','unlink','reverse_link'].includes(k))
             .filter((k) => (row.kind === 'prod' ? k === 'reverse_link' : k !== 'reverse_link'))
             .map((k) => (
@@ -162,6 +166,7 @@ export default function ReleaseActions({
                   status_reset: '恢复自动判定',
                   scope_snapshot: '发布范围快照',
                   create: '创建生产工单',
+                  publish_statements: row.referenced ? '已引用跨租户测试单' : '关联测试语句',
                   services: '提交时关联服务',
                 }[e.kind] ||
                 e.kind}{' '}
@@ -169,6 +174,7 @@ export default function ReleaseActions({
               {e.targets?.map((id) => targets.find((t) => t.id === id)?.db || id).join('、')}{' '}
               {e.previous && e.previous + ' → '}
               {e.value} {e.reason}
+              {e.history_versions && <span> · 测试版本 {e.history_versions[0]} · 生产版本 {e.history_versions[1]}</span>}
               {e.tickets?.length ? (
                 <span>
                   {' '}

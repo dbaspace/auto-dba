@@ -4,7 +4,7 @@ import { EyeOutlined } from '@ant-design/icons'
 import type { TableProps } from 'antd'
 import React, { useMemo, useState } from 'react'
 import { useLocation, useNavigate } from 'react-router-dom'
-import { Alert, Button, Drawer, Input, Modal, Popover, Select, Space, Table, Tag, Typography } from 'antd'
+import { Alert, Button, Drawer, Input, Modal, Popover, Select, Space, Table, Tag, Typography, message } from 'antd'
 import { DdlPageCache } from './ddlPageCache'
 import api, { getAuthEpoch } from '../../api/request'
 
@@ -170,6 +170,7 @@ function ReleaseBoard() {
       const data: Response = res.status === 304 ? prior!.data : res.data
       if (res.status === 200) cache.current.put(key, res.headers.etag, data)
       setResult(data)
+      if (data.page && data.page !== page) setPage(data.page)
       const deepLink = new URLSearchParams(location.search).get('ticket')
       if (deepLink && query.ticket === deepLink && openTicket.current === deepLink && data.data?.length === 1) {
         select(data.data[0].test_ticket_id)
@@ -181,6 +182,7 @@ function ReleaseBoard() {
         cache.current.clear()
         setResult(undefined)
         setError(true)
+        if (force) message.warning('刷新看板失败，请刷新后核对最新状态')
         select('')
         edit(undefined)
         setBatch(undefined)
@@ -264,7 +266,7 @@ function ReleaseBoard() {
     },
     { title: '工单完整性', width: 122, render: (_, row) => <CompletenessTag row={row} /> },
     { title:'语句进度 / 历史组', width:175, render:(_,r)=>statementProgress(r) || (r.change ? <Button type="link" size="small" onClick={()=>select(r.test_ticket_id)}>{r.change.id}</Button> : '—') },
-    { title: '测试工单', width: 165, render: (_, r) => <Tickets items={r.test_tickets} /> },
+    { title: '测试工单', width: 165, render: (_, r) => r.referenced ? <Tag color="purple">已引用跨租户测试单</Tag> : <Tickets items={r.test_tickets} /> },
     { title: '生产工单', width: 180, render: (_, r) => <Tickets items={r.prod_tickets} /> },
     {
       title: '生产覆盖',
@@ -407,7 +409,7 @@ function ReleaseBoard() {
                 placeholder="关联情况"
                 value={query.link || undefined}
                 onChange={(v) => change('link', v)}
-                options={['已关联', '关联待确认', '无需关联生产', '未关联生产', '未关联测试', '环境未识别'].map((value) => ({ value }))}
+                options={['已关联', '已引用跨租户测试单', '关联待确认', '无需关联生产', '未关联生产', '未关联测试', '环境未识别'].map((value) => ({ value }))}
               />
               {searchInput('version', '发布版本')}
               {searchInput('creator', '提交人')}
@@ -587,7 +589,7 @@ function ReleaseBoard() {
             <div>关联服务　{detail.service_names?.join('、') || '—'}</div>
             <div>
               {detail.kind === 'other' ? '来源工单' : '测试工单'}　
-              <Tickets full items={detail.test_tickets} />
+              {detail.referenced ? '已引用跨租户测试单（仅摘要）' : <Tickets full items={detail.test_tickets} />}
             </div>
             <div>
               生产工单　
@@ -595,7 +597,7 @@ function ReleaseBoard() {
             </div>
             {result && !error && (
               <ReleaseActions
-                key={detail.test_ticket_id}
+                key={JSON.stringify([getAuthEpoch(),detail.tenant_id,detail.test_ticket_id,detail.basis])}
                 row={detail}
                 manage={result.manage && !!detail.writable}
                 targets={result.targets || []}

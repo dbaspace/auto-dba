@@ -33,6 +33,11 @@ type prodDB struct {
 }
 
 type releaseRow struct {
+	Referenced             bool     `json:"referenced,omitempty"`
+	HistoryLink            bool     `json:"history_link,omitempty"`
+	HistoryUndo            []string `json:"history_undo,omitempty"`
+	HistorySwitch          bool     `json:"history_switch,omitempty"`
+	historyOwners          map[string]string
 	Plan                   *publicationProgressSummary `json:"release_plan,omitempty"`
 	ScopeHistory           []scopeSummary              `json:"release_scopes,omitempty"`
 	scopeEvents            []store.DDLEvent
@@ -139,10 +144,12 @@ type releaseBoard struct {
 	Total              int               `json:"total"`
 	Page               int               `json:"page"`
 
-	registered map[string]string
-	owners     map[string]string
-	Global     bool   `json:"global"`
-	View       string `json:"view"`
+	instanceOwners map[string]string
+	blockedHistory map[string]bool
+	registered     map[string]string
+	owners         map[string]string
+	Global         bool   `json:"global"`
+	View           string `json:"view"`
 
 	Correct bool            `json:"correct"`
 	Data    []releaseRow    `json:"data"`
@@ -222,7 +229,7 @@ func buildReleaseInventory(dbs []store.Database, byID map[string]*store.Instance
 	return releaseInventory{targets: targets, other: other, owners: owners, registered: registered, envOf: envOf}
 }
 
-func (h *TicketHandler) queryReleaseBoard(ctx context.Context, tid, prodID, testID, text string, include func(boardGroup) bool) (*releaseBoard, error) {
+func (h *TicketHandler) queryReleaseBoard(ctx context.Context, tid, prodID, testID, text string, include func(boardGroup) bool, simulate ...store.DDLEvent) (*releaseBoard, error) {
 	var rows []releaseSide
 	groupOf := h.tenantEnvGroup(tid)
 	insts, err := h.Store.ListInstancesPageContext(ctx, tid, "", "")
@@ -276,6 +283,7 @@ func (h *TicketHandler) queryReleaseBoard(ctx context.Context, tid, prodID, test
 	if err != nil {
 		return nil, err
 	}
+	events = append(events, simulate...)
 	for i := range rows {
 		side := &rows[i]
 		if inst := byID[side.issue.InstanceID]; inst != nil {
@@ -359,6 +367,9 @@ func (h *TicketHandler) queryReleaseBoard(ctx context.Context, tid, prodID, test
 	for _, g := range groups {
 		test := g.tests[0].issue
 		scope, problem := board.scope(g.tests[0], g.prods)
+		if g.method == referenceMethod {
+			scope, problem = referenceBoardScope(g, targets)
+		}
 		if g.method == "环境未识别" {
 			scope = nil
 			problem = "实例或环境信息不完整，保留原工单记录"
@@ -374,9 +385,16 @@ func (h *TicketHandler) queryReleaseBoard(ctx context.Context, tid, prodID, test
 		item.LinkState = "未关联生产"
 		members := append(append([]releaseSide{}, g.tests...), g.prods...)
 		switch g.method {
-		case "独立生产单":
+		case "独立生产单", referenceMethod:
 			item.Kind = "prod"
 			item.LinkState = "未关联测试"
+			if g.method == referenceMethod {
+				item.Referenced = true
+				item.LinkState = referenceMethod
+				for _, link := range g.links {
+					item.addBoardEvent(link)
+				}
+			}
 			item.TestTickets = []prodTicket{}
 			members = g.prods
 		case "环境未识别":
@@ -498,7 +516,11 @@ func (h *TicketHandler) queryReleaseBoard(ctx context.Context, tid, prodID, test
 	if out == nil {
 		out = []releaseRow{}
 	}
-	return &releaseBoard{Data: out, Targets: targets, registered: registered, owners: owners, Scanned: len(rows)}, nil
+	instanceOwners := map[string]string{}
+	for id, inst := range byID {
+		instanceOwners[id] = inst.TenantID
+	}
+	return &releaseBoard{Data: out, Targets: targets, instanceOwners: instanceOwners, blockedHistory: historyBlocks(events, changes), registered: registered, owners: owners, Scanned: len(rows)}, nil
 }
 
 func (e *boardEvidence) releaseRowFromGroup(g releaseGroup, scope []prodDB) releaseRow {
@@ -593,10 +615,7 @@ func (h *TicketHandler) envGroupOf(c *gin.Context) func(*store.Instance) string 
 	return h.tenantEnvGroup(effectiveListTenantID(h.Store, c))
 }
 func (h *TicketHandler) tenantEnvGroup(tid string) func(*store.Instance) string {
-	var configured []config.TicketEnvGroup
-	if live := config.Live(); live != nil {
-		configured = live.Ticket.EnvGroups
-	}
+	configured := config.Snapshot().Ticket.EnvGroups
 	resolved := ticketenv.Resolve(configured, h.tenantEnvCodes(tid))
 	envs, _ := h.Store.ListEnvironments()
 	codeByID := map[string]string{}

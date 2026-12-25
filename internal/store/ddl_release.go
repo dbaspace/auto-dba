@@ -34,11 +34,17 @@ type PublicationTarget struct {
 }
 
 type Publication struct {
-	ReleaseScope *PublicationScope `json:"release_scope,omitempty"`
-	Used         []int             `json:"used,omitempty"`
-	Analysis     json.RawMessage   `json:"analysis,omitempty"`
-	Confirmation string            `json:"confirmation,omitempty"`
-	Rule         string            `json:"rule,omitempty"`
+	SourceTenantID   string            `json:"source_tenant_id,omitempty"`
+	SourceDatabaseID string            `json:"source_database_id,omitempty"`
+	ReferencePolicy  string            `json:"reference_policy,omitempty"`
+	ReferenceContent string            `json:"reference_content,omitempty"`
+	ReferenceUser    string            `json:"reference_user,omitempty"`
+	SourceStamp      string            `json:"-"`
+	ReleaseScope     *PublicationScope `json:"release_scope,omitempty"`
+	Used             []int             `json:"used,omitempty"`
+	Analysis         json.RawMessage   `json:"analysis,omitempty"`
+	Confirmation     string            `json:"confirmation,omitempty"`
+	Rule             string            `json:"rule,omitempty"`
 	// Reproduce the submitted report when rechecking the frozen publication.
 	SummaryOnly          bool `json:"summary_only,omitempty"`
 	TestVersion, Total   int
@@ -46,16 +52,18 @@ type Publication struct {
 	TestHash             string
 }
 type DDLEvent struct {
-	Publication *Publication      `json:"publication,omitempty"`
-	Seq         int64             `json:"-"`
-	Done        int               `json:"done,omitempty"`
-	ScopeKeys   []string          `json:"scope_keys,omitempty"`
-	Previous    string            `json:"previous,omitempty"`
-	Basis       string            `json:"basis,omitempty"`
-	Tickets     []string          `json:"tickets,omitempty"`
-	Scope       []string          `json:"scope,omitempty"`
-	Source      string            `json:"source,omitempty"`
-	Services    map[string]string `json:"services,omitempty"`
+	HistoryVersions []int             `json:"history_versions,omitempty"`
+	HistoryActorID  string            `json:"history_actor_id,omitempty"`
+	Publication     *Publication      `json:"publication,omitempty"`
+	Seq             int64             `json:"-"`
+	Done            int               `json:"done,omitempty"`
+	ScopeKeys       []string          `json:"scope_keys,omitempty"`
+	Previous        string            `json:"previous,omitempty"`
+	Basis           string            `json:"basis,omitempty"`
+	Tickets         []string          `json:"tickets,omitempty"`
+	Scope           []string          `json:"scope,omitempty"`
+	Source          string            `json:"source,omitempty"`
+	Services        map[string]string `json:"services,omitempty"`
 
 	TenantID string   `json:"-"`
 	TestID   string   `json:"test_id"`
@@ -79,7 +87,14 @@ func (d *DB) ensureDDLReleaseEvents() error {
 }
 
 func (d *DB) SaveDDLEvent(e DDLEvent) error {
-	return d.withTx(func(tx *sql.Tx) error { return d.addDDLEvent(tx, e) })
+	return d.withTx(func(tx *sql.Tx) error {
+		if e.Kind == "link" || e.Kind == "unlink" {
+			if err := d.guardHistoryOwnership(tx, e.TenantID, e.TestID, e.ProdID, nil); err != nil {
+				return err
+			}
+		}
+		return d.addDDLEvent(tx, e)
+	})
 }
 
 func (d *DB) addDDLEvent(tx *sql.Tx, e DDLEvent) error {

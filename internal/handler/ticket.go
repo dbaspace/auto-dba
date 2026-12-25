@@ -38,16 +38,17 @@ import (
 )
 
 type TicketHandler struct {
-	Store        *store.DB
-	releaseCache boardCache
-	Secret       string
-	Flashback    *flashback.FlashbackImpl
-	Migration    *dbmig.Engine
-	Archive      *archive.Engine
-	CDC          *cdc.Orchestrator
-	Backup       *backup.Engine
-	Cloud        *cloudsvc.Service
-	DNS          *DNSHandler
+	Store          *store.DB
+	releaseCache   boardCache
+	referenceLimit referenceLimiter
+	Secret         string
+	Flashback      *flashback.FlashbackImpl
+	Migration      *dbmig.Engine
+	Archive        *archive.Engine
+	CDC            *cdc.Orchestrator
+	Backup         *backup.Engine
+	Cloud          *cloudsvc.Service
+	DNS            *DNSHandler
 }
 
 type ticketCheckReq struct {
@@ -67,6 +68,8 @@ type ticketCheckReq struct {
 type ticketSubmitReq struct {
 	ReleaseScope      *scopeChoice      `json:"ddl_scope"`
 	Confirmation      string            `json:"ddl_confirmation"`
+	DDLTestRef        string            `json:"ddl_test_ref"`
+	IncludeReferences bool              `json:"include_ddl_test_references"`
 	TestTicketIDs     []string          `json:"test_ticket_ids"`
 	Match             *matchChoice      `json:"ddl_match"`
 	ChangeID          string            `json:"change_id"`
@@ -881,6 +884,10 @@ func (h *TicketHandler) Submit(c *gin.Context) {
 		return
 	}
 	req.Type = strings.ToLower(strings.TrimSpace(req.Type))
+	if req.DDLTestRef != "" && req.Type != store.IssueTypeDDL {
+		c.JSON(400, gin.H{"message": "仅生产 DDL 可引用测试工单"})
+		return
+	}
 	if !store.ValidIssueType(req.Type) {
 		c.JSON(http.StatusBadRequest, gin.H{"message": "不支持的工单类型: " + req.Type})
 		return
@@ -1151,12 +1158,16 @@ func (h *TicketHandler) Submit(c *gin.Context) {
 		issue.VersionLogicalSHA = ticketver.LogicalSHA(issue.IssueType, issue.SQLContent, issue.NeedRollback)
 		issue.VersionTargetSnap = ticketver.CanonicalTarget(issue.InstanceID, issue.Domain, issue.DatabaseID, issue.DBName, issue.NeedRollback)
 	}
+	var currentReference func() bool
+	if req.DDLTestRef != "" {
+		currentReference = referenceConfigCheck()
+	}
 	if issue.IssueType == store.IssueTypeDDL {
 		if req.ChangeID != "" || req.ChangeName != "" || req.ReleaseSource != "" || req.Match != nil {
 			c.JSON(400, gin.H{"message": "提交方式已更新，请刷新页面后重新提交"})
 			return
 		}
-		if _, err := h.reviewPublication(c, issue, req.TestTicketIDs, req.Confirmation, nil, nil, req.ReleaseScope); err != nil {
+		if _, err := h.reviewPublication(c, issue, req.TestTicketIDs, req.Confirmation, nil, nil, req.ReleaseScope, referenceRequest{token: req.DDLTestRef}); err != nil {
 			if errors.Is(err, errScopeChanged) {
 				c.JSON(http.StatusConflict, gin.H{"message": err.Error(), "scope_changed": true})
 				return
@@ -1165,7 +1176,7 @@ func (h *TicketHandler) Submit(c *gin.Context) {
 			return
 		}
 	}
-	if err := h.Store.CreateIssue(issue); err != nil {
+	if err := h.Store.CreateIssueContext(c.Request.Context(), issue, currentReference); err != nil {
 		if errors.Is(err, store.ErrChangeConflict) {
 			c.JSON(409, gin.H{"message": err.Error()})
 			return
@@ -1479,6 +1490,7 @@ func (h *TicketHandler) GetDetail(c *gin.Context) {
 	if it.IssueType == store.IssueTypeDDL && it.TenantID != "" && it.TenantID == middleware.TenantID(c) {
 		if events, err := h.Store.DDLEvents(it.TenantID); err == nil {
 			var tests, targets int
+			var referenced bool
 			var summary any
 			var scoped []store.DDLEvent
 			var scopes []*store.PublicationScope
@@ -1488,6 +1500,7 @@ func (h *TicketHandler) GetDetail(c *gin.Context) {
 					tests++
 					if e.Publication != nil && len(e.Publication.Analysis) > 0 {
 						summary = e.Publication.Analysis
+						referenced = e.Publication.SourceTenantID != ""
 					}
 					if e.Publication != nil && e.Publication.ReleaseScope != nil {
 						scoped = append(scoped, e)
@@ -1499,6 +1512,10 @@ func (h *TicketHandler) GetDetail(c *gin.Context) {
 			}
 			if tests > 0 {
 				match = gin.H{"analysis": summary, "id": "测试工单关联", "tests": tests, "targets": targets, "changed": changed, "reason": "可在关联版本查看逐库发布进度"}
+				if referenced {
+					match["id"] = referenceMethod
+					match["reason"] = "仅统计当前租户的生产执行记录"
+				}
 				if len(scopes) > 0 {
 					var reports []scopeSummary
 					// Keep the approval summary available even when grants cannot be loaded.
@@ -2706,7 +2723,7 @@ type ddlExecJob struct {
 }
 
 func (h *TicketHandler) executeDDLTicket(ctx context.Context, it *store.Issue) error {
-	frozen, err := h.checkPublication(it)
+	frozen, err := h.checkPublicationContext(ctx, it)
 	if err != nil {
 		return err
 	}

@@ -66,6 +66,9 @@ func summarizeScope(s *store.PublicationScope, e store.DDLEvent, access scopeAcc
 		out.Actor = e.Actor
 		out.At = e.At
 	}
+	if e.Publication != nil && e.Publication.SourceTenantID != "" {
+		out.TestNo = "跨租户测试单"
+	}
 	buckets := map[string]*scopeBucket{}
 	for _, id := range s.Planned {
 		buckets[id] = &out.Previous
@@ -106,6 +109,20 @@ func (r *releaseRow) addBoardEvent(e store.DDLEvent) {
 		pub := *e.Publication
 		pub.ReleaseScope = nil
 		e.Publication = &pub
+	}
+	if e.Publication != nil && e.Publication.SourceTenantID != "" {
+		e.TestID = ""
+		e.Publication = nil
+	}
+	if e.Kind == "link" || e.Kind == "unlink" || e.Kind == "create" {
+		if r.historyOwners == nil {
+			r.historyOwners = map[string]string{}
+		}
+		delete(r.historyOwners, e.ProdID)
+		if e.Kind == "link" && e.HistoryActorID != "" {
+			r.historyOwners[e.ProdID] = e.HistoryActorID
+		}
+		e.HistoryActorID = ""
 	}
 	e.Source = ""
 	r.Events = append(r.Events, e)

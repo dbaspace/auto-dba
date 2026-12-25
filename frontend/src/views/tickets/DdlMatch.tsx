@@ -6,6 +6,7 @@ import { Alert, Button, Input, Modal, Select, Space, Table, Tabs, message } from
 import api, { getAuthEpoch } from '../../api/request'
 
 type Candidate = {
+  reference?: boolean
   score: number
   matched: number
   production: number
@@ -88,7 +89,20 @@ export function PublicationReport({ a }: { a: Analysis }) {
     </Space>
   )
 }
+type Reference = { ref: string; no: string; user: string; at: string; count: number }
+export function referenceCandidate(t: Reference): Candidate {
+  return { id: t.ref, no: t.no, user: t.user, at: t.at, reference: true, summary_only: true, parts: null,
+    mine: false, db: '—', basis: t.user ? '跨租户 · 已执行成功 · 完整匹配' : '跨租户测试单 · 匿名 · 完整匹配', score: 100, matched: t.count, production: t.count, available: t.count, total: t.count }
+}
+
+export function publicationSelection(ids: string[]) {
+  const ref = ids.find((id) => id.startsWith('ref.'))
+  return { test_ticket_ids: ref ? [] : ids, ddl_test_ref: ref }
+}
+
 type Result = {
+  referenced?: boolean
+  references?: Reference[]
   release_scope?: ScopePreview
   analysis?: Analysis
   confirmation?: string
@@ -113,12 +127,13 @@ export async function confirmPublication(result: Result, addresses: DomainSource
   return new Promise<Approval | false>((resolve) => {
     let confirmed = false
     Modal.confirm({
-      title: restricted
+      title: result.referenced ? '确认跨租户测试引用和生产范围' : restricted
         ? difference ? '确认生产发布范围、SQL 差异及执行风险' : '确认生产发布范围'
         : '确认生产 DDL 差异及执行风险',
       width: 700,
       content: (
         <div style={{ maxHeight: '60vh', overflowY: 'auto' }}>
+          {result.referenced && <p>引用其他租户已执行的测试工单。此次仅向当前租户所选生产库提交，不会在测试库执行操作。</p>}
           {restricted && <>
             {scope.tests.map((s) => <ScopeReport key={s.test_no} scope={s} addresses={addresses} selected={selected} preview />)}
             <p>系统会保存本次选择。DDL 版本管理按此前已纳入和本次提交的库判断是否上线，未选择的库本次无需补单。</p>
@@ -158,7 +173,7 @@ export function historyRows(items: Candidate[], excluded: Candidate[], query: st
   ]
   const matches = (t: Candidate) => {
     if (author !== 'all' && (author === 'mine' ? !t.mine : author !== 'user:' + t.user)) return false
-    return !query ||
+    return !query || (t.reference && /^t[0-9a-f]{12}$/.test(query) && t.no.toLowerCase().endsWith(query.slice(-4))) ||
       [t.no, t.db, t.user].some((value) => value.toLowerCase().includes(query)) ||
       (!t.summary_only && t.parts?.some((p) => p.sql.toLowerCase().includes(query)))
   }
@@ -167,7 +182,7 @@ export function historyRows(items: Candidate[], excluded: Candidate[], query: st
   const visible = items.filter(matches).sort(order)
   const unavailable = excluded.filter((t) => !t.published && matches(t)).sort(order)
   const released = excluded.filter((t) => t.published && matches(t)).sort(order)
-  const matching = visible.filter((t) => (t.matched ?? t.score) > 0)
+  const matching = visible.filter((t) => !t.reference && (t.matched ?? t.score) > 0)
   return { visible, unavailable, released, matching, authors }
 }
 
@@ -201,6 +216,7 @@ export function useDdlMatch(
   const [result, setResult] = useState<Result & { scope: string; key: string }>()
   const query = search.trim().toLowerCase()
   const lookup = /^t[0-9a-f]{12}$/.test(query) ? query : ''
+  const selection = publicationSelection(ids)
   const key = JSON.stringify([serviceScope, sql, ids, lookup, revision])
   const latestKey = useRef(key)
   useEffect(() => {
@@ -209,6 +225,11 @@ export function useDdlMatch(
   }, [key, serviceBlock])
   const ready = prod && !!target.database_id && !serviceBlock
   useEffect(() => { setAuthor('all') }, [serviceScope])
+  // A cross-tenant choice is bound to the exact form. Discard it before
+  // requesting another preview, even if the old request was interrupted.
+  useEffect(() => {
+    setIds(prev => publicationSelection(prev).ddl_test_ref ? [] : prev)
+  }, [serviceScope, sql])
   useEffect(() => {
     verified.current = undefined
     setIds(prod && target.database_id && source ? [source] : [])
@@ -227,17 +248,25 @@ export function useDdlMatch(
       try {
         const { data } = await api.post<Result>(
           '/tickets/ddl-match',
-          { ...target, test_ticket_ids: ids, sql_content: sql.trim() },
+          { ...target, ...selection, include_ddl_test_references: !source, sql_content: sql.trim() },
           { signal: ctrl.signal, silent: true, params: lookup ? { ticket_no: lookup } : undefined },
         )
         if (ctrl.signal.aborted || getAuthEpoch() !== epoch) return
+        // Only the server can turn an opaque reference back into a matching summary.
+        const refs = source ? [] : (data.references || []).map(referenceCandidate)
+        data.items = [...(data.items || []).filter(t => t.mine || (sql.trim() && t.matched > 0)), ...refs]
+        if (selection.ddl_test_ref && !refs.some(t => t.id === selection.ddl_test_ref)) {
+          setIds([])
+          message.warning('测试工单已不匹配或不可用，请重新选择')
+          return
+        }
         // Only a complete candidate scan can invalidate a previous selection.
         if (data.excluded !== undefined) {
-          if (verified.current && verified.current !== serviceScope) {
+          if (verified.current && !source) {
             const keep = ids.filter((id) => data.items?.some((t) => t.id === id))
             if (keep.length < ids.length) {
               setIds(keep)
-              message.warning('服务已变更，已移除 ' + (ids.length - keep.length) + ' 张不再可关联的测试工单')
+              message.warning(verified.current !== serviceScope ? '服务已变更，已移除 ' + (ids.length - keep.length) + ' 张不再可关联的测试工单' : '测试工单已不匹配或不可用，请重新选择')
             }
           }
           verified.current = serviceScope
@@ -253,13 +282,13 @@ export function useDdlMatch(
       ctrl.abort()
     }
   }, [key, ready])
-  const items = result?.scope === serviceScope ? result.items || [] : []
   const pending = !ready || result?.key !== key
+  const items = result?.scope === serviceScope ? (result.items || []).filter(t => !pending || t.mine) : []
   const warning = pending ? null : scanWarning(result)
   const selected = items.filter((t) => ids.includes(t.id))
   const summaryOnly = selected.some((t) => t.summary_only)
   const text = publicationSQL(items, ids)
-  const excluded = result?.scope === serviceScope ? result.excluded || [] : []
+  const excluded = !pending && result?.scope === serviceScope ? (result.excluded || []).filter(t => t.mine) : []
   const { visible, unavailable, released, matching, authors } = historyRows(items, excluded, query, author)
   useEffect(() => {
     if (!lookup || pending) return
@@ -279,7 +308,7 @@ export function useDdlMatch(
     if (!available) return '暂无记录'
     if (excluded.length) return '暂无可关联工单，请查看不可关联或已发布工单'
     return result?.message?.includes('必须选择')
-      ? '当前租户未找到可见的测试工单，请核对测试环境和登记库'
+      ? '未找到可引用的匹配测试工单'
       : result?.message || '暂无可关联工单'
   }
   const apply = () => {
@@ -303,7 +332,7 @@ export function useDdlMatch(
         }}
         showSearch={false}
         placeholder="选择已执行成功的测试工单"
-        value={ids}
+        value={pending ? selected.map(t => t.id) : ids}
         onChange={setIds}
         options={items.map((t) => ({ value: t.id, label: t.no }))}
       />
@@ -319,7 +348,7 @@ export function useDdlMatch(
         '正在核对…'
       ) : result?.valid ? (
         <>
-          <Alert type="success" message={result.confirmation ? '关联校验通过，提交时需确认差异' : '关联校验通过'} />
+          <Alert type="success" message={result.referenced ? '跨租户测试已完整匹配，提交时需确认引用' : result.confirmation ? '关联校验通过，提交时需确认差异' : '关联校验通过'} />
           {result.release_scope?.required && <Alert type="warning" message="有未选择的生产库，提交时需确认发布范围" />}
           {!result.release_scope && <Alert type="warning" message="当前服务端未提供范围确认，版本管理仍按全部匹配生产库统计。" />}
         </>
@@ -334,7 +363,7 @@ export function useDdlMatch(
         footer={
           <Space>
             <Button
-              disabled={!text || pending || selected.length !== ids.length}
+              disabled={summaryOnly || !text || pending || selected.length !== ids.length}
               onClick={() =>
                 sql.trim() ? Modal.confirm({ title: '用所选测试 SQL 覆盖编辑器内容？', onOk: apply }) : apply()
               }
@@ -376,14 +405,14 @@ export function useDdlMatch(
             />
             {available && (
               <Button
-                disabled={pending || !matching.length}
+                disabled={pending || !!selection.ddl_test_ref || !matching.length}
                 onClick={() => setIds([...new Set([...ids, ...matching.map((t) => t.id)])])}
               >
                 选择有匹配的工单
               </Button>
             )}
           </Space>
-          <div>可关联当前租户内不同提交人的测试工单。切换筛选条件会保留已选工单。</div>
+          <div>{sql.trim() ? '本租户可组合多张测试单。跨租户仅可单选完整匹配的摘要，批量选择只包含本租户工单。' : '填写生产 SQL 后可查看其他人提交的匹配测试单。'}</div>
           {summaryOnly && (
             <Alert type="info" message="所选工单包含仅可查看摘要的记录，可正常关联和比对。为避免遗漏，整组不自动填入 SQL。" />
           )}
@@ -412,7 +441,13 @@ export function useDdlMatch(
               : {
                   preserveSelectedRowKeys: true,
                   selectedRowKeys: ids,
-                  onChange: (keys) => setIds(keys.map(String)),
+                  hideSelectAll: visible.some(t => t.reference),
+                  getCheckboxProps: (t) => ({ disabled: pending || (ids.length > 0 && !ids.includes(t.id) && (!!selection.ddl_test_ref || !!t.reference)) }),
+                  onChange: (keys) => {
+                    const next = keys.map(String)
+                    if (next.length > 1 && publicationSelection(next).ddl_test_ref) return
+                    setIds(next)
+                  },
                 }
           }
           expandable={
@@ -459,7 +494,7 @@ export function useDdlMatch(
               render: (_, t) => t.production ? pct(t.matched, t.production) + '（' + t.matched + '/' + t.production + '）' : '—',
             },
             { title: '数据库', dataIndex: 'db' },
-            { title: '提交人', dataIndex: 'user' },
+            { title: '提交人', dataIndex: 'user', render: (_, t) => t.user || '—' },
             { title: '执行时间', dataIndex: 'at' },
             {
               title: '可发布',
@@ -484,9 +519,10 @@ export function useDdlMatch(
     return approval
   }
   return {
-    ids,
+    ids: selection.test_ticket_ids,
+    reference: selection.ddl_test_ref,
     selectHistory(id: string, replace: boolean) {
-      setIds((prev) => replace ? [id] : [...new Set([...prev, id])])
+      setIds((prev) => replace || !!selection.ddl_test_ref ? [id] : [...new Set([...prev, id])])
       setAuthor('all')
       setSearch('')
       setTab('available')

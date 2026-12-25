@@ -12,6 +12,7 @@ import (
 // ReloadDiff 一次 Nacos 推送相对当前生效配置的变更摘要。
 // 顶层业务段用整段比较：该段内任意字段变更都会命中，无需再为单字段补洞。
 type ReloadDiff struct {
+	Ticket    bool
 	App       bool
 	HTTP      bool
 	Frontend  bool
@@ -46,7 +47,7 @@ type ReloadDiff struct {
 
 // Any 任一业务段有变更即为 true。
 func (d ReloadDiff) Any() bool {
-	return d.App || d.HTTP || d.Frontend || d.Log || d.DB || d.Redis || d.CDC ||
+	return d.Ticket || d.App || d.HTTP || d.Frontend || d.Log || d.DB || d.Redis || d.CDC ||
 		d.Migration || d.Flashback || d.Backup || d.External || d.Terminal || d.Services || d.Copilot || d.Notify
 }
 
@@ -58,6 +59,7 @@ func (d ReloadDiff) Sections() []string {
 			out = append(out, name)
 		}
 	}
+	add("ticket", d.Ticket)
 	add("app", d.App)
 	add("http", d.HTTP)
 	add("frontend", d.Frontend)
@@ -125,6 +127,7 @@ func DiffConfig(old, next *Config) ReloadDiff {
 	if old == nil || next == nil {
 		return d
 	}
+	d.Ticket = !reflect.DeepEqual(old.Ticket, next.Ticket)
 	d.App = old.App != next.App
 	d.HTTP = old.HTTP != next.HTTP
 	d.Frontend = old.Frontend != next.Frontend
