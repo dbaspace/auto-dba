@@ -200,7 +200,7 @@ func clientRecorder(t *testing.T, it *Issue, conflict string) *approverRecorder 
 			if !strings.Contains(q, "FOR UPDATE") {
 				t.Fatal("missing issue lock")
 			}
-			return row(it.Status, it.ApprovalFlow, it.AssignedTo, it.SQLContent, it.ExecuteResult), nil
+			return row(it.Status, it.ApprovalFlow, it.AssignedTo, it.SQLContent), nil
 		case strings.Contains(q, "SELECT sql_content,execute_result"):
 			return row(it.SQLContent, it.ExecuteResult), nil
 		case strings.Contains(q, "FROM tbl_users"):
@@ -331,7 +331,7 @@ func TestClientApplyAdminFourStages(t *testing.T) {
 			next.Current++
 		}
 		step := clientRecorder(t, it, "")
-		r, raw, err := step.store(t).SaveClientReview(t.Context(), it, a.UserID, next, "")
+		r, raw, err := step.store(t).SaveClientReview(t.Context(), it, TicketReviewActor{UserID: a.UserID, Username: "admin", TenantID: it.TenantID}, next, "")
 		if err != nil || !step.committed {
 			t.Fatal("cannot approve", i, err)
 		}
@@ -360,8 +360,8 @@ func TestClientApplyAdminFourStages(t *testing.T) {
 			t.Fatal("missing review timestamp", i, err)
 		}
 		replay := clientRecorder(t, it, "")
-		_, raw, err = replay.store(t).SaveClientReview(t.Context(), &old, a.UserID, next, "")
-		if raw != "" || len(replay.writes) != 0 || i < 3 && !errors.Is(err, ErrClientReviewChanged) || i == 3 && err != nil {
+		_, raw, err = replay.store(t).SaveClientReview(t.Context(), &old, TicketReviewActor{UserID: a.UserID, Username: "admin", TenantID: it.TenantID}, next, "")
+		if raw != "" || len(replay.writes) != 0 || !errors.Is(err, ErrClientReviewChanged) {
 			t.Fatal("replayed stage", i, err)
 		}
 	}
@@ -397,7 +397,7 @@ func TestClientApplySelfReviewLimits(t *testing.T) {
 	it.SQLContent = string(data)
 	f.Stages[0].ApprovedBy = "reviewer"
 	m := clientRecorder(t, it, "")
-	_, raw, err := m.store(t).SaveClientReview(t.Context(), it, "r", f, "")
+	_, raw, err := m.store(t).SaveClientReview(t.Context(), it, TicketReviewActor{UserID: "r", Username: "reviewer", TenantID: it.TenantID}, f, "")
 	if err == nil || raw != "" || !m.rolledBack {
 		t.Fatal("source override allowed")
 	}
@@ -480,7 +480,7 @@ func TestClientApplyWithExistingGrant(t *testing.T) {
 			}
 			it.SQLContent = string(data)
 			f.Stages[0].ApprovedBy = "reviewer"
-			r, raw, err := review.store(t).SaveClientReview(t.Context(), it, "r", f, "")
+			r, raw, err := review.store(t).SaveClientReview(t.Context(), it, TicketReviewActor{UserID: "r", Username: "reviewer", TenantID: it.TenantID}, f, "")
 			if tc == "changed" || tc == "revoked" {
 				if err == nil || !review.rolledBack || raw != "" || len(review.writes) != 1 {
 					t.Fatal("unexpected grant change must block issuance", err)
@@ -530,9 +530,9 @@ func TestClientApplyFinalReview(t *testing.T) {
 			if tc == "canceled" {
 				it.Status = StatusCanceled
 			}
-			r, raw, err := m.store(t).SaveClientReview(t.Context(), it, "r", f, "")
+			r, raw, err := m.store(t).SaveClientReview(t.Context(), it, TicketReviewActor{UserID: "r", Username: "reviewer", TenantID: it.TenantID}, f, "")
 			if tc == "replay" {
-				if err != nil || raw != "" || len(m.writes) != 0 || r.Delivery != "sent" {
+				if !errors.Is(err, ErrClientReviewChanged) || raw != "" || len(m.writes) != 0 || r.Delivery != "" {
 					t.Fatal("replay triggered a write", err)
 				}
 				return
@@ -575,7 +575,7 @@ func TestClientApplyStageReplayAndReject(t *testing.T) {
 		m := clientRecorder(t, it, "")
 		db := m.store(t)
 		if tc == "cancel" {
-			if err := db.CancelClientApplication(t.Context(), it.ID, "超时"); err != nil || len(m.writes) != 1 || !strings.Contains(m.writes[0], "AND status='pending'") {
+			if err := db.CancelClientApplication(t.Context(), it, "超时"); err != nil || len(m.writes) != 1 || !strings.Contains(m.writes[0], "AND status='pending'") {
 				t.Fatal(err)
 			}
 			continue
@@ -583,6 +583,7 @@ func TestClientApplyStageReplayAndReject(t *testing.T) {
 		reason, want := "", StatusPending
 		if tc == "reject" {
 			f.RejectedBy = "reviewer"
+			f.RejectedTitle = f.Stages[0].Title
 			reason = "退回"
 			want = StatusRejected
 		} else {
@@ -593,7 +594,7 @@ func TestClientApplyStageReplayAndReject(t *testing.T) {
 		if tc == "stale" {
 			it.ApprovalFlow, _ = EncodeApprovalFlow(f)
 		}
-		_, raw, err := db.SaveClientReview(t.Context(), &stale, "r", f, reason)
+		_, raw, err := db.SaveClientReview(t.Context(), &stale, TicketReviewActor{UserID: "r", Username: "reviewer", TenantID: it.TenantID}, f, reason)
 		if tc == "stale" {
 			if !errors.Is(err, ErrClientReviewChanged) || len(m.writes) != 0 {
 				t.Fatal("stale review accepted")

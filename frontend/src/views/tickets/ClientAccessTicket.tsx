@@ -26,6 +26,7 @@ interface ClientTicket {
     flow: {
       template_name: string
       current: number
+      rejected_by?: string
       stages: { title: string; assignee: string; approved_by?: string }[]
     }
     grant_status: string
@@ -85,6 +86,8 @@ function ReviewLine({ view, ticketStatus }: { view: ClientTicket['exec']; ticket
         const current = flow.current === i
         const pending = current && ticketStatus === 'pending'
         const rejected = current && ticketStatus === 'rejected'
+        const actual = rejected ? flow.rejected_by : s.approved_by
+        const proxy = actual && actual !== s.assignee
         const label = rejected ? '已驳回' : s.approved_by ? '已通过' : pending ? '待审批' : '未审批'
         const color = rejected ? token.colorError : s.approved_by ? token.colorSuccess : pending ? token.colorPrimary : token.colorTextSecondary
         return (
@@ -92,8 +95,9 @@ function ReviewLine({ view, ticketStatus }: { view: ClientTicket['exec']; ticket
             {i > 0 && <ArrowRightOutlined aria-hidden style={{ color: token.colorTextQuaternary }} />}
             <span className="client-review-dot" style={{ color }} />
             <strong>{s.title}</strong>
-            <span>{s.assignee}</span>
-            {view.self_review_stages?.[i] && <Tag color="blue" style={{ marginInlineEnd: 0 }}>本人审批</Tag>}
+            <span>{proxy ? `指定 ${s.assignee}` : s.assignee}</span>
+            {proxy && <span>实际审批 {actual}</span>}
+            {view.self_review_stages?.[i] && !proxy && <Tag color="blue" style={{ marginInlineEnd: 0 }}>本人审批</Tag>}
             <span style={{ color }}>{label}</span>
             {view.reviewed_at[i] && <Typography.Text type="secondary">{formatTicketTime(view.reviewed_at[i])}</Typography.Text>}
           </li>
@@ -117,7 +121,7 @@ export default function ClientAccessTicket({ item, canApprove, acting, act }: {
   return (
     <Card title={`客户端访问申请 · ${item.ticket_no}`} extra={<Tag color={pending ? 'processing' : result ? 'success' : 'default'}>{status[item.status]}</Tag>}>
       {view.read_only && (
-        <Alert type="info" showIcon style={{ marginBottom: 16 }} message="租户模式下仅可查看，请退出租户模式后处理。" />
+        <Alert type="info" showIcon style={{ marginBottom: 16 }} message="当前租户模式下仅可查看。" />
       )}
       <Descriptions bordered size="small" column={{ xs: 1, md: 2 }}>
         <Descriptions.Item label="申请人">{item.submitter_name}</Descriptions.Item>

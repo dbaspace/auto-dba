@@ -1,6 +1,7 @@
 package middleware
 
 import (
+	"context"
 	"strings"
 
 	"auto-dba/internal/store"
@@ -44,7 +45,22 @@ func resourceLookup(path string) bool {
 	return false
 }
 
+type scopeStore interface {
+	UserIsPlatformAdmin(string) (bool, error)
+	GetTenant(string) (*store.Tenant, error)
+	ResourceOperator(string) bool
+	IsActiveTenantMember(string, string) (bool, error)
+	TicketReviewRole(context.Context, store.TicketReviewActor) store.TicketReviewRole
+}
+
 func ResourceScope(db *store.DB) gin.HandlerFunc {
+	if db == nil {
+		return resourceScope(nil)
+	}
+	return resourceScope(db)
+}
+
+func resourceScope(db scopeStore) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		path := strings.TrimPrefix(c.FullPath(), "/api/v1")
 		imp := IsImpersonating(c)
@@ -80,8 +96,15 @@ func ResourceScope(db *store.DB) gin.HandlerFunc {
 				c.Next()
 				return
 			}
+			if err == nil && ticketReviewRoute(c.Request.Method, path) {
+				if role := TicketReviewRole(c, db); role.CanViewClients() {
+					c.Set(clientReviewOnlyKey, role != store.ReviewBuiltinAdmin)
+					c.Next()
+					return
+				}
+			}
 			if !read || !resourceLookup(path) {
-				c.AbortWithStatusJSON(403, gin.H{"message": "当前租户模式仅开放资源管理，请退出后使用其他功能"})
+				c.AbortWithStatusJSON(403, gin.H{"message": "当前租户模式无权使用此功能，请退出后重试"})
 				return
 			}
 		}

@@ -18,8 +18,12 @@ describe('工作台待办', () => {
     for (const row of [base, tracking, { ...review, status: 'executed' }, { ...review, client_view: 'read_only' as const }]) {
       expect(canApproveTodo(row, false)).toBe(false)
     }
-    expect(canApproveTodo(review, true)).toBe(false)
-    expect(clientTodoLabel(review, true)).toBe('租户模式 · 只读')
+    expect(canApproveTodo(review, true)).toBe(true)
+    expect(clientTodoLabel(review, true)).toBe('待我审批')
+    for (const row of [base, tracking, { ...review, can_approve: false }, { ...review, client_view: 'read_only' as const }]) {
+      expect(canApproveTodo(row, true)).toBe(false)
+      expect(clientTodoLabel(row, true)).toBe('租户模式 · 只读')
+    }
   })
   it('保留原有工单和迁移操作', () => {
     for (const issue_type of ['dml', 'ddl', 'dql', 'resource_apply']) {

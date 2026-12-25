@@ -113,10 +113,11 @@ export default function AppLayout() {
   // 同一租户进出代入模式也要丢弃保活的工单数据和权限。
   const ticketSession = `${user.id}:${tenantId}:${!!user.impersonating}`
   const panelScope = (path: string) =>
-    path === HOME_PATH || path === '/ops/client-access-apply' || path === '/ops/tickets' || path.startsWith('/ops/tickets/')
+    path === HOME_PATH || path === '/ops/client-access-apply' || path === '/ops/tickets' || path.startsWith('/ops/tickets/') || path.startsWith('/ops/migration/')
       ? ticketSession : tenantId
   const authMenus = useAppSelector((s) => s.auth.menus)
-  const menus = useMemo(() => withReleaseMenu(authMenus || []), [authMenus])
+  const reviewOnly = !!user.impersonating && !user.platform_admin
+  const menus = useMemo(() => reviewOnly ? authMenus || [] : withReleaseMenu(authMenus || []), [authMenus, reviewOnly])
   const tabs = useAppSelector((s) => s.tabs.tabs)
   const activeKey = useAppSelector((s) => s.tabs.activeKey)
   const activeTab = useMemo(() => tabs.find((t) => t.key === activeKey), [tabs, activeKey])

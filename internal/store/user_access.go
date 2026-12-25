@@ -1,11 +1,13 @@
 package store
 
 import (
+	"context"
 	"strings"
 )
 
 // UserAccess 登录/Me 一次装配结果：最多 1 次 ListMenus。
 type UserAccess struct {
+	ticketReviewer      bool
 	PlatformAdmin       bool
 	ResourceOperator    bool
 	Menus               []MenuNode
@@ -64,6 +66,12 @@ func (d *DB) BootstrapUserAccessFromUser(u *User, userID, tenantID string, enabl
 	}
 
 	if !platAdmin && out.ResourceOperator {
+		if u == nil {
+			u, _ = d.GetUserByID(userID)
+		}
+		if u != nil && u.ID == userID {
+			out.ticketReviewer = d.TicketReviewRole(context.Background(), TicketReviewActor{UserID: userID, Username: u.Username, TenantID: tenantID, Impersonating: impersonate}).CanViewClients()
+		}
 		defer out.addResourceMenus(all, enabledOnly, impersonate)
 		if impersonate {
 			return out, nil

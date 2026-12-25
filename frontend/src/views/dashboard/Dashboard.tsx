@@ -130,6 +130,7 @@ export default function Dashboard() {
   const user = useAppSelector((s) => s.auth.user)
   const tabActive = useAppSelector((s) => s.tabs.activeKey.split('?')[0] === '/ops/dashboard')
   const impersonating = !!user.impersonating
+  const reviewOnly = impersonating && !user.platform_admin
   const isAdmin = String(user?.role || '').toLowerCase() === 'admin'
   const [filters, setFilters] = useState<Filters>({ status: '', issue_type: '', idc: '', idc_scope: '' })
   const [stats, setStats] = useState<any>(null)
@@ -178,7 +179,7 @@ export default function Dashboard() {
   function goDetail(row: any) {
     const id = row.id || row.issue_id
     if (!id) return
-    if (row.source === 'migration' || row.issue_type === 'migration') {
+    if (row.source === 'migration') {
       navigate(id ? `/ops/migration/${id}` : '/ops/migration')
       return
     }
@@ -260,7 +261,7 @@ export default function Dashboard() {
     }
   }
   async function loadAuditStats(signal: AbortSignal) {
-    if (!isAdmin) {
+    if (!isAdmin || reviewOnly) {
       setAuditStats(null)
       setAuditError(false)
       return
@@ -654,7 +655,7 @@ export default function Dashboard() {
               </div>
             </div>
 
-            <div className="wb-card">
+            {!reviewOnly && <div className="wb-card">
               <div className="wb-head">
                 <span className="wb-head-title">
                   <RocketOutlined className="wb-head-ico" />
@@ -689,7 +690,7 @@ export default function Dashboard() {
                   <span>{draftCount > 0 ? `我的草稿（${draftCount}）` : '我的草稿'}</span>
                 </button>
               </div>
-            </div>
+            </div>}
           </div>
         </div>
 

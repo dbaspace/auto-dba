@@ -486,7 +486,14 @@ func IsAdminRole(role string) bool {
 
 // TenantGuard 对业务 API 强制租户上下文；skipPrefixes 下的路径放行（登录选租户、平台租户治理等）。
 func TenantGuard(db *store.DB, skipPrefixes ...string) gin.HandlerFunc {
-	inner := TenantRequired(db)
+	if db == nil {
+		return tenantGuard(nil, skipPrefixes...)
+	}
+	return tenantGuard(db, skipPrefixes...)
+}
+
+func tenantGuard(db scopeStore, skipPrefixes ...string) gin.HandlerFunc {
+	inner := tenantRequired(db)
 	return func(c *gin.Context) {
 		path := c.Request.URL.Path
 		for _, p := range skipPrefixes {
@@ -519,6 +526,13 @@ func tenantMemberDenied(c *gin.Context) (string, string) {
 // TenantRequired 要求 JWT 含 tid，且用户为该租户有效成员（或平台 impersonate）。
 // X-Tenant-Id 仅校验一致性，不能覆盖 JWT.tid。
 func TenantRequired(db *store.DB) gin.HandlerFunc {
+	if db == nil {
+		return tenantRequired(nil)
+	}
+	return tenantRequired(db)
+}
+
+func tenantRequired(db scopeStore) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		tid := TenantID(c)
 		if tid == "" {
@@ -551,7 +565,9 @@ func TenantRequired(db *store.DB) gin.HandlerFunc {
 				c.Abort()
 				return
 			}
-			if !ok {
+			// 必须由 ResourceScope 先核验路由并设置工单范围，避免单独使用租户校验时扩大可见范围。
+			_, scopedReview := c.Get(clientReviewOnlyKey)
+			if !ok && !scopedReview {
 				c.JSON(http.StatusForbidden, gin.H{"message": "无效的租户模式会话"})
 				c.Abort()
 				return

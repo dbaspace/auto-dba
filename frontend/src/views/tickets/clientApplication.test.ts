@@ -142,6 +142,25 @@ describe('客户端访问申请', () => {
     expect(render('rejected')).toContain('已驳回')
     for (const status of ['executed', 'rejected', 'canceled']) expect(render(status)).not.toContain('aria-current="step"')
   })
+  it('保留原指派并区分实际通过人和驳回人', () => {
+    const render = (status: string) => renderToStaticMarkup(createElement(ClientAccessTicket, {
+      item: {
+        status, ticket_no: 'T1', created_at: '', tenant_id: 'A', submitter_name: 'admin',
+        exec: {
+          defaults: options.defaults, days: 7, reason: '查询', can_cancel: false,
+          reviewed_at: ['then', ''], self_review_stages: [true, false],
+          flow: { template_name: 'ai', current: 1, rejected_by: status === 'rejected' ? 'admin' : '',
+            stages: [{ title: '安全员', assignee: 'admin', approved_by: 'alice' }, { title: '复核', assignee: 'bob' }] },
+          grant_status: '', token_status: '',
+        },
+      }, canApprove: true, acting: false, act: () => {},
+    }))
+    expect(render('pending')).toMatch(/指定 admin.*实际审批 alice.*已通过/)
+    expect(render('pending')).not.toContain('本人审批')
+    expect(render('pending').match(/<button/g)).toHaveLength(2)
+    expect(render('rejected')).toMatch(/指定 bob.*实际审批 admin.*已驳回/)
+    expect(render('rejected')).not.toContain('<button')
+  })
   it('displays grant and PAT outcomes separately, without SQL or execution controls', () => {
     const item = {
       status: 'executed', issue_type: 'client_access_apply', ticket_no: 'T1', created_at: '', tenant_id: 'A', submitter_name: 'requester',

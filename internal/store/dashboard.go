@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"encoding/json"
 	"strconv"
 	"strings"
 	"time"
@@ -26,6 +27,7 @@ type DashboardFilter struct {
 type ClientTodoScope struct {
 	TenantID string
 	ReadOnly bool
+	Role     TicketReviewRole
 }
 
 type DashboardTodoPage struct {
@@ -233,7 +235,7 @@ func (d *DB) DashboardStats(f DashboardFilter) (*DashboardStats, error) {
 	creatorType := map[string]map[string]int{}
 	for _, r := range rows {
 		st.Total++
-		if f.Viewer != "" && (r.Submitter == f.Viewer || r.AssignedTo == f.Viewer) {
+		if f.Viewer != "" && (r.Submitter == f.Viewer || r.AssignedTo == f.Viewer || reviewedClientIssue(&r.Issue, f.ViewerID)) {
 			st.MyTotal++
 		}
 		day := ""
@@ -374,6 +376,9 @@ func (d *DB) DashboardTodosContext(ctx context.Context, f DashboardFilter, viewe
 	if err := ctx.Err(); err != nil {
 		return DashboardTodoPage{}, err
 	}
+	if f.IssueType == IssueTypeClientAccessApply && f.ClientTracking != nil {
+		return paginateTodos(todos, page, pageSize), nil
+	}
 	appendIssueTodos := func(extra []Issue) {
 		for i := range extra {
 			appendIssue(&extra[i], true)
@@ -414,7 +419,10 @@ func (d *DB) DashboardTodosContext(ctx context.Context, f DashboardFilter, viewe
 		return DashboardTodoPage{}, err
 	}
 	for _, m := range migs {
-		if m.Status != StatusPending && m.Status != StatusInit {
+		if _, linked := seen[m.IssueID]; linked {
+			continue
+		}
+		if m.ApprovalStatus != StatusPending || (m.Status != StatusPending && m.Status != StatusInit) {
 			continue
 		}
 		if f.IssueType != "" && f.IssueType != "migration" {
@@ -441,21 +449,27 @@ func clientDashboardTodo(r *Issue, f DashboardFilter, viewer string) (DashboardT
 	if scope == nil {
 		return issueTodo(r), clientTodoVisible(f.ViewerID, viewer, r.AssignedTo, r.Submitter, r.SQLContent)
 	}
-	if scope.TenantID == "" || scope.ReadOnly && r.TenantID != scope.TenantID {
+	if scope.TenantID == "" || (scope.ReadOnly && !scope.Role.CanViewClients() && r.TenantID != scope.TenantID) {
 		return DashboardTodo{}, false
 	}
-	owner, reviewer, _ := ClientIssueRoles(r, f.ViewerID, viewer)
-	if !reviewer && !owner {
+	a, flow, err := ParseClientApplication(r)
+	if err != nil || r.Status != StatusPending {
+		return DashboardTodo{}, false
+	}
+	owner := a.UserID == f.ViewerID && r.Submitter == viewer
+	assigned := a.ReviewerIDs[flow.Current] == f.ViewerID && r.AssignedTo == viewer
+	actor := TicketReviewActor{UserID: f.ViewerID, Username: viewer, TenantID: scope.TenantID, Impersonating: scope.ReadOnly}
+	canApprove := assigned && !scope.ReadOnly || scope.Role.CanReviewClient(actor, a.UserID, r.Submitter)
+	if !canApprove && !owner && !assigned {
 		return DashboardTodo{}, false
 	}
 	todo := issueTodo(r)
-	canApprove := reviewer && !scope.ReadOnly
 	todo.CanApprove = &canApprove
 	switch {
+	case canApprove:
+		todo.ClientView = "review"
 	case scope.ReadOnly:
 		todo.ClientView = "read_only"
-	case reviewer:
-		todo.ClientView = "review"
 	default:
 		todo.ClientView = "submitted"
 	}
@@ -510,6 +524,39 @@ func todoReasonExcerpt(description string) string {
 	return line
 }
 
+func clientReviewHistory(r *Issue) []ClientReviewAudit {
+	if r.IssueType != IssueTypeClientAccessApply || !strings.Contains(r.SQLContent, `"reviews"`) {
+		return nil
+	}
+	var snapshot struct {
+		Reviews []ClientReviewAudit `json:"reviews"`
+	}
+	if json.Unmarshal([]byte(r.SQLContent), &snapshot) != nil {
+		return nil
+	}
+	return snapshot.Reviews
+}
+
+func reviewedClientIssue(r *Issue, userID string) bool {
+	if userID == "" {
+		return false
+	}
+	for _, review := range clientReviewHistory(r) {
+		if review.ActorID == userID {
+			return true
+		}
+	}
+	return false
+}
+
+// 客户端工单推进后 assigned_to 指向下一级，动态应展示刚完成审批的人。
+func lastReviewActor(r *Issue) string {
+	if reviews := clientReviewHistory(r); len(reviews) > 0 && r.Status != StatusCanceled {
+		return reviews[len(reviews)-1].Actor
+	}
+	return r.AssignedTo
+}
+
 func (d *DB) DashboardActivities(f DashboardFilter, limit int) ([]DashboardActivity, error) {
 	if limit <= 0 {
 		limit = 20
@@ -537,19 +584,19 @@ func (d *DB) DashboardActivities(f DashboardFilter, limit int) ([]DashboardActiv
 		if !ut.IsZero() && !ut.Before(cutoff) && r.UpdatedAt != r.CreatedAt {
 			list = append(list, DashboardActivity{
 				At: r.UpdatedAt, EventType: "status_changed", IssueID: r.ID, IssueName: name,
-				Status: r.Status, ActorName: r.AssignedTo, Source: "issue", IssueType: r.IssueType,
+				Status: r.Status, ActorName: lastReviewActor(&r.Issue), Source: "issue", IssueType: r.IssueType,
 				Message: r.TicketNo + " 状态变更为 " + statusLabel(r.Status),
 			})
 		}
 	}
-	migs, err := d.ListMigrations()
-	if err != nil {
-		return nil, err
+	var migs []MigrationTask
+	if f.IssueType == "" || f.IssueType == IssueTypeMigration {
+		migs, err = d.ListMigrations()
+		if err != nil {
+			return nil, err
+		}
 	}
 	for _, m := range migs {
-		if f.IssueType != "" && f.IssueType != "migration" {
-			continue
-		}
 		ct := parseIssueTime(m.CreatedAt)
 		ut := parseIssueTime(m.UpdatedAt)
 		if !ct.IsZero() && !ct.Before(cutoff) {

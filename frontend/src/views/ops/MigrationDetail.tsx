@@ -219,6 +219,7 @@ export default function MigrationDetail() {
   const approvalPending = task?.approval_status === 'pending'
   const canApprove = (() => {
     if (!task || task.approval_status !== 'pending') return false
+    if (typeof task.can_approve === 'boolean') return task.can_approve
     if (isCreator) return false
     if (task.assigned_approver && task.assigned_approver !== me.username) return false
     return true
@@ -326,7 +327,7 @@ export default function MigrationDetail() {
         api.get(`/migration/tasks/${id}/prechecks`),
         api.get(`/migration/tasks/${id}/progress`).catch(() => ({ data: {} })),
       ])
-      const taskVal = t.data.data
+      const taskVal = { ...t.data.data, can_approve: t.data.can_approve }
       setTask(taskVal)
       const taskName = String(taskVal?.name || taskVal?.task_name || '').trim()
       dispatch(updateTabMeta({ key: tabKey(location.pathname, location.search), title: taskName || '迁移任务详情' }))
@@ -431,7 +432,7 @@ export default function MigrationDetail() {
         {task?.error_message && (
           <Alert type="error" showIcon className="mb" message={task.error_message} />
         )}
-        {approvalPending && isCreator ? (
+        {approvalPending && isCreator && !canApprove ? (
           <Alert
             type="info"
             showIcon

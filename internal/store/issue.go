@@ -316,6 +316,11 @@ func (d *DB) ListMemberIssueSummariesContext(ctx context.Context, tenantID, issu
 	}, true)
 }
 
+// ListAllIssueSummaries 内置管理员的全量列表，CDC 参与同一查询、排序与分页，不再补查。
+func (d *DB) ListAllIssueSummaries(ctx context.Context, issueType, status, q string, limit, offset int) ([]Issue, int, error) {
+	return d.listIssueSummariesCounted(ctx, issueSummaryFilter{IssueType: issueType, Status: status, Q: q, ViewAll: true, Limit: limit, Offset: offset}, limit > 0)
+}
+
 // ListPlatformIssueSummaries 按旧列表顺序返回全平台摘要。limit=0 仅用于兼容未请求分页的审计客户端。
 func (d *DB) ListPlatformIssueSummaries(ctx context.Context, issueType, status, q, viewer string, limit, offset int) ([]Issue, int, error) {
 	if err := ctx.Err(); err != nil {

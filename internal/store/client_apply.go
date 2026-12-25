@@ -97,6 +97,7 @@ type ClientApplication struct {
 	Defaults        ClientApplyDefaults `json:"defaults"`
 	ReviewerIDs     []string            `json:"reviewer_ids"`
 	ReviewedAt      []string            `json:"reviewed_at"`
+	Reviews         []ClientReviewAudit `json:"reviews,omitempty"`
 	CustomSources   string              `json:"custom_source_cidrs,omitempty"`
 	AdminSelfReview bool                `json:"admin_self_review,omitempty"`
 	// 只保存提单时已核实的个人渠道指纹。
@@ -486,9 +487,10 @@ func (d *DB) CreateClientApplication(ctx context.Context, it *Issue, a *ClientAp
 	})
 }
 
-func (d *DB) CancelClientApplication(ctx context.Context, id, reason string) error {
+// 每次推进都会更新快照。用户撤销和超时任务均需匹配读取时的版本。
+func (d *DB) CancelClientApplication(ctx context.Context, it *Issue, reason string) error {
 	return d.withApproverTx(ctx, func(tx *sql.Tx) error {
-		r, err := tx.ExecContext(ctx, `UPDATE tbl_issues SET status='canceled', reject_reason=$1,updated_at=$2 WHERE id=$3 AND issue_type=$4 AND status='pending'`, reason, time.Now().UTC().Format(time.RFC3339), id, IssueTypeClientAccessApply)
+		r, err := tx.ExecContext(ctx, `UPDATE tbl_issues SET status='canceled', reject_reason=$1,updated_at=$2 WHERE id=$3 AND issue_type=$4 AND status='pending' AND sql_content=$5`, reason, time.Now().UTC().Format(time.RFC3339), it.ID, IssueTypeClientAccessApply, it.SQLContent)
 		if err != nil {
 			return err
 		}

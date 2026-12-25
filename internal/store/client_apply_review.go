@@ -5,6 +5,8 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"reflect"
+	"strings"
 	"time"
 )
 
@@ -33,9 +35,27 @@ type ClientApplyResult struct {
 
 const ErrClientReviewChanged = ClientApplyError("工单状态或审核级别已变化，请刷新后重试")
 
+const ErrClientReviewForbidden = ClientApplyError("当前账号已无审批权限，请刷新后重试")
+
+// 与审批流同一事务写入，详情接口只返回流程上的实际操作人，不暴露内部账号 ID。
+type ClientReviewAudit struct {
+	ActorID       string `json:"actor_id"`
+	Actor         string `json:"actor"`
+	AssignedID    string `json:"assigned_id"`
+	Assigned      string `json:"assigned"`
+	Source        string `json:"source"`
+	WorkingTenant string `json:"working_tenant"`
+	IssueTenant   string `json:"issue_tenant"`
+	Impersonating bool   `json:"impersonating"`
+	Stage         int    `json:"stage"`
+	Action        string `json:"action"`
+	At            string `json:"at"`
+	Reason        string `json:"reason,omitempty"`
+}
+
 // SaveClientReview 对比锁定行和原始快照，避免同一人连续两级时重复推进。
 // 仅首次终审事务提交成功才把明文交给调用者，所有回滚和重放均返回空串。
-func (d *DB) SaveClientReview(ctx context.Context, it *Issue, actorID string, next *ApprovalFlow, reason string) (ClientApplyResult, string, error) {
+func (d *DB) SaveClientReview(ctx context.Context, it *Issue, actor TicketReviewActor, next *ApprovalFlow, reason string) (ClientApplyResult, string, error) {
 	var result ClientApplyResult
 	var raw string
 	a, old, err := ParseClientApplication(it)
@@ -43,19 +63,24 @@ func (d *DB) SaveClientReview(ctx context.Context, it *Issue, actorID string, ne
 		return result, "", err
 	}
 	idx := old.Current
-	if a.ReviewerIDs[idx] != actorID || !ValidClientReviewer(a.UserID, it.Submitter, actorID, it.AssignedTo, a.AdminSelfReview) ||
-		next == nil || next.Current < 0 || next.Current >= len(old.Stages) || len(next.Stages) != len(old.Stages) {
+	if next == nil || old.Stages[idx].ApprovedBy != "" || old.RejectedBy != "" {
 		return result, "", ErrClientReviewChanged
 	}
-	status := StatusPending
-	switch {
-	case next.RejectedBy == it.AssignedTo && reason != "":
-		status = StatusRejected
-	case next.Stages[idx].ApprovedBy != it.AssignedTo || it.AssignedTo == "":
-		return result, "", ErrClientReviewChanged
-	case idx == len(old.Stages)-1 && next.Current == idx:
-		status = StatusExecuted
-	case next.Current != idx+1:
+	designated := a.ReviewerIDs[idx] == actor.UserID && it.AssignedTo == actor.Username && !actor.Impersonating
+	status, action := StatusPending, "approved"
+	if strings.TrimSpace(reason) != "" {
+		status, action = StatusRejected, "rejected"
+		old.RejectedBy, old.RejectedTitle = actor.Username, old.Stages[idx].Title
+	} else {
+		old.Stages[idx].ApprovedBy = actor.Username
+		if idx == len(old.Stages)-1 {
+			status = StatusExecuted
+		} else {
+			old.Current++
+		}
+	}
+	// 仅允许当前一级的结果变化，禁止改写原指定人、候选或后续级别。
+	if !reflect.DeepEqual(old, next) {
 		return result, "", ErrClientReviewChanged
 	}
 	encoded, err := EncodeApprovalFlow(next)
@@ -63,20 +88,25 @@ func (d *DB) SaveClientReview(ctx context.Context, it *Issue, actorID string, ne
 		return result, "", err
 	}
 	err = d.withApproverTx(ctx, func(tx *sql.Tx) error {
-		var state, flow, assigned, snapshot, previous string
-		err := tx.QueryRowContext(ctx, `SELECT status,approval_flow,assigned_to,sql_content,COALESCE(execute_result,'') FROM tbl_issues
- WHERE id=$1 AND issue_type=$2 AND tenant_id=$3 AND submitter=$4 FOR UPDATE`, it.ID, IssueTypeClientAccessApply, it.TenantID, it.Submitter).Scan(&state, &flow, &assigned, &snapshot, &previous)
+		var state, flow, assigned, snapshot string
+		err := tx.QueryRowContext(ctx, `SELECT status,approval_flow,assigned_to,sql_content FROM tbl_issues
+ WHERE id=$1 AND issue_type=$2 AND tenant_id=$3 AND submitter=$4 FOR UPDATE`, it.ID, IssueTypeClientAccessApply, it.TenantID, it.Submitter).Scan(&state, &flow, &assigned, &snapshot)
 		if err != nil {
 			return err
-		}
-		if state == StatusExecuted && status == StatusExecuted && assigned == it.AssignedTo {
-			return json.Unmarshal([]byte(previous), &result)
 		}
 		if state != StatusPending || assigned != it.AssignedTo || flow != it.ApprovalFlow || snapshot != it.SQLContent {
 			return ErrClientReviewChanged
 		}
-		if err := lockClientAccount(ctx, tx, actorID, it.AssignedTo); err != nil {
-			return err
+		if err := lockClientAccount(ctx, tx, actor.UserID, actor.Username); err != nil {
+			return ErrClientReviewForbidden
+		}
+		source := "designated"
+		if !designated {
+			role := lookupReviewRole(ctx, tx, actor)
+			if !role.CanReviewClient(actor, a.UserID, it.Submitter) {
+				return ErrClientReviewForbidden
+			}
+			source = string(role)
 		}
 		if status == StatusExecuted {
 			if err := checkClientEligibility(ctx, tx, it, a); err != nil {
@@ -86,13 +116,15 @@ func (d *DB) SaveClientReview(ctx context.Context, it *Issue, actorID string, ne
 		now := time.Now().UTC()
 		at := now.Format(time.RFC3339)
 		a.ReviewedAt[idx] = at
+		a.Reviews = append(a.Reviews, ClientReviewAudit{ActorID: actor.UserID, Actor: actor.Username, AssignedID: a.ReviewerIDs[idx], Assigned: it.AssignedTo, Source: source,
+			WorkingTenant: actor.TenantID, IssueTenant: it.TenantID, Impersonating: actor.Impersonating, Stage: idx, Action: action, At: at, Reason: reason})
 		data, err := json.Marshal(a)
 		if err != nil {
 			return err
 		}
 		exec := ""
 		if status == StatusExecuted {
-			result, raw, err = d.issueClientGrant(ctx, tx, it, a, now)
+			result, raw, err = d.issueClientGrant(ctx, tx, it, a, actor.Username, now)
 			if err != nil {
 				return err
 			}
@@ -118,7 +150,7 @@ func (d *DB) SaveClientReview(ctx context.Context, it *Issue, actorID string, ne
 	return result, raw, nil
 }
 
-func (d *DB) issueClientGrant(ctx context.Context, tx *sql.Tx, it *Issue, a *ClientApplication, now time.Time) (ClientApplyResult, string, error) {
+func (d *DB) issueClientGrant(ctx context.Context, tx *sql.Tx, it *Issue, a *ClientApplication, reviewer string, now time.Time) (ClientApplyResult, string, error) {
 	var zero ClientApplyResult
 	defaults, custom, err := ClientApplySettings(a.CustomSources)
 	if err != nil || custom != a.CustomSources || defaults.Sources != a.Defaults.Sources || defaults.Scopes != a.Defaults.Scopes {
@@ -126,7 +158,7 @@ func (d *DB) issueClientGrant(ctx context.Context, tx *sql.Tx, it *Issue, a *Cli
 	}
 	at := now.Format(time.RFC3339)
 	expires := ClampNewPATExpiry("", a.Days, now)
-	g := &ClientAccessGrant{ID: clientGrantPrefix + it.ID, UserID: a.UserID, TenantID: it.TenantID, CreatedBy: it.AssignedTo, Remark: "客户端访问申请-" + it.TicketNo,
+	g := &ClientAccessGrant{ID: clientGrantPrefix + it.ID, UserID: a.UserID, TenantID: it.TenantID, CreatedBy: reviewer, Remark: "客户端访问申请-" + it.TicketNo,
 		Status: ClientAccessStatusActive, Scopes: defaults.Scopes, SourceCIDRs: defaults.Sources, CreatedAt: at, UpdatedAt: at, ExpiresAt: expires}
 	if err := insertClientGrant(ctx, tx, g); err != nil {
 		return zero, "", err

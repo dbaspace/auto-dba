@@ -5,7 +5,6 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
-	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -52,13 +51,8 @@ func canConfigureClientTemplate(ctx context.Context, q clientTemplateQuery, tena
 	if name != actor.Username || previewLoginBlocked(disabled, failed, locked, cooldown, time.Now().UTC()) {
 		return false, nil
 	}
-	if IsBuiltinAdminUser(&User{Username: name}) || dba {
+	if reviewRole(name, whitelist, dba).CanViewClients() {
 		return true, nil
-	}
-	for _, n := range ParseApproverWhitelist(whitelist) {
-		if strings.EqualFold(name, n) {
-			return true, nil
-		}
 	}
 	// 与 AttachTenantAdminNames 和 UserIsTenantAdmin 使用相同的有效成员角色判断。
 	for _, roleID := range decodeRoleIDs(roles) {

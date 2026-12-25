@@ -544,7 +544,8 @@ func (s *Service) Resume(ctx context.Context) error {
 	return nil
 }
 
-func (s *Service) AttachApproval(it *store.Issue, by, opinion, policyID, alertID string) error {
+// PrepareApproval 只生成审批后的正文，由工单状态变更一并保存。
+func (s *Service) PrepareApproval(it *store.Issue, by, opinion, policyID, alertID string) error {
 	p, err := cloud.ParsePayload(it.SQLContent)
 	if err != nil {
 		return err
@@ -554,5 +555,5 @@ func (s *Service) AttachApproval(it *store.Issue, by, opinion, policyID, alertID
 	}
 	p.Approval = cloud.Approval{By: by, At: time.Now().UTC().Format(time.RFC3339), Opinion: opinion, PolicyID: policyID, AlertID: alertID}
 	it.SQLContent = p.JSON()
-	return s.DB.UpdateIssueSQL(it.ID, it.SQLContent)
+	return nil
 }

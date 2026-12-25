@@ -165,6 +165,7 @@ type ProxyApproval = {
 }
 
 function proxyRoleLabel(role: string) {
+  if (role === 'builtin_admin') return '内置管理员'
   if (role === 'platform_admin') return '平台管理员'
   if (role === 'whitelist') return '审核白名单'
   if (role === 'dba_tenant') return 'dba 租户'
@@ -918,12 +919,7 @@ export default function TicketDetail() {
     return fields
   }, [item, inst, dbType, dbEnv, dbPath, createdbExtra, dqlExtra, resourceApplyExtra, accessDomains, envByInstanceId, envByHost, cdcBrief])
 
-  const canApprove = useMemo(() => {
-    if (item?.status !== 'pending') return false
-    if (canApproveFlag) return true
-    if (isPrivileged()) return true
-    return String(item?.assigned_to || '').toLowerCase() === String(me.username || '').toLowerCase()
-  }, [item, canApproveFlag])
+  const canApprove = item?.status === 'pending' && canApproveFlag
 
   const canCancel = useMemo(() => {
     if (item?.status !== 'pending') return false
@@ -1304,7 +1300,7 @@ export default function TicketDetail() {
       const { data } = await api.get('/tickets/' + params.id, { silent: true })
       setItem(data.data ? {...data.data, ddl_match:data.ddl_match} : null)
       setNotifyAudits(Array.isArray(data.notify_audits) ? data.notify_audits : [])
-      setCanApproveFlag(Boolean(data.can_approve))
+      setCanApproveFlag(data.can_approve === true)
       setCanStop(Boolean(data.can_stop))
       setCanTransferFlag(Boolean(data.can_transfer))
       setInst(null)
@@ -1320,6 +1316,7 @@ export default function TicketDetail() {
       }
     } catch (err: any) {
       setItem(null)
+      setCanApproveFlag(false)
       setNotifyAudits(null)
       const status = err?.response?.status
       const msg = err?.response?.data?.message || err?.message || '加载失败'
@@ -1603,6 +1600,10 @@ export default function TicketDetail() {
       await load()
     } catch (err: any) {
       if (err !== 'cancel' && err !== 'close') {
+        if (['approve', 'reject'].includes(kind) && [403, 404, 409].includes(err.response?.status)) {
+          setCanApproveFlag(false)
+          await load()
+        }
         message.error(err.response?.data?.message || err.message || '操作失败')
       }
     } finally {
@@ -1610,14 +1611,16 @@ export default function TicketDetail() {
     }
   }
 
+  const detailTabActive = !!params.id && activeKey.split('?')[0] === `/ops/tickets/${params.id}`
   useEffect(() => {
-    load()
+    if (!detailTabActive) return
+    setCanApproveFlag(false)
+    void load()
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [])
+  }, [detailTabActive, params.id])
 
   // 待审批、已通过、执行中时静默刷新，终态后停止。页签切走或浏览器在后台时不请求。
   const detailLive = waitingForDelivery(item) || item?.status === 'pending' || item?.status === 'approved' || item?.status === 'running'
-  const detailTabActive = !!params.id && activeKey.split('?')[0] === `/ops/tickets/${params.id}`
   useEffect(() => {
     if (!detailLive || !detailTabActive || !params.id) return
     let timer = 0
@@ -1631,15 +1634,19 @@ export default function TicketDetail() {
         const next = data.data
         if (!next) return
         setItem({...next,ddl_match:data.ddl_match})
-        if (typeof data.can_approve === 'boolean') setCanApproveFlag(data.can_approve)
+        setCanApproveFlag(data.can_approve === true)
         if (typeof data.can_stop === 'boolean') setCanStop(data.can_stop)
         if (typeof data.can_transfer === 'boolean') setCanTransferFlag(data.can_transfer)
         if (!stillLive(next.status) && !waitingForDelivery(next)) {
           window.clearInterval(timer)
           timer = 0
         }
-      } catch {
-        /* ignore */
+      } catch (err: any) {
+        if (!stopped && [401, 403, 404].includes(err.response?.status)) {
+          setCanApproveFlag(false)
+          setItem(null)
+          setLoadError('工单不存在或已无权查看')
+        }
       }
     }
     const start = (immediate: boolean) => {

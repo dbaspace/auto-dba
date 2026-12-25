@@ -1378,7 +1378,8 @@ func (h *TicketHandler) List(c *gin.Context) {
 		c.JSON(http.StatusUnauthorized, gin.H{"message": "缺少工单查看人身份"})
 		return
 	}
-	global := h.canViewPlatformWorkbench(c)
+	role := middleware.TicketReviewRole(c, h.Store)
+	global := role.CanViewClients() || h.canViewPlatformWorkbench(c)
 	tid := middleware.TenantID(c)
 	if !global && tid == "" {
 		c.JSON(http.StatusBadRequest, gin.H{"message": "请先选择租户"})
@@ -1394,7 +1395,12 @@ func (h *TicketHandler) List(c *gin.Context) {
 	var list []store.Issue
 	var total int
 	var err error
-	if global {
+	if middleware.ClientReviewOnly(c) {
+		typ = store.IssueTypeClientAccessApply
+	}
+	if role == store.ReviewBuiltinAdmin {
+		list, total, err = h.Store.ListAllIssueSummaries(ctx, typ, status, q, size, (page-1)*size)
+	} else if global {
 		list, total, err = h.Store.ListPlatformIssueSummaries(ctx, typ, status, q, user, size, (page-1)*size)
 	} else {
 		list, total, err = h.Store.ListMemberIssueSummariesContext(ctx, tid, typ, status, q, user, middleware.IsPrivileged(middleware.Role(c)), size, (page-1)*size)
@@ -1444,7 +1450,7 @@ func (h *TicketHandler) fillTicketListFields(ctx context.Context, list []store.I
 }
 
 func (h *TicketHandler) GetDetail(c *gin.Context) {
-	it, err := h.loadIssueWithClientVisibility(c, c.Param("id"), clientVisibleDetail)
+	it, err := h.loadReviewIssue(c, c.Param("id"), clientVisibleDetail)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"message": err.Error()})
 		return
@@ -1461,7 +1467,7 @@ func (h *TicketHandler) GetDetail(c *gin.Context) {
 		h.clientApplyDetail(c, it)
 		return
 	}
-	canApprove := it.Status == store.StatusPending && h.actorCanApproveIssue(c, it)
+	canApprove := it.Status == store.StatusPending && h.canReviewTicket(c, it)
 	canTransfer := it.Status == store.StatusPending && strings.EqualFold(it.Submitter, middleware.Username(c))
 	canStop := it.Status == store.StatusRunning && h.actorCanStopIssue(c, it)
 	notifyAudits, aerr := h.Store.ListNotifyAuditsByTicket(it.TicketNo, 20)
@@ -1523,8 +1529,20 @@ func (h *TicketHandler) GetDetail(c *gin.Context) {
 	})
 }
 
+func saveIssueReview(c *gin.Context, db *store.DB, before, next *store.Issue, status, reason string) bool {
+	if err := db.SaveIssueReview(c.Request.Context(), before, next, status, reason); err != nil {
+		if errors.Is(err, store.ErrIssueReviewChanged) {
+			c.JSON(http.StatusConflict, gin.H{"message": err.Error()})
+		} else {
+			c.JSON(http.StatusInternalServerError, gin.H{"message": err.Error()})
+		}
+		return false
+	}
+	return true
+}
+
 func (h *TicketHandler) Approve(c *gin.Context) {
-	it, err := h.loadIssueForActor(c, c.Param("id"))
+	it, err := h.loadReviewIssue(c, c.Param("id"), clientVisibleIssue)
 	if err != nil || it == nil {
 		c.JSON(http.StatusNotFound, gin.H{"message": "工单不存在"})
 		return
@@ -1534,11 +1552,11 @@ func (h *TicketHandler) Approve(c *gin.Context) {
 		return
 	}
 	if it.Status != store.StatusPending {
-		c.JSON(http.StatusBadRequest, gin.H{"message": "仅待审批工单可批准"})
+		c.JSON(http.StatusConflict, gin.H{"message": store.ErrIssueReviewChanged.Error()})
 		return
 	}
 	user := middleware.Username(c)
-	if !h.actorCanApproveIssue(c, it) {
+	if !h.canReviewTicket(c, it) {
 		msg := "仅指定审批人、超级审核白名单或管理员可批准"
 		if m := h.dqlPhaseDenyMessage(it); m != "" {
 			msg = m
@@ -1548,6 +1566,7 @@ func (h *TicketHandler) Approve(c *gin.Context) {
 		c.JSON(http.StatusForbidden, gin.H{"message": msg})
 		return
 	}
+	before := *it
 	h.recordProxyApproval(c, it, user, "approved")
 	if flow := store.ParseApprovalFlow(it.ApprovalFlow); flow != nil {
 		advanced, passed, nextTitle, nextAssignee, aerr := advanceApprovalFlow(flow, user)
@@ -1566,11 +1585,10 @@ func (h *TicketHandler) Approve(c *gin.Context) {
 			it.AssignedTo = nextAssignee
 			line = approvalFlowHistoryLine(fmt.Sprintf("%s已通过 by=%s next=%s(%s)", passed, user, nextTitle, nextAssignee))
 			hist := store.AppendAssigneeTransferHistory(it.AssigneeTransferHistory, line)
-			if err := h.Store.UpdateIssueApprovalFlow(it.ID, it.AssignedTo, hist, it.ApprovalFlow); err != nil {
-				c.JSON(http.StatusInternalServerError, gin.H{"message": err.Error()})
+			it.AssigneeTransferHistory = hist
+			if !saveIssueReview(c, h.Store, &before, it, store.StatusPending, it.RejectReason) {
 				return
 			}
-			it.AssigneeTransferHistory = hist
 			NotifyIssueStageAdvancedAsync(h.Store, h.Secret, it, passed, nextTitle)
 			c.JSON(http.StatusOK, gin.H{
 				"data":    it,
@@ -1579,10 +1597,6 @@ func (h *TicketHandler) Approve(c *gin.Context) {
 			return
 		}
 		hist := store.AppendAssigneeTransferHistory(it.AssigneeTransferHistory, line)
-		if err := h.Store.UpdateIssueApprovalFlow(it.ID, it.AssignedTo, hist, it.ApprovalFlow); err != nil {
-			c.JSON(http.StatusInternalServerError, gin.H{"message": err.Error()})
-			return
-		}
 		it.AssigneeTransferHistory = hist
 	} else if it.IssueType == store.IssueTypeDQL {
 		exBefore, _ := parseDQLApprovalExtra(it.NeedRollback)
@@ -1609,20 +1623,16 @@ func (h *TicketHandler) Approve(c *gin.Context) {
 				fmt.Sprintf("dql_%s_approved by=%s next=%s(%s) at=%s",
 					prevPhase, user, nextPhase, it.AssignedTo, time.Now().UTC().Format(time.RFC3339)),
 			)
-			if err := h.Store.UpdateIssueAssigneeAndRollback(it.ID, it.AssignedTo, hist, it.NeedRollback); err != nil {
-				c.JSON(http.StatusInternalServerError, gin.H{"message": err.Error()})
+			it.AssigneeTransferHistory = hist
+			if !saveIssueReview(c, h.Store, &before, it, store.StatusPending, it.RejectReason) {
 				return
 			}
-			it.AssigneeTransferHistory = hist
 			NotifyIssueAssigneeChangedAsync(h.Store, h.Secret, it)
 			c.JSON(http.StatusOK, gin.H{
 				"data":    it,
 				"message": fmt.Sprintf("%s已通过，等待%s（%s）", dqlPhaseLabel(prevPhase), dqlPhaseLabel(nextPhase), it.AssignedTo),
 			})
 			return
-		}
-		if strings.TrimSpace(it.NeedRollback) != "" {
-			_ = h.Store.UpdateIssueNeedRollback(it.ID, it.NeedRollback)
 		}
 	}
 	if store.IsCloudIssueType(it.IssueType) && h.Cloud != nil {
@@ -1634,22 +1644,12 @@ func (h *TicketHandler) Approve(c *gin.Context) {
 		if opinion == "" {
 			opinion = "审批通过"
 		}
-		if err := h.Cloud.AttachApproval(it, user, opinion, "", ""); err != nil {
+		if err := h.Cloud.PrepareApproval(it, user, opinion, "", ""); err != nil {
 			c.JSON(http.StatusBadRequest, gin.H{"message": err.Error()})
 			return
 		}
 	}
-	if ticketexec.ShouldAutoRun(it.IssueType) && strings.TrimSpace(it.ScheduledAt) != "" {
-		err = h.Store.ApproveScheduledIssue(c.Request.Context(), it.ID, it.ScheduledAt)
-	} else {
-		err = h.Store.UpdateIssueStatus(it.ID, store.StatusApproved, "")
-	}
-	if errors.Is(err, store.ErrScheduleChanged) {
-		c.JSON(http.StatusConflict, gin.H{"message": err.Error()})
-		return
-	}
-	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"message": err.Error()})
+	if !saveIssueReview(c, h.Store, &before, it, store.StatusApproved, "") {
 		return
 	}
 	if store.IssueHasSQLVersion(it.IssueType) {
@@ -1668,7 +1668,7 @@ func (h *TicketHandler) Approve(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, gin.H{"message": "工单已通过，但启动 CDC 任务失败: " + err.Error()})
 		return
 	}
-	if err := h.syncMigrationAfterIssue(it, store.StatusApproved); err != nil {
+	if err := h.syncMigrationAfterIssue(it, store.StatusApproved, user); err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"message": "工单已通过，但启动迁移任务失败: " + err.Error()})
 		return
 	}
@@ -1701,7 +1701,7 @@ func (h *TicketHandler) Approve(c *gin.Context) {
 }
 
 func (h *TicketHandler) Reject(c *gin.Context) {
-	it, err := h.loadIssueForActor(c, c.Param("id"))
+	it, err := h.loadReviewIssue(c, c.Param("id"), clientVisibleIssue)
 	if err != nil || it == nil {
 		c.JSON(http.StatusNotFound, gin.H{"message": "工单不存在"})
 		return
@@ -1715,11 +1715,11 @@ func (h *TicketHandler) Reject(c *gin.Context) {
 	}
 	_ = c.ShouldBindJSON(&req)
 	if it.Status != store.StatusPending {
-		c.JSON(http.StatusBadRequest, gin.H{"message": "仅待审批工单可驳回"})
+		c.JSON(http.StatusConflict, gin.H{"message": store.ErrIssueReviewChanged.Error()})
 		return
 	}
 	user := middleware.Username(c)
-	if !h.actorCanApproveIssue(c, it) {
+	if !h.canReviewTicket(c, it) {
 		msg := "仅指定审批人、超级审核白名单或管理员可驳回"
 		if m := h.dqlPhaseDenyMessage(it); m != "" {
 			msg = m
@@ -1729,6 +1729,7 @@ func (h *TicketHandler) Reject(c *gin.Context) {
 		c.JSON(http.StatusForbidden, gin.H{"message": msg})
 		return
 	}
+	before := *it
 	h.recordProxyApproval(c, it, user, "rejected")
 	if flow := store.ParseApprovalFlow(it.ApprovalFlow); flow != nil {
 		title := markApprovalFlowRejected(flow, user)
@@ -1740,25 +1741,14 @@ func (h *TicketHandler) Reject(c *gin.Context) {
 		it.ApprovalFlow = raw
 		line := approvalFlowHistoryLine("驳回 " + title + " by=" + user)
 		hist := store.AppendAssigneeTransferHistory(it.AssigneeTransferHistory, line)
-		if err := h.Store.UpdateIssueApprovalFlow(it.ID, it.AssignedTo, hist, it.ApprovalFlow); err != nil {
-			c.JSON(http.StatusInternalServerError, gin.H{"message": err.Error()})
-			return
-		}
 		it.AssigneeTransferHistory = hist
 	} else if it.IssueType == store.IssueTypeDQL {
 		if err := markDQLRejected(it, user); err != nil {
 			c.JSON(http.StatusBadRequest, gin.H{"message": err.Error()})
 			return
 		}
-		if strings.TrimSpace(it.NeedRollback) != "" {
-			if err := h.Store.UpdateIssueNeedRollback(it.ID, it.NeedRollback); err != nil {
-				c.JSON(http.StatusInternalServerError, gin.H{"message": err.Error()})
-				return
-			}
-		}
 	}
-	if err := h.Store.UpdateIssueStatus(it.ID, store.StatusRejected, req.Reason); err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"message": err.Error()})
+	if !saveIssueReview(c, h.Store, &before, it, store.StatusRejected, req.Reason) {
 		return
 	}
 	it.Status = store.StatusRejected
@@ -1767,7 +1757,7 @@ func (h *TicketHandler) Reject(c *gin.Context) {
 	_ = h.syncArchiveAfterIssue(it, store.StatusRejected)
 	_ = h.syncFlashbackAfterIssue(c.Request.Context(), it, store.StatusRejected)
 	_ = h.syncCDCAfterIssue(it, store.StatusRejected)
-	_ = h.syncMigrationAfterIssue(it, store.StatusRejected)
+	_ = h.syncMigrationAfterIssue(it, store.StatusRejected, user)
 	c.JSON(http.StatusOK, gin.H{"ok": true})
 }
 
@@ -1981,7 +1971,7 @@ func (h *TicketHandler) cancelIssue(ctx context.Context, it *store.Issue, reason
 		return nil
 	}
 	if it.IssueType == store.IssueTypeClientAccessApply {
-		return h.Store.CancelClientApplication(ctx, it.ID, reason)
+		return h.Store.CancelClientApplication(ctx, it, reason)
 	}
 	if err := h.Store.UpdateIssueStatus(it.ID, store.StatusCanceled, reason); err != nil {
 		return err
@@ -1989,7 +1979,7 @@ func (h *TicketHandler) cancelIssue(ctx context.Context, it *store.Issue, reason
 	_ = h.syncArchiveAfterIssue(it, store.StatusCanceled)
 	_ = h.syncFlashbackAfterIssue(ctx, it, store.StatusCanceled)
 	_ = h.syncCDCAfterIssue(it, store.StatusCanceled)
-	_ = h.syncMigrationAfterIssue(it, store.StatusCanceled)
+	_ = h.syncMigrationAfterIssue(it, store.StatusCanceled, "")
 	return nil
 }
 
@@ -2075,7 +2065,7 @@ func (h *TicketHandler) Execute(c *gin.Context) {
 		return
 	}
 	if it.IssueType == store.IssueTypeMigration {
-		if err := h.syncMigrationAfterIssue(it, store.StatusApproved); err != nil {
+		if err := h.syncMigrationAfterIssue(it, store.StatusApproved, ""); err != nil {
 			c.JSON(http.StatusInternalServerError, gin.H{"message": err.Error()})
 			return
 		}
@@ -2292,6 +2282,24 @@ func (h *TicketHandler) syncCDCAfterIssue(it *store.Issue, issueStatus string) e
 	if len(list) == 0 {
 		return nil
 	}
+	var engine cdcReviewEngine
+	if h.CDC != nil {
+		engine = h.CDC
+	}
+	return applyCDCReview(h.Store, engine, h.applyCDCInBackground, it, list, issueStatus)
+}
+
+type cdcReviewStore interface {
+	UpdateCDCStatus(string, string, string) error
+	InsertCDCLog(*store.CDCSyncLog) error
+	UpdateIssueStatus(string, string, string) error
+}
+type cdcReviewEngine interface {
+	Apply(context.Context, string, string) error
+	ApplyInBackground(string, time.Duration, func(error)) bool
+}
+
+func applyCDCReview(db cdcReviewStore, engine cdcReviewEngine, backgroundApply func(string, []string), it *store.Issue, list []store.CDCTask, issueStatus string) error {
 	var last error
 	started := 0
 	var background []string
@@ -2299,11 +2307,11 @@ func (h *TicketHandler) syncCDCAfterIssue(it *store.Issue, issueStatus string) e
 		t := &list[i]
 		switch issueStatus {
 		case store.StatusRejected:
-			if err := h.Store.UpdateCDCStatus(t.ID, store.StatusRejected, store.StatusRejected); err != nil {
+			if err := db.UpdateCDCStatus(t.ID, store.StatusRejected, store.StatusRejected); err != nil {
 				last = err
 			}
 		case store.StatusCanceled:
-			if err := h.Store.UpdateCDCStatus(t.ID, store.StatusCanceled, store.StatusCanceled); err != nil {
+			if err := db.UpdateCDCStatus(t.ID, store.StatusCanceled, store.StatusCanceled); err != nil {
 				last = err
 			}
 		case store.StatusApproved:
@@ -2314,13 +2322,13 @@ func (h *TicketHandler) syncCDCAfterIssue(it *store.Issue, issueStatus string) e
 					next = store.StatusRunning
 				}
 			}
-			if err := h.Store.UpdateCDCStatus(t.ID, next, store.StatusApproved); err != nil {
+			if err := db.UpdateCDCStatus(t.ID, next, store.StatusApproved); err != nil {
 				last = err
 				continue
 			}
 			started++
-			if h.CDC != nil && (t.TaskType == "init" || t.TaskType == "add_table" || t.TaskType == "alter_schema" || t.TaskType == "remove_table" || t.TaskType == "delete_task" || t.TaskType == "config_patch") {
-				_ = h.Store.InsertCDCLog(&store.CDCSyncLog{
+			if engine != nil && (t.TaskType == "init" || t.TaskType == "add_table" || t.TaskType == "alter_schema" || t.TaskType == "remove_table" || t.TaskType == "delete_task" || t.TaskType == "config_patch") {
+				_ = db.InsertCDCLog(&store.CDCSyncLog{
 					TaskID: t.ID, Level: "INFO", Step: "orchestrate",
 					Message: "approval passed, start execution",
 				})
@@ -2331,7 +2339,7 @@ func (h *TicketHandler) syncCDCAfterIssue(it *store.Issue, issueStatus string) e
 					continue
 				}
 				ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
-				err := h.CDC.Apply(ctx, t.ID, "")
+				err := engine.Apply(ctx, t.ID, "")
 				cancel()
 				if err != nil {
 					last = err
@@ -2341,17 +2349,17 @@ func (h *TicketHandler) syncCDCAfterIssue(it *store.Issue, issueStatus string) e
 	}
 	if len(background) > 0 {
 		if last == nil {
-			h.applyCDCInBackground(it.ID, background)
+			backgroundApply(it.ID, background)
 		} else {
 			for _, id := range background {
-				h.CDC.ApplyInBackground(id, cdc.AlterSchemaApplyTimeout, nil)
+				engine.ApplyInBackground(id, cdc.AlterSchemaApplyTimeout, nil)
 			}
 		}
 		return last
 	}
 	// 任务已全部触发且执行没有报错时，工单不再停在「已通过」，避免待执行超时邮件。
 	if issueStatus == store.StatusApproved && started > 0 && last == nil {
-		if err := h.Store.UpdateIssueStatus(it.ID, store.StatusExecuted, ""); err != nil {
+		if err := db.UpdateIssueStatus(it.ID, store.StatusExecuted, ""); err != nil {
 			return err
 		}
 		it.Status = store.StatusExecuted
@@ -2402,7 +2410,7 @@ func (h *TicketHandler) migEngine() *dbmig.Engine {
 	return dbmig.New(h.Store, h.Secret)
 }
 
-func (h *TicketHandler) syncMigrationAfterIssue(it *store.Issue, issueStatus string) error {
+func (h *TicketHandler) syncMigrationAfterIssue(it *store.Issue, issueStatus, reviewer string) error {
 	if it == nil || it.IssueType != store.IssueTypeMigration {
 		return nil
 	}
@@ -2413,39 +2421,51 @@ func (h *TicketHandler) syncMigrationAfterIssue(it *store.Issue, issueStatus str
 	if t == nil {
 		return nil
 	}
+	return applyMigrationReview(h.Store, t, issueStatus, reviewer, it.AssignedTo, func(id string) error {
+		return h.migEngine().Start(id)
+	})
+}
+
+type migrationReviewStore interface {
+	UpdateMigration(*store.MigrationTask) error
+	AddMigrationLog(string, string, string) error
+}
+
+func applyMigrationReview(db migrationReviewStore, t *store.MigrationTask, issueStatus, reviewer, assigned string, start func(string) error) error {
+	if reviewer != "" {
+		t.ApprovedBy = reviewer
+	}
 	switch issueStatus {
 	case store.StatusRejected:
 		t.ApprovalStatus = store.StatusRejected
 		t.Status = store.StatusCanceled
 		t.ErrorMessage = "审批已驳回"
-		_ = h.Store.AddMigrationLog(t.ID, "WARN", "审批已驳回")
-		return h.Store.UpdateMigration(t)
+		_ = db.AddMigrationLog(t.ID, "WARN", "审批已驳回")
+		return db.UpdateMigration(t)
 	case store.StatusCanceled:
 		t.ApprovalStatus = store.StatusCanceled
 		t.Status = store.StatusCanceled
 		t.ErrorMessage = "审批已撤销"
-		_ = h.Store.AddMigrationLog(t.ID, "WARN", "审批已撤销")
-		return h.Store.UpdateMigration(t)
+		_ = db.AddMigrationLog(t.ID, "WARN", "审批已撤销")
+		return db.UpdateMigration(t)
 	case store.StatusApproved:
 		t.ApprovalStatus = store.StatusApproved
-		t.ApprovedBy = it.AssignedTo
+		if t.ApprovedBy == "" {
+			t.ApprovedBy = assigned
+		}
 		if t.StartMode == "scheduled" {
 			t.Status = store.StatusScheduled
-			if err := h.Store.UpdateMigration(t); err != nil {
+			if err := db.UpdateMigration(t); err != nil {
 				return err
 			}
-			_ = h.Store.AddMigrationLog(t.ID, "INFO", "审批已通过，等待定时启动")
+			_ = db.AddMigrationLog(t.ID, "INFO", "审批已通过，等待定时启动")
 			return nil
 		}
-		if err := h.Store.UpdateMigration(t); err != nil {
+		if err := db.UpdateMigration(t); err != nil {
 			return err
 		}
-		_ = h.Store.AddMigrationLog(t.ID, "INFO", "审批已通过，开始执行")
-		eng := h.migEngine()
-		if eng == nil {
-			return nil
-		}
-		return eng.Start(t.ID)
+		_ = db.AddMigrationLog(t.ID, "INFO", "审批已通过，开始执行")
+		return start(t.ID)
 	default:
 		return nil
 	}
@@ -3023,15 +3043,41 @@ func (h *TicketHandler) recordProxyApproval(c *gin.Context, it *store.Issue, act
 	if actor == "" || designated == "" || strings.EqualFold(actor, designated) {
 		return
 	}
-	role := h.proxyApprovalRole(c, actor)
+	role := string(middleware.TicketReviewRole(c, h.Store))
+	if role != string(store.ReviewBuiltinAdmin) {
+		role = h.proxyApprovalRole(c, actor)
+	}
 	if role == "" {
 		return
 	}
 	hist := store.AppendAssigneeTransferHistory(it.AssigneeTransferHistory, store.FormatProxyApprovalLine(actor, designated, role, action))
-	if err := h.Store.UpdateIssueAssignee(it.ID, it.AssignedTo, hist); err != nil {
-		return
-	}
 	it.AssigneeTransferHistory = hist
+}
+
+// 仅详情和审批使用，执行、转派等动作仍走原来的权限判断。
+func (h *TicketHandler) canReviewTicket(c *gin.Context, it *store.Issue) bool {
+	if middleware.IsPATAuth(c) || middleware.ClientReviewOnly(c) || it == nil || it.IssueType == store.IssueTypeClientAccessApply || it.Status != store.StatusPending {
+		return false
+	}
+	return middleware.TicketReviewRole(c, h.Store) == store.ReviewBuiltinAdmin || h.actorCanApproveIssue(c, it)
+}
+
+func (h *TicketHandler) loadReviewIssue(c *gin.Context, id string, visible func(*gin.Context, *store.Issue) *store.Issue) (*store.Issue, error) {
+	role := middleware.TicketReviewRole(c, h.Store)
+	if role == store.ReviewBuiltinAdmin || middleware.ClientReviewOnly(c) {
+		it, err := h.Store.GetIssue(id)
+		if err != nil || it == nil {
+			return nil, err
+		}
+		if role == store.ReviewBuiltinAdmin || (role.CanViewClients() && it.IssueType == store.IssueTypeClientAccessApply) {
+			return it, nil
+		}
+		return nil, nil
+	}
+	if role.CanViewClients() {
+		visible = func(_ *gin.Context, it *store.Issue) *store.Issue { return it }
+	}
+	return h.loadIssueWithClientVisibility(c, id, visible)
 }
 
 func (h *TicketHandler) actorCanApproveIssue(c *gin.Context, it *store.Issue) bool {
@@ -3383,7 +3429,10 @@ func (h *TicketHandler) canViewPlatformWorkbench(c *gin.Context) bool {
 // dashboardFilterForWorkbench 特权角色清空 TenantID 以聚合全平台工单；普通用户仍限当前租户。
 func (h *TicketHandler) dashboardFilterForWorkbench(c *gin.Context, viewer string) store.DashboardFilter {
 	f := dashboardFilterFromQuery(c, viewer)
-	if h.canViewPlatformWorkbench(c) {
+	if middleware.ClientReviewOnly(c) {
+		f.TenantID = ""
+		f.IssueType = store.IssueTypeClientAccessApply
+	} else if middleware.TicketReviewRole(c, h.Store).CanViewClients() || h.canViewPlatformWorkbench(c) {
 		f.TenantID = ""
 	}
 	return f
@@ -3409,11 +3458,12 @@ func (h *TicketHandler) DashboardStats(c *gin.Context) {
 
 func (h *TicketHandler) Todos(c *gin.Context) {
 	page, size := store.ParsePage(c.Query("current"), c.Query("page_size"))
-	seeAllWB := h.canViewPlatformWorkbench(c)
-	seeAllRA := h.isPlatformResourceApplyReviewer(c) || seeAllWB
+	role := middleware.TicketReviewRole(c, h.Store)
+	seeAllWB := role.CanViewClients() || h.canViewPlatformWorkbench(c)
+	seeAllRA := seeAllWB || h.isPlatformResourceApplyReviewer(c)
 	f := h.dashboardFilterForWorkbench(c, "")
-	if c.Query("include_client_tracking") == "1" && !middleware.IsPATAuth(c) {
-		f.ClientTracking = &store.ClientTodoScope{TenantID: middleware.TenantID(c), ReadOnly: middleware.IsImpersonating(c)}
+	if (role.CanViewClients() || c.Query("include_client_tracking") == "1") && !middleware.IsPATAuth(c) {
+		f.ClientTracking = &store.ClientTodoScope{TenantID: middleware.TenantID(c), ReadOnly: middleware.IsImpersonating(c), Role: role}
 	}
 	result, err := h.Store.DashboardTodosContext(c.Request.Context(), f, middleware.Username(c), page, size, seeAllRA, seeAllWB)
 	if err != nil {

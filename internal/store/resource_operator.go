@@ -56,7 +56,8 @@ func (a *UserAccess) addResourceMenus(all []Menu, enabledOnly bool, delegated bo
 		seen[p] = true
 	}
 	for _, m := range all {
-		if !m.Enabled || !ResourceOperatorURN(m.URN) {
+		reviewMenu := a.ticketReviewer && (m.URN == "um.sidebar.ops-tickets" || m.URN == "um.sidebar.ops-dashboard")
+		if !m.Enabled || (!ResourceOperatorURN(m.URN) && !reviewMenu) {
 			continue
 		}
 		allow[m.ID] = true

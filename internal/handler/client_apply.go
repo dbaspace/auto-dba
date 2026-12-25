@@ -258,7 +258,7 @@ func (h *TicketHandler) SubmitClientApply(c *gin.Context) {
 	c.JSON(200, gin.H{"data": gin.H{"id": it.ID, "ticket_no": it.TicketNo}})
 }
 
-// 参与者按快照中的稳定账号 ID 核对。未来级别候选人、管理员和白名单没有代审权。
+// 参与者按快照中的稳定账号 ID 核对。代审资格另按真实登录身份核验。
 func clientActor(c *gin.Context, it *store.Issue) (owner, reviewer, participant bool) {
 	if !clientBrowser(c) {
 		return
@@ -266,7 +266,7 @@ func clientActor(c *gin.Context, it *store.Issue) (owner, reviewer, participant 
 	return store.ClientIssueRoles(it, middleware.UserID(c), middleware.Username(c))
 }
 
-// 只供工单详情 GET 使用。代入会话必须匹配实际工作租户，不能用平台汇总范围判断。
+// 普通参与者在代入会话只能查看工作租户内的申请。
 func clientVisibleDetail(c *gin.Context, it *store.Issue) *store.Issue {
 	if !middleware.IsImpersonating(c) {
 		return clientVisibleIssue(c, it)
@@ -290,17 +290,23 @@ func clientVisibleIssue(c *gin.Context, it *store.Issue) *store.Issue {
 	return nil
 }
 
+func (h *TicketHandler) canReviewClient(c *gin.Context, it *store.Issue, a *store.ClientApplication) bool {
+	_, assigned, _ := clientActor(c, it)
+	return assigned || middleware.TicketReviewRole(c, h.Store).CanReviewClient(middleware.ReviewActor(c), a.UserID, it.Submitter)
+}
+
 func (h *TicketHandler) clientApplyDetail(c *gin.Context, it *store.Issue) {
 	a, f, err := store.ParseClientApplication(it)
 	if err != nil {
 		c.JSON(409, gin.H{"message": err.Error()})
 		return
 	}
-	owner, reviewer, _ := clientActor(c, it)
+	owner, _, _ := clientActor(c, it)
+	reviewer := h.canReviewClient(c, it, a)
 	pending := it.Status == store.StatusPending
 	view := gin.H{"days": a.Days, "reason": a.Reason, "defaults": a.Defaults, "reviewed_at": a.ReviewedAt, "flow": f, "can_cancel": pending && owner,
 		"existing_grant_count": len(a.ExistingGrants)}
-	if middleware.IsImpersonating(c) {
+	if middleware.IsImpersonating(c) && !reviewer {
 		view["read_only"] = true
 	}
 	if a.AdminSelfReview {
@@ -337,34 +343,16 @@ func (h *TicketHandler) reviewClientApply(c *gin.Context, it *store.Issue, rejec
 		c.JSON(400, gin.H{"message": "请刷新并确认当前审核级别"})
 		return
 	}
-	_, reviewer, _ := clientActor(c, it)
-	if !reviewer {
-		c.JSON(403, gin.H{"message": "仅当前指定审核人可处理"})
-		return
-	}
-	actor, err := h.Store.GetUserByID(middleware.UserID(c))
-	if err != nil || actor == nil || actor.Username != it.AssignedTo || actor.IsLoginBlocked() {
-		c.JSON(403, gin.H{"message": "审核账号不可用"})
-		return
-	}
 	a, f, err := store.ParseClientApplication(it)
-	if err != nil || f.Current != *req.Stage {
+	if err != nil || it.Status != store.StatusPending || f.Current != *req.Stage {
 		c.JSON(409, gin.H{"message": store.ErrClientReviewChanged.Error()})
 		return
 	}
-	if it.Status == store.StatusExecuted && !reject {
-		var result store.ClientApplyResult
-		if json.Unmarshal([]byte(it.ExecuteResult), &result) != nil {
-			c.JSON(409, gin.H{"message": "请刷新查看工单状态"})
-			return
-		}
-		c.JSON(200, gin.H{"data": result, "message": "已开通，令牌已签发"})
+	if !h.canReviewClient(c, it, a) {
+		c.JSON(403, gin.H{"message": store.ErrClientReviewForbidden.Error()})
 		return
 	}
-	if it.Status != store.StatusPending {
-		c.JSON(409, gin.H{"message": store.ErrClientReviewChanged.Error()})
-		return
-	}
+	actor := middleware.ReviewActor(c)
 	var reason, passed, next string
 	if reject {
 		reason = strings.TrimSpace(req.Reason)
@@ -396,7 +384,11 @@ func (h *TicketHandler) reviewClientApply(c *gin.Context, it *store.Issue, rejec
 			}
 		}
 	}
-	result, raw, err := h.Store.SaveClientReview(c.Request.Context(), it, actor.ID, f, reason)
+	result, raw, err := h.Store.SaveClientReview(c.Request.Context(), it, actor, f, reason)
+	if errors.Is(err, store.ErrClientReviewForbidden) {
+		c.JSON(403, gin.H{"message": err.Error()})
+		return
+	}
 	if err != nil {
 		c.JSON(409, gin.H{"message": store.ClientApplyMessage(err)})
 		return

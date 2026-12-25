@@ -79,14 +79,45 @@ func (h *MigrationHandler) List(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{"data": list})
 }
 
-func (h *MigrationHandler) Get(c *gin.Context) {
-	t, err := h.Store.GetMigrationInTenant(c.Param("id"), effectiveListTenantID(h.Store, c))
+func (h *MigrationHandler) loadReviewTask(c *gin.Context) *store.MigrationTask {
+	if middleware.TicketReviewRole(c, h.Store) != store.ReviewBuiltinAdmin {
+		return h.loadTask(c)
+	}
+	t, err := h.Store.GetMigration(c.Param("id"))
 	if err != nil || t == nil {
 		c.JSON(http.StatusNotFound, gin.H{"message": "任务不存在"})
+		return nil
+	}
+	return t
+}
+
+func migrationReviewPending(t *store.MigrationTask) bool {
+	return t.ApprovalStatus == store.StatusPending && (t.Status == store.StatusPending || t.Status == store.StatusInit)
+}
+
+func (h *MigrationHandler) canReviewTask(c *gin.Context, t *store.MigrationTask, reject bool) bool {
+	if middleware.IsPATAuth(c) || !migrationReviewPending(t) {
+		return false
+	}
+	if middleware.TicketReviewRole(c, h.Store) == store.ReviewBuiltinAdmin {
+		return true
+	}
+	user := middleware.Username(c)
+	if user == "" || (!reject && user == t.CreatedBy) {
+		return false
+	}
+	return t.AssignedApprover == "" || strings.EqualFold(t.AssignedApprover, user) || strings.EqualFold(t.AssignedApproverLogin, user) ||
+		middleware.IsPrivileged(middleware.Role(c)) || h.Store.IsGlobalApprover(user)
+}
+
+func (h *MigrationHandler) Get(c *gin.Context) {
+	t := h.loadReviewTask(c)
+	if t == nil {
 		return
 	}
+	canApprove := h.canReviewTask(c, t, false)
 	h.decorateTask(t)
-	c.JSON(http.StatusOK, gin.H{"data": t})
+	c.JSON(http.StatusOK, gin.H{"data": t, "can_approve": canApprove})
 }
 
 // applyDialDomains 校验域名属于当前租户可见的域名管理，并写入拨号地址。端口仍取绑定实例。
@@ -913,48 +944,69 @@ func (h *MigrationHandler) SubmitApproval(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{"ok": true})
 }
 
-func (h *MigrationHandler) Approve(c *gin.Context) {
-	t := h.loadTask(c)
+func (h *MigrationHandler) pendingReview(c *gin.Context, reject bool) *store.MigrationTask {
+	t := h.loadReviewTask(c)
 	if t == nil {
-		return
+		return nil
 	}
-	user := middleware.Username(c)
-	if user == t.CreatedBy {
-		c.JSON(http.StatusForbidden, gin.H{"message": "创建人不能审批自己的任务"})
-		return
+	if !migrationReviewPending(t) {
+		c.JSON(http.StatusConflict, gin.H{"message": store.ErrIssueReviewChanged.Error()})
+		return nil
 	}
-	priv := middleware.IsPrivileged(middleware.Role(c))
-	okAssignee := t.AssignedApprover == "" || strings.EqualFold(t.AssignedApprover, user) ||
-		(t.AssignedApproverLogin != "" && strings.EqualFold(t.AssignedApproverLogin, user))
-	if !okAssignee && !priv && !h.Store.IsGlobalApprover(user) {
-		c.JSON(http.StatusForbidden, gin.H{"message": "仅指定审核人、超级审核白名单或管理员可审批"})
+	if !h.canReviewTask(c, t, reject) {
+		c.JSON(http.StatusForbidden, gin.H{"message": "无权审批此迁移任务"})
+		return nil
+	}
+	return t
+}
+
+func (h *MigrationHandler) saveReview(c *gin.Context, t *store.MigrationTask) bool {
+	var before, next *store.Issue
+	if t.IssueID != "" {
+		it, err := h.Store.GetIssue(t.IssueID)
+		if err != nil || it == nil || it.IssueType != store.IssueTypeMigration {
+			c.JSON(http.StatusConflict, gin.H{"message": "关联工单不可用"})
+			return false
+		}
+		updated := *it
+		handler := TicketHandler{Store: h.Store}
+		handler.recordProxyApproval(c, &updated, middleware.Username(c), t.ApprovalStatus)
+		before, next = it, &updated
+	}
+	err := h.Store.SaveMigrationReview(c.Request.Context(), t, before, next)
+	if err == store.ErrIssueReviewChanged {
+		c.JSON(http.StatusConflict, gin.H{"message": err.Error()})
+		return false
+	}
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"message": err.Error()})
+		return false
+	}
+	return true
+}
+
+func (h *MigrationHandler) Approve(c *gin.Context) {
+	t := h.pendingReview(c, false)
+	if t == nil {
 		return
 	}
 	var req struct {
 		Comment string `json:"comment"`
 	}
 	_ = c.ShouldBindJSON(&req)
-	if strings.TrimSpace(t.IssueID) != "" {
-		if err := h.Store.UpdateIssueStatus(t.IssueID, store.StatusApproved, req.Comment); err != nil {
-			c.JSON(http.StatusInternalServerError, gin.H{"message": err.Error()})
-			return
-		}
-	}
 	t.ApprovalStatus = store.StatusApproved
-	t.ApprovedBy = user
+	t.ApprovedBy = middleware.Username(c)
 	t.ApprovalComment = req.Comment
 	if t.StartMode == "scheduled" {
 		t.Status = store.StatusScheduled
-		if err := h.Store.UpdateMigration(t); err != nil {
-			c.JSON(http.StatusInternalServerError, gin.H{"message": err.Error()})
+		if !h.saveReview(c, t) {
 			return
 		}
 		_ = h.Store.AddMigrationLog(t.ID, "INFO", "审批已通过，等待定时启动")
 		c.JSON(http.StatusOK, gin.H{"ok": true})
 		return
 	}
-	if err := h.Store.UpdateMigration(t); err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"message": err.Error()})
+	if !h.saveReview(c, t) {
 		return
 	}
 	_ = h.Store.AddMigrationLog(t.ID, "INFO", "审批已通过，开始执行")
@@ -966,16 +1018,8 @@ func (h *MigrationHandler) Approve(c *gin.Context) {
 }
 
 func (h *MigrationHandler) Reject(c *gin.Context) {
-	t := h.loadTask(c)
+	t := h.pendingReview(c, true)
 	if t == nil {
-		return
-	}
-	user := middleware.Username(c)
-	priv := middleware.IsPrivileged(middleware.Role(c))
-	okAssignee := t.AssignedApprover == "" || strings.EqualFold(t.AssignedApprover, user) ||
-		(t.AssignedApproverLogin != "" && strings.EqualFold(t.AssignedApproverLogin, user))
-	if !okAssignee && !priv && !h.Store.IsGlobalApprover(user) {
-		c.JSON(http.StatusForbidden, gin.H{"message": "仅指定审核人、超级审核白名单或管理员可驳回"})
 		return
 	}
 	var req struct {
@@ -986,18 +1030,15 @@ func (h *MigrationHandler) Reject(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"message": "驳回原因必填"})
 		return
 	}
-	if strings.TrimSpace(t.IssueID) != "" {
-		if err := h.Store.UpdateIssueStatus(t.IssueID, store.StatusRejected, req.Comment); err != nil {
-			c.JSON(http.StatusInternalServerError, gin.H{"message": err.Error()})
-			return
-		}
-	}
+	t.ApprovedBy = middleware.Username(c)
 	t.ApprovalStatus = store.StatusRejected
 	t.Status = store.StatusCanceled
 	t.ApprovalComment = req.Comment
 	t.ErrorMessage = "审批已驳回"
 	t.FinishedAt = time.Now().UTC().Format(time.RFC3339)
-	_ = h.Store.UpdateMigration(t)
+	if !h.saveReview(c, t) {
+		return
+	}
 	_ = h.Store.AddMigrationLog(t.ID, "WARN", "审批已驳回")
 	c.JSON(http.StatusOK, gin.H{"ok": true})
 }

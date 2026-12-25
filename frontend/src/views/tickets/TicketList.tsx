@@ -98,10 +98,11 @@ function statusColor(s: string) {
 export default function TicketList() {
   const navigate = useNavigate()
   const location = useLocation()
+  const reviewOnly = useAppSelector((s) => !!s.auth.user.impersonating && !s.auth.user.platform_admin)
   const tabActive = useAppSelector((s) => s.tabs.activeKey === location.pathname + location.search)
   const [searchParams] = useSearchParams()
   const [filters, setFilters] = useState({
-    type: String(searchParams.get('type') || ''),
+    type: reviewOnly ? 'client_access_apply' : String(searchParams.get('type') || ''),
     status: '',
     q: '',
   })
@@ -126,15 +127,18 @@ export default function TicketList() {
       setTotal(paged ? Number(data.total || 0) : list.length)
       setPage(paged ? pageNo : 1)
       setPageSize(size)
-    } catch {
-      // 请求拦截器已提示，保留上次成功的页面，允许重新查询。
+    } catch (err: any) {
+      if (id === requestId.current && [401, 403, 404].includes(err.response?.status)) {
+        setRows([])
+        setTotal(0)
+      }
     } finally {
       if (id === requestId.current) setLoading(false)
     }
   }
 
   function reset() {
-    const next = { type: '', status: '', q: '' }
+    const next = { type: reviewOnly ? 'client_access_apply' : '', status: '', q: '' }
     setFilters(next)
     load(next)
   }
@@ -170,9 +174,10 @@ export default function TicketList() {
   return (
     <div className="ops-page" style={{ overflow: 'auto' }}>
       <div style={{ display: 'flex', flexWrap: 'wrap', gap: 12, alignItems: 'center', marginBottom: 12 }}>
-        <Button onClick={() => navigate('/ops/ddl-release')}>DDL 版本管理</Button>
+        {!reviewOnly && <Button onClick={() => navigate('/ops/ddl-release')}>DDL 版本管理</Button>}
         <span>工单类型：</span>
         <Select
+          disabled={reviewOnly}
           allowClear
           placeholder="全部"
           style={{ width: 140 }}
@@ -191,7 +196,7 @@ export default function TicketList() {
         />
         <span>关键词：</span>
         <Input
-          placeholder="单号/库名/SQL 内容"
+          placeholder={reviewOnly ? '工单号' : '单号/库名/SQL 内容'}
           style={{ width: 180 }}
           value={filters.q}
           onChange={(e) => setFilters((f) => ({ ...f, q: e.target.value }))}
@@ -202,9 +207,11 @@ export default function TicketList() {
             查询
           </Button>
           <Button onClick={reset}>重置</Button>
-          <Button onClick={() => navigateToWorkOrderCreate(navigate, 'ddl')}>DDL 提单</Button>
-          <Button onClick={() => navigateToWorkOrderCreate(navigate, 'dml')}>DML 提单</Button>
-          <Button onClick={() => navigate('/ops/dql')}>DQL 导出</Button>
+          {!reviewOnly && <>
+            <Button onClick={() => navigateToWorkOrderCreate(navigate, 'ddl')}>DDL 提单</Button>
+            <Button onClick={() => navigateToWorkOrderCreate(navigate, 'dml')}>DML 提单</Button>
+            <Button onClick={() => navigate('/ops/dql')}>DQL 导出</Button>
+          </>}
         </Space>
       </div>
       <p style={{ margin: '0 0 10px', color: '#b45309', fontSize: 13 }}>已提交工单超过 8 小时仍未审核完成，系统将自动取消。</p>
