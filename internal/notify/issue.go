@@ -132,7 +132,7 @@ func notifyApproverPending(db *store.DB, encKey string, issue *store.Issue, noti
 			"请打开：%s\n",
 		intro,
 		issue.TicketNo,
-		issue.IssueType,
+		notificationIssueType(issue.IssueType),
 		issue.DBName,
 		issue.Submitter,
 		strings.TrimSpace(issue.Description),
@@ -403,7 +403,7 @@ func IssueExecFailed(db *store.DB, encKey string, issue *store.Issue, errMsg str
 			"工单号：%s\n类型：%s\n库/对象：%s\n状态：执行失败\n原因：%s\n\n"+
 			"请打开：%s\n",
 		issue.TicketNo,
-		issue.IssueType,
+		notificationIssueType(issue.IssueType),
 		issue.DBName,
 		msg,
 		link,
@@ -435,7 +435,7 @@ func IssueAwaitExec(db *store.DB, encKey string, issue *store.Issue, reason stri
 			"工单号：%s\n类型：%s\n库/对象：%s\n说明：%s\n\n"+
 			"请打开：%s\n",
 		issue.TicketNo,
-		issue.IssueType,
+		notificationIssueType(issue.IssueType),
 		issue.DBName,
 		why,
 		link,
@@ -465,7 +465,7 @@ func IssueAwaitExecStuck(db *store.DB, encKey string, issue *store.Issue) {
 			"请打开：%s\n",
 		hours,
 		issue.TicketNo,
-		issue.IssueType,
+		notificationIssueType(issue.IssueType),
 		issue.DBName,
 		link,
 	)
@@ -806,4 +806,11 @@ func sendTicketLark(db *store.DB, issue *store.Issue, usernames []string, subjec
 		}
 		recordNotifyAudit(db, issue, u, u.Username, target, statement, true, joinAuditMessage("", linkWarn), time.Since(start))
 	}
+}
+
+func notificationIssueType(kind string) string {
+	if kind == store.IssueTypeClientAccessApply {
+		return "客户端访问申请"
+	}
+	return kind
 }

@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { insertComplianceStages, keptStageAssignees, retainStageAssignees, templateCompliance } from './approvalFlow'
+import { mergeApproverHits, insertComplianceStages, keptStageAssignees, retainStageAssignees, templateCompliance } from './approvalFlow'
 
 describe('templateCompliance', () => {
   it('treats separate dba and security titles as present', () => {
@@ -70,5 +70,33 @@ describe('keptStageAssignees', () => {
 
   it('keeps a name the user already chose', () => {
     expect(keptStageAssignees(['admin', ''], stages)).toEqual(['admin', ''])
+  })
+})
+
+describe('共用全局模版的工单预览', () => {
+  const hit = {
+    template_id: 'g', template_scope: 'global', resource_tenant_id: 'A',
+    stages: [{ title: '库审批', approvers: ['alice'] }, { title: '复核', approvers: ['pm'] }],
+    data: [{ name: 'alice' }],
+  }
+  it('同租户合并库审核人，保留自定义级别', () => {
+    const merged = mergeApproverHits([hit, { ...hit, data: [{ name: 'bob' }] }])
+    expect(merged.mismatch).toBe('')
+    expect(merged.stages.map((v) => v.approvers)).toEqual([['alice', 'bob'], ['pm']])
+  })
+  it('不合并来自不同租户或归属不明的库审核人', () => {
+    for (const tid of ['B', '', undefined]) {
+      const merged = mergeApproverHits([hit, { ...hit, resource_tenant_id: tid }])
+      expect(merged.mismatch).toContain('按租户分开提交')
+      expect(merged.flatNames).toEqual([])
+      expect(merged.stages).toEqual([])
+    }
+  })
+  it('兼容旧预览和无模版，模版不同或部分绑定仍拦截', () => {
+    const old = { template_id: 't' }
+    expect(mergeApproverHits([old, old]).mismatch).toBe('')
+    expect(mergeApproverHits([{}, {}]).active).toBe(false)
+    expect(mergeApproverHits([hit, { ...hit, template_id: 'g2' }]).mismatch).toContain('不一致')
+    expect(mergeApproverHits([old, {}]).mismatch).toContain('不一致')
   })
 })

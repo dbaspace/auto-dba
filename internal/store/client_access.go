@@ -323,6 +323,10 @@ func ScopeHas(scopes, want string) bool {
 
 func (d *DB) ClientAccessEnabled() bool {
 	v, _ := d.GetGlobalArg(ArgClientAccessEnabled)
+	return clientAccessEnabledValue(v)
+}
+
+func clientAccessEnabledValue(v string) bool {
 	v = strings.ToLower(strings.TrimSpace(v))
 	if v == "" {
 		return true
@@ -444,9 +448,19 @@ func (d *DB) CreateClientAccessGrant(it *ClientAccessGrant) error {
 	if it.QueryTimeoutSec < 0 {
 		it.QueryTimeoutSec = 0
 	}
-	_, err := d.Exec(`INSERT INTO tbl_client_access_grants(
+	ctx := context.Background()
+	return d.withApproverTx(ctx, func(tx *sql.Tx) error {
+		if err := lockClientUser(ctx, tx, it.UserID); err != nil {
+			return err
+		}
+		return insertClientGrant(ctx, tx, it)
+	})
+}
+
+func insertClientGrant(ctx context.Context, tx *sql.Tx, it *ClientAccessGrant) error {
+	_, err := tx.ExecContext(ctx, `INSERT INTO tbl_client_access_grants(
 		id, user_id, tenant_id, scopes, expires_at, created_by, status, remark, source_cidrs, query_concurrency, query_timeout_sec, allowed_tenant_ids, created_at, updated_at)
-		VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)`,
 		it.ID, it.UserID, it.TenantID, it.Scopes, it.ExpiresAt, it.CreatedBy, it.Status, it.Remark, it.SourceCIDRs, it.QueryConcurrency, it.QueryTimeoutSec, it.AllowedTenants, it.CreatedAt, it.UpdatedAt)
 	return err
 }
@@ -569,6 +583,15 @@ func (d *DB) ListClientAccessGrants(ctx context.Context, username, status string
 
 // ActiveClientAccessGrantForUser 返回用户当前有效授权（未吊销且未过期）。
 func (d *DB) ActiveClientAccessGrantForUser(userID string) (*ClientAccessGrant, error) {
+	return d.activeClientAccessGrantForUser(userID, false)
+}
+
+// ActiveManualClientAccessGrantForUser 保留手工令牌按最新有效手工授权校验的行为。
+func (d *DB) ActiveManualClientAccessGrantForUser(userID string) (*ClientAccessGrant, error) {
+	return d.activeClientAccessGrantForUser(userID, true)
+}
+
+func (d *DB) activeClientAccessGrantForUser(userID string, manualOnly bool) (*ClientAccessGrant, error) {
 	userID = strings.TrimSpace(userID)
 	if userID == "" {
 		return nil, nil
@@ -584,7 +607,7 @@ func (d *DB) ActiveClientAccessGrantForUser(userID string) (*ClientAccessGrant, 
 		if err := rows.Scan(&it.ID, &it.UserID, &it.TenantID, &it.Scopes, &it.ExpiresAt, &it.CreatedBy, &it.Status, &it.Remark, &it.SourceCIDRs, &it.QueryConcurrency, &it.QueryTimeoutSec, &it.AllowedTenants, &it.CreatedAt, &it.UpdatedAt); err != nil {
 			return nil, err
 		}
-		if !grantExpired(it.ExpiresAt) {
+		if (!manualOnly || !it.FromClientApplication()) && !grantExpired(it.ExpiresAt) {
 			return &it, nil
 		}
 	}
@@ -642,6 +665,10 @@ func (d *DB) CreateClientPAT(it *ClientPAT, rawToken string) error {
 	if it.Name == "" {
 		it.Name = "default"
 	}
+	return insertClientPAT(d.Exec, it, rawToken)
+}
+
+func insertClientPAT(exec func(string, ...any) (sql.Result, error), it *ClientPAT, rawToken string) error {
 	it.TokenHash = HashClientPAT(rawToken)
 	if it.TokenPrefix == "" {
 		p := rawToken
@@ -650,7 +677,7 @@ func (d *DB) CreateClientPAT(it *ClientPAT, rawToken string) error {
 		}
 		it.TokenPrefix = p
 	}
-	_, err := d.Exec(`INSERT INTO tbl_client_pats(
+	_, err := exec(`INSERT INTO tbl_client_pats(
 		id, user_id, grant_id, name, token_prefix, token_hash, scopes, client_type, expires_at, last_used_at, revoked_at, created_at)
 		VALUES(?,?,?,?,?,?,?,?,?,?,?,?)`,
 		it.ID, it.UserID, it.GrantID, it.Name, it.TokenPrefix, it.TokenHash, it.Scopes, it.ClientType,
@@ -732,7 +759,7 @@ func (d *DB) LookupValidClientPAT(raw string) (*ClientPAT, *ClientAccessGrant, *
 	if err != nil {
 		return nil, nil, nil, err
 	}
-	if g == nil || g.Status != ClientAccessStatusActive || grantExpired(g.ExpiresAt) {
+	if g == nil || g.UserID != it.UserID || g.Status != ClientAccessStatusActive || grantExpired(g.ExpiresAt) {
 		return nil, nil, nil, errors.New("access grant inactive")
 	}
 	u, err := d.GetUserByID(it.UserID)

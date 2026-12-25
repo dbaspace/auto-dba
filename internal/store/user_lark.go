@@ -59,6 +59,7 @@ func (d *DB) SetUserLarkEmail(id, larkEmail string) error {
 		p.IMAccount = ""
 	}
 	p.LarkEmail = larkEmail
+	p.LarkEmailVerified = false
 	p.LarkID, p.LarkOpenID, p.LarkSyncTime = "", "", ""
 	return d.saveUserProfile(id, p)
 }
@@ -72,6 +73,7 @@ func (d *DB) SetUserLarkIdentity(id, larkID, openID, matchedEmail string, at tim
 	p := d.loadUserProfile(id)
 	p.LarkID = strings.TrimSpace(larkID)
 	p.LarkOpenID = strings.TrimSpace(openID)
+	p.LarkEmailVerified = strings.TrimSpace(matchedEmail) != "" && (p.LarkID != "" || p.LarkOpenID != "")
 	if e := strings.TrimSpace(matchedEmail); e != "" {
 		p.LarkEmail = e
 	}

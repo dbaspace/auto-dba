@@ -1,4 +1,6 @@
 import { publicationSQL, summarize } from './ddlRelease'
+import { ScopeReport, type ScopePreview } from './DdlScope'
+import type { DomainSource } from '../../utils/instanceSource'
 import { useEffect, useRef, useState } from 'react'
 import { Alert, Button, Input, Modal, Select, Space, Table, Tabs, message } from 'antd'
 import api, { getAuthEpoch } from '../../api/request'
@@ -87,6 +89,7 @@ export function PublicationReport({ a }: { a: Analysis }) {
   )
 }
 type Result = {
+  release_scope?: ScopePreview
   analysis?: Analysis
   confirmation?: string
   suggestion?: string
@@ -94,6 +97,49 @@ type Result = {
   items: Candidate[] | null
   valid: boolean
   message: string
+}
+
+type Approval = { ddl_scope?: { basis: string; confirmed: boolean }; ddl_confirmation?: string }
+
+export async function confirmPublication(result: Result, addresses: DomainSource[], selected: DomainSource[], single: boolean, onReturn: () => void): Promise<Approval | false> {
+  const scope = result.release_scope
+  const restricted = scope?.required
+  const difference = !!result.confirmation
+  const approval = (): Approval => ({
+    ddl_scope: scope ? { basis: scope.basis, confirmed: scope.required } : undefined,
+    ddl_confirmation: result.confirmation,
+  })
+  if (!restricted && !difference) return approval()
+  return new Promise<Approval | false>((resolve) => {
+    let confirmed = false
+    Modal.confirm({
+      title: restricted
+        ? difference ? '确认生产发布范围、SQL 差异及执行风险' : '确认生产发布范围'
+        : '确认生产 DDL 差异及执行风险',
+      width: 700,
+      content: (
+        <div style={{ maxHeight: '60vh', overflowY: 'auto' }}>
+          {restricted && <>
+            {scope.tests.map((s) => <ScopeReport key={s.test_no} scope={s} addresses={addresses} selected={selected} preview />)}
+            <p>系统会保存本次选择。DDL 版本管理按此前已纳入和本次提交的库判断是否上线，未选择的库本次无需补单。</p>
+            {single && <p>当前来源仅支持单库提交，其他目标请从版本管理分别申请。</p>}
+          </>}
+          {difference && result.analysis && <PublicationReport a={result.analysis} />}
+        </div>
+      ),
+      okText: restricted ? '确认仅提交已选范围' : '确认提交',
+      cancelText: restricted && !single ? '返回补充' : '返回修改',
+      autoFocusButton: restricted ? 'cancel' : 'ok',
+      onOk: () => { confirmed = true; resolve(approval()) },
+      onCancel: () => resolve(false),
+      afterClose: () => {
+        if (!confirmed) {
+          resolve(false)
+          if (restricted) onReturn()
+        }
+      },
+    })
+  })
 }
 
 // 完成扫描后接口会返回 excluded（可能为 null）。此前的校验提示适用于全部分类和筛选条件。
@@ -151,10 +197,16 @@ export function useDdlMatch(
   const [author, setAuthor] = useState('all')
   const [search, setSearch] = useState('')
   const [open, setOpen] = useState(false)
+  const [revision, setRevision] = useState(0)
   const [result, setResult] = useState<Result & { scope: string; key: string }>()
   const query = search.trim().toLowerCase()
   const lookup = /^t[0-9a-f]{12}$/.test(query) ? query : ''
-  const key = JSON.stringify([serviceScope, sql, ids, lookup])
+  const key = JSON.stringify([serviceScope, sql, ids, lookup, revision])
+  const latestKey = useRef(key)
+  useEffect(() => {
+    latestKey.current = serviceBlock ? '' : key
+    return () => { latestKey.current = '' }
+  }, [key, serviceBlock])
   const ready = prod && !!target.database_id && !serviceBlock
   useEffect(() => { setAuthor('all') }, [serviceScope])
   useEffect(() => {
@@ -266,7 +318,11 @@ export function useDdlMatch(
       {pending ? (
         '正在核对…'
       ) : result?.valid ? (
-        <Alert type="success" message={result.confirmation ? '关联校验通过，提交时需确认差异' : '关联校验通过'} />
+        <>
+          <Alert type="success" message={result.confirmation ? '关联校验通过，提交时需确认差异' : '关联校验通过'} />
+          {result.release_scope?.required && <Alert type="warning" message="有未选择的生产库，提交时需确认发布范围" />}
+          {!result.release_scope && <Alert type="warning" message="当前服务端未提供范围确认，版本管理仍按全部匹配生产库统计。" />}
+        </>
       ) : (
         warning || <Alert type="warning" message={result?.message} />
       )}
@@ -416,20 +472,17 @@ export function useDdlMatch(
       </Modal>
     </Space>
   )
-  const confirm = () =>
-    !prod || !result?.confirmation
-      ? Promise.resolve(true)
-      : new Promise<boolean>((resolve) =>
-          Modal.confirm({
-            title: '确认生产 DDL 差异及执行风险',
-            width: 700,
-            content: result.analysis && <PublicationReport a={result.analysis} />,
-            okText: '确认提交',
-            cancelText: '返回修改',
-            onOk: () => resolve(true),
-            onCancel: () => resolve(false),
-          }),
-        )
+  const confirm = async (addresses: DomainSource[], selected: DomainSource[], onReturn: () => void) => {
+    if (!prod) return {}
+    if (pending || !result?.valid || latestKey.current !== key) return false
+    const approval = await confirmPublication(result, addresses, selected, !!source, onReturn)
+    if (!approval) return false
+    if (latestKey.current !== key) {
+      message.warning('生产范围或关联内容已变化，请重新核对')
+      return false
+    }
+    return approval
+  }
   return {
     ids,
     selectHistory(id: string, replace: boolean) {
@@ -441,6 +494,7 @@ export function useDdlMatch(
     },
     panel,
     confirm,
+    refresh: () => setRevision((n) => n + 1),
     confirmation: pending ? undefined : result?.confirmation,
     invalid: prod && (!ready || pending || !result?.valid),
   }

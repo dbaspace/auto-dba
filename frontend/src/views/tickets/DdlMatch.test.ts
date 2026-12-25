@@ -1,7 +1,9 @@
 import React from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { afterAll, describe, expect, it, vi } from 'vitest'
-import { historyRows, PublicationReport, scanWarning, type Analysis } from './DdlMatch'
+import { Modal } from 'antd'
+import { confirmPublication, historyRows, PublicationReport, scanWarning, type Analysis } from './DdlMatch'
+import { ScopeReport, type ScopeSummary } from './DdlScope'
 import { publicationSQL } from './ddlRelease'
 
 vi.mock('../../api/request', () => ({ default: {} }))
@@ -9,6 +11,75 @@ vi.mock('../../api/request', () => ({ default: {} }))
 describe('生产 DDL 关联历史测试工单', () => {
   vi.stubGlobal('React', React)
   afterAll(() => vi.unstubAllGlobals())
+
+  const scope: ScopeSummary = {
+    test_no: 'T001', decision: 'confirmed_subset', matched: 5, envs: 5,
+    previous: { count: 0, envs: 0 },
+    selected: { count: 1, envs: 1, items: [{ env: '生产 A', instance: 'iA', name: '甲', db: 'db_report' }] },
+    excluded: { count: 4, envs: 4, items: [{ env: '生产 B', instance: 'iB', name: '乙', db: 'db_report' }] },
+  }
+  const preview = {
+    items: [], valid: true, message: '',
+    release_scope: { basis: 'scope-1', required: true, tests: [scope] },
+  }
+  const addresses = ['iA', 'iB', 'private'].map((id) => ({ instance_id: id, name: id, key: id, domain: id + '.example' }))
+
+  it('5 选 1 时显示未选库和可见地址，返回补充不产生确认参数', async () => {
+    const modal = vi.spyOn(Modal, 'confirm').mockReturnValue({ destroy: vi.fn(), update: vi.fn() })
+    const focus = vi.fn()
+    try {
+      const result = confirmPublication(preview, addresses, addresses.slice(0, 1), false, focus)
+      const options = modal.mock.calls[0][0]
+      expect(options.cancelText).toBe('返回补充')
+      expect(options.okText).toBe('确认仅提交已选范围')
+      const html = renderToStaticMarkup(React.createElement('div', null, options.content))
+      expect(html).toContain('5 个生产环境，5 个库')
+      expect(html).toContain('未选择 · 4 个环境，4 个库')
+      expect(html).toContain('iB.example')
+      expect(html).not.toContain('private.example')
+      expect(html).toContain('3 个库仅显示数量')
+      options.onCancel?.()
+      options.afterClose?.()
+      expect(await result).toBe(false)
+      expect(focus).toHaveBeenCalledTimes(1)
+    } finally { modal.mockRestore() }
+  })
+
+  it('同一窗口确认范围和 SQL 差异，两种确认值独立提交', async () => {
+    const modal = vi.spyOn(Modal, 'confirm').mockReturnValue({ destroy: vi.fn(), update: vi.fn() })
+    const focus = vi.fn()
+    try {
+      const result = confirmPublication({ ...preview, confirmation: 'sql-1', analysis: {
+        Minimum: 50, Matched: 1, Tests: 1, Production: 2, TestSQL: 1, ProdSQL: 2,
+        Extra: ['extra_sql'], Hints: null, Warnings: null, Remaining: null, Hits: {},
+      } }, addresses, [], true, focus)
+      expect(modal).toHaveBeenCalledTimes(1)
+      const options = modal.mock.calls[0][0]
+      const html = renderToStaticMarkup(React.createElement('div', null, options.content))
+      expect(html).toContain('extra_sql')
+      expect(html).toContain('仅支持单库提交')
+      options.onOk?.()
+      options.afterClose?.()
+      expect(await result).toEqual({ ddl_scope: { basis: 'scope-1', confirmed: true }, ddl_confirmation: 'sql-1' })
+      expect(focus).not.toHaveBeenCalled()
+    } finally { modal.mockRestore() }
+  })
+
+  it('全选无需范围弹窗，旧预览不发送新字段', async () => {
+    const modal = vi.spyOn(Modal, 'confirm').mockReturnValue({ destroy: vi.fn(), update: vi.fn() })
+    try {
+      const full = await confirmPublication({ ...preview, release_scope: { ...preview.release_scope, required: false } }, [], [], false, vi.fn())
+      expect(full).toEqual({ ddl_scope: { basis: 'scope-1', confirmed: false } })
+      expect(JSON.stringify(await confirmPublication({ ...preview, release_scope: undefined }, [], [], false, vi.fn()))).toBe('{}')
+      expect(modal).not.toHaveBeenCalled()
+    } finally { modal.mockRestore() }
+  })
+
+  it('审批和历史记录显示确认人、时间、已纳入和排除范围', () => {
+    const saved: ScopeSummary = { ...scope, actor: 'alice', at: '2026-12-24T00:00:00Z', previous: { count: 1, envs: 1 }, excluded: { count: 3, envs: 3 } }
+    const html = renderToStaticMarkup(React.createElement(ScopeReport, { scope: saved }))
+    for (const text of ['T001', '提交时匹配 5 个生产环境', '确认人 alice', '2026', '此前已纳入', '已确认本次不发', 'db_report']) expect(html).toContain(text)
+  })
 
   it('未完成目标校验时原样显示所有缺库域名，不增加操作入口', () => {
     const message = '未登记目标库「db_financial_split」\npg-a.example\npg-b.example'

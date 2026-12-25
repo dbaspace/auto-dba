@@ -284,6 +284,10 @@ func Init(e *gin.Engine, d Deps) {
 		ca.PUT("/grants/:id/sources", d.ClientAccess.UpdateGrantSources)
 		ca.DELETE("/grants/:id", d.ClientAccess.RevokeGrant)
 		ca.GET("/me", d.ClientAccess.MyStatus)
+		if d.Ticket != nil {
+			ca.GET("/apply-options", requireURN(store.URNClientApply), d.Ticket.ClientApplyOptions)
+			ca.POST("/apply", requireURN(store.URNClientApply), d.Ticket.SubmitClientApply)
+		}
 		ca.GET("/pats", d.ClientAccess.ListMyPATs)
 		ca.POST("/pats", d.ClientAccess.CreateMyPAT)
 		ca.DELETE("/pats/:id", d.ClientAccess.RevokeMyPAT)

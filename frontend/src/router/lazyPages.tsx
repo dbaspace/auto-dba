@@ -27,6 +27,7 @@ export const CdcCreate = lazyPage('CdcCreate', () => import('../views/ops/CdcCre
 export const TicketList = lazyPage('TicketList', () => import('../views/tickets/TicketList'))
 export const TicketDetail = lazyPage('TicketDetail', () => import('../views/tickets/TicketDetail'))
 export const DclGrants = lazyPage('DclGrants', () => import('../views/tickets/DclGrants'))
+export const ClientAccessApply = lazyPage('ClientAccessApplyPage', () => import('../views/tickets/ClientAccessApplyPage'))
 export const ResourceApply = lazyPage('ResourceApply', () => import('../views/tickets/ResourceApply'))
 export const CreateDb = lazyPage('CreateDb', () => import('../views/tickets/CreateDb'))
 export const DdlOrder = lazyPage('DdlOrder', () => import('../views/tickets/DdlOrder'))

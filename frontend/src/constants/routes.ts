@@ -15,6 +15,7 @@ export const PAGE_ROUTES = [
   { path: '/ops/createdb', title: '新增数据库' },
   { path: '/ops/resource-apply', title: '平台资源申请' },
   { path: '/ops/cloud-apply', title: '云资源申请' },
+  { path: '/ops/client-access-apply', title: '客户端访问申请' },
   { path: '/ops/slots', title: '同步列表' },
   { path: '/ops/cdc', title: 'CDC 同步任务' },
   { path: '/ops/cdc/create', title: '创建 CDC' },
@@ -184,6 +185,7 @@ export function pathAllowed(path: string, allowed: string[]): boolean {
   if (path === '/ops/kafka-query' || path === '/query/kafka') return true
   if (path === '/ops/redis-query' || path === '/query/redis') return true
   if (path === '/ops/dql' || path.includes('/work-order/dql')) return true
+  if (path === '/ops/client-access-apply') return allowed.includes(path)
   if (path === '/ops/resource-apply' || path === '/ops/cloud-apply') return true
   if (path.includes('/serviceOperations/ddl-order')) return true
   if (path.includes('/serviceOperations/dml-order')) return true

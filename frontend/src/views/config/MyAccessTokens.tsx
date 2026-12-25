@@ -1,5 +1,7 @@
 import React, { useEffect, useState } from 'react'
 import { Alert, Button, Input, InputNumber, Modal, Pagination, Popconfirm, Select, Space, Tag, Typography, message } from 'antd'
+import { useAppSelector } from '../../store'
+import { collectPaths } from '../../constants/routes'
 import ResponsiveTable from '../../components/ResponsiveTable'
 import api from '../../api/request'
 import { KEEPLUS_FILES, matchKeeplusName } from './keeplusDownload'
@@ -51,6 +53,7 @@ function fmtTime(v?: string) {
 }
 
 export default function MyAccessTokens() {
+  const canApply = useAppSelector((s) => collectPaths(s.auth.menus).includes('/ops/client-access-apply'))
   const [status, setStatus] = useState<StatusData>({})
   const [rows, setRows] = useState<PatRow[]>([])
   const [total, setTotal] = useState(0)
@@ -169,7 +172,7 @@ export default function MyAccessTokens() {
         ，建议带 <Typography.Text code>X-Client-Type: mcp|cli|local_ai</Typography.Text>。
       </p>
       {!status.has_grant ? (
-        <Alert type="warning" showIcon message="尚未开通客户端访问授权，请联系管理员在「客户端访问授权」中开通。" />
+        <Alert type="warning" showIcon message={canApply ? '尚未开通客户端访问授权，请在「工单申请 → 客户端访问申请」中提交。' : '尚未开通客户端访问授权，请联系管理员在「客户端访问授权」中开通。'} />
       ) : (
         <Alert
           type="success"

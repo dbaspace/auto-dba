@@ -10,6 +10,8 @@ import {
   compareLines,
   type Target,
   coverage,
+  planCoverage,
+  statementProgress,
   Release,
   statusOf,
   summarize,
@@ -28,6 +30,22 @@ describe('DDL 字段预览', () => {
 })
 
 describe('DDL 上线对照', () => {
+  it('已确认的范围使用计划进度，全量覆盖与原补单入口保留', () => {
+    const row = {
+      kind: 'test', test_tickets: [{ ticket_id: 't' }], prod_scope: 5, prod_done: 1, can_create: true,
+      auto_status: '已上线', statement_done: 6, statement_total: 30,
+      release_plan: { done: 1, total: 1, envs: 1, statement_done: 6, statement_total: 6 },
+      databases: ['A', 'B', 'C', 'D', 'E'].map((env) => ({ env, landed: env === 'A', outside_plan: env !== 'A' })),
+    } as Release
+    expect(planCoverage(row)).toBe('计划 1/1 库 · 1 个环境')
+    expect(statementProgress(row)).toBe('6/6')
+    expect(coverage(row)).toBe('1/5 库 · 5 个环境')
+    expect(statusOf(row)).toBe('已上线')
+    expect(canPrepare(row, row.databases![0])).toBe(false)
+    expect(canPrepare(row, row.databases![1])).toBe(true)
+    expect(statementProgress({ ...row, release_plan: undefined })).toBe('6/30')
+    expect(statementProgress({ ...row, release_plan: { ...row.release_plan!, statement_done: 0 } })).toBe('0/6')
+  })
   it('无匹配生产库的测试单和缺少生产工单的变更分开展示', () => {
     const row = { kind: 'test', prod_scope: 0, prod_done: 0, prod_tickets: [] } as Release
     expect(statusOf(row)).toBe('测试已完成')

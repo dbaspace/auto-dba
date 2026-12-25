@@ -247,6 +247,14 @@ func (h *ClientAccessHandler) CreateMyPAT(c *gin.Context) {
 	if s := strings.TrimSpace(req.Scopes); s != "" {
 		scopes = s
 	}
+	if g.FromClientApplication() {
+		scopes = store.ClientScopeQuery
+		if end, err := time.Parse(time.RFC3339, g.ExpiresAt); err == nil {
+			if until, _ := time.Parse(time.RFC3339, expires); until.After(end) {
+				expires = g.ExpiresAt
+			}
+		}
+	}
 	it := &store.ClientPAT{
 		UserID:      uid,
 		GrantID:     g.ID,

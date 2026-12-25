@@ -225,6 +225,10 @@ func Auth(secret *string, db *store.DB, sessions SessionGate, skipPrefixes ...st
 			c.Set(CtxAuthKind, "pat")
 			c.Set(CtxTokenID, pat.ID)
 			c.Set(CtxGrantID, grant.ID)
+			if grant.FromClientApplication() {
+				c.Set("client_application_grant", grant)
+				pat.Scopes = store.ClientScopeQuery
+			}
 			c.Set(CtxPATScopes, pat.Scopes)
 			ct := strings.TrimSpace(pat.ClientType)
 			if h := strings.TrimSpace(c.GetHeader(HeaderClientType)); h != "" {

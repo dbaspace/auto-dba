@@ -65,6 +65,11 @@ func (r releaseRow) automaticStatus() string {
 		}
 		return awaitingProdTicket
 	}
+	// This method receives a copy. Leave the row's full coverage intact.
+	if p := r.Plan; p != nil {
+		r.StatementDone, r.StatementTotal = p.StatementDone, p.StatementTotal
+		r.ProdDone, r.ProdScope = p.Done, p.Total
+	}
 	if r.StatementDone > 0 && r.StatementDone < r.StatementTotal {
 		return "部分发布"
 	}
@@ -138,6 +143,11 @@ func (r *releaseRow) resolveStatus(g boardGroup) {
 	}
 	if r.Change != nil {
 		evidence = append(evidence, releaseHash(r.Change))
+	}
+	for _, link := range g.links {
+		if link.Publication != nil && link.Publication.ReleaseScope != nil {
+			evidence = append(evidence, releaseHash([]any{link.ProdID, link.Publication.ReleaseScope}))
+		}
 	}
 	sort.Strings(evidence)
 	r.snapshotKey = releaseHash([]any{evidence, r.Mapping})
@@ -263,7 +273,7 @@ func (r *releaseRow) useSnapshot() {
 	}
 	// Only preserve a proven completed release on a pure expansion. The live
 	// numerator and denominator are never changed.
-	if len(r.NewTargets) > 0 && !r.Review && snap.Value == "已上线" && snap.Done == len(original) && done == len(original) {
+	if r.Plan == nil && len(r.NewTargets) > 0 && !r.Review && snap.Value == "已上线" && snap.Done == len(original) && done == len(original) {
 		r.Auto = "已上线"
 	}
 }

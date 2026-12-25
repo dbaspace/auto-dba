@@ -110,6 +110,11 @@ export default function AppLayout() {
   const dispatch = useAppDispatch()
   const user = useAppSelector((s) => s.auth.user)
   const tenantId = String((user as { current_tenant?: { id?: string } })?.current_tenant?.id || '')
+  // 同一租户进出代入模式也要丢弃保活的工单数据和权限。
+  const ticketSession = `${user.id}:${tenantId}:${!!user.impersonating}`
+  const panelScope = (path: string) =>
+    path === HOME_PATH || path === '/ops/client-access-apply' || path === '/ops/tickets' || path.startsWith('/ops/tickets/')
+      ? ticketSession : tenantId
   const authMenus = useAppSelector((s) => s.auth.menus)
   const menus = useMemo(() => withReleaseMenu(authMenus || []), [authMenus])
   const tabs = useAppSelector((s) => s.tabs.tabs)
@@ -581,7 +586,7 @@ export default function AppLayout() {
           <div className="app-tab-panels">
             {tabs.map((t) => (
               <KeepAliveTabPanel
-                key={`${tenantId}:${t.key}`}
+                key={`${panelScope(t.path)}:${t.key}`}
                 tabKey={t.key}
                 path={t.path}
                 search={t.search || ''}

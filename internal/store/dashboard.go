@@ -1,22 +1,37 @@
 package store
 
 import (
+	"context"
 	"strconv"
 	"strings"
 	"time"
 )
 
 type DashboardFilter struct {
-	Q         string
-	IssueType string
-	Status    string
-	DBType    string
-	IDC       string
-	IDCScope  string
-	DateFrom  string
-	DateTo    string
-	Viewer    string
-	TenantID  string
+	Q              string
+	IssueType      string
+	Status         string
+	DBType         string
+	IDC            string
+	IDCScope       string
+	DateFrom       string
+	DateTo         string
+	Viewer         string
+	ViewerID       string
+	TenantID       string
+	ClientTracking *ClientTodoScope
+}
+
+// ClientTodoScope 仅新工作台启用。工作租户由会话提供，与平台汇总过滤条件分开。
+type ClientTodoScope struct {
+	TenantID string
+	ReadOnly bool
+}
+
+type DashboardTodoPage struct {
+	List    []DashboardTodo
+	Total   int
+	Pending int
 }
 
 type StatCount struct {
@@ -63,6 +78,8 @@ type DashboardTodo struct {
 	CreatedAt   string `json:"created_at"`
 	UpdatedAt   string `json:"updated_at,omitempty"`
 	Source      string `json:"source,omitempty"`
+	CanApprove  *bool  `json:"can_approve,omitempty"`
+	ClientView  string `json:"client_view,omitempty"`
 }
 
 type DashboardActivity struct {
@@ -105,14 +122,27 @@ func parseIssueTime(s string) time.Time {
 }
 
 func (d *DB) listIssueDashRows(f DashboardFilter) ([]issueDashRow, error) {
+	return d.issueDashRows(context.Background(), f, "")
+}
+
+func (d *DB) issueDashRows(ctx context.Context, f DashboardFilter, assignee string) ([]issueDashRow, error) {
 	q := `SELECT i.id, i.ticket_no, i.issue_type, i.instance_id, i.database_id, i.db_name, i.sql_content, i.description,
 		i.status, i.submitter, i.assigned_to, i.reject_reason, i.need_rollback, i.scheduled_at, i.created_at, i.updated_at,
-		COALESCE(inst.idc,''), COALESCE(inst.db_type,''), COALESCE(i.tenant_id,'')
-		FROM tbl_issues i LEFT JOIN tbl_instances inst ON inst.id = i.instance_id WHERE 1=1`
+		COALESCE(inst.idc,''), COALESCE(inst.db_type,''), COALESCE(i.tenant_id,'')`
+	if f.ClientTracking != nil {
+		q += `, CASE WHEN i.issue_type='client_access_apply' THEN COALESCE(i.approval_flow,'') ELSE '' END`
+	}
+	q += ` FROM tbl_issues i LEFT JOIN tbl_instances inst ON inst.id = i.instance_id WHERE 1=1`
 	var args []any
 	if tid := strings.TrimSpace(f.TenantID); tid != "" {
-		q += ` AND COALESCE(i.tenant_id,'')=?`
+		q += ` AND (COALESCE(i.tenant_id,'')=?`
 		args = append(args, tid)
+		// 跟踪模式下在同一查询内取回异租指派，确保流程、筛选和去重都基于同一份记录。
+		if f.ClientTracking != nil && !f.ClientTracking.ReadOnly && assignee != "" {
+			q += ` OR (i.issue_type=? AND i.status=? AND i.assigned_to=?)`
+			args = append(args, IssueTypeClientAccessApply, StatusPending, assignee)
+		}
+		q += ")"
 	}
 	if f.IssueType != "" {
 		q += ` AND i.issue_type=?`
@@ -136,7 +166,7 @@ func (d *DB) listIssueDashRows(f DashboardFilter) ([]issueDashRow, error) {
 		args = append(args, like, like, like, like)
 	}
 	q += ` ORDER BY i.created_at DESC`
-	rows, err := d.Query(q, args...)
+	rows, err := d.QueryContext(ctx, q, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -145,11 +175,15 @@ func (d *DB) listIssueDashRows(f DashboardFilter) ([]issueDashRow, error) {
 	for rows.Next() {
 		var r issueDashRow
 		var tid string
-		if err := rows.Scan(
+		dest := []any{
 			&r.ID, &r.TicketNo, &r.IssueType, &r.InstanceID, &r.DatabaseID, &r.DBName, &r.SQLContent, &r.Description,
 			&r.Status, &r.Submitter, &r.AssignedTo, &r.RejectReason, &r.NeedRollback, &r.ScheduledAt, &r.CreatedAt, &r.UpdatedAt,
 			&r.IDC, &r.DBType, &tid,
-		); err != nil {
+		}
+		if f.ClientTracking != nil {
+			dest = append(dest, &r.ApprovalFlow)
+		}
+		if err := rows.Scan(dest...); err != nil {
 			return nil, err
 		}
 		r.TenantID = strings.TrimSpace(tid)
@@ -285,21 +319,25 @@ func (d *DB) DashboardStats(f DashboardFilter) (*DashboardStats, error) {
 }
 
 func (d *DB) DashboardTodos(f DashboardFilter, viewer string, page, pageSize int, seeAllResourceApply bool, seeAllPending ...bool) ([]DashboardTodo, int, error) {
+	result, err := d.DashboardTodosContext(context.Background(), f, viewer, page, pageSize, seeAllResourceApply, len(seeAllPending) > 0 && seeAllPending[0])
+	return result.List, result.Total, err
+}
+
+func (d *DB) DashboardTodosContext(ctx context.Context, f DashboardFilter, viewer string, page, pageSize int, seeAllResourceApply, seeAllPending bool) (DashboardTodoPage, error) {
 	if page < 1 {
 		page = 1
 	}
 	if pageSize < 1 {
 		pageSize = 10
 	}
-	rows, err := d.listIssueDashRows(f)
+	if f.ClientTracking != nil && f.Status == "" {
+		f.Status = StatusPending
+	}
+	rows, err := d.issueDashRows(ctx, f, viewer)
 	if err != nil {
-		return nil, 0, err
+		return DashboardTodoPage{}, err
 	}
-	allowAllPending := viewer != "" && d.IsGlobalApprover(viewer)
-	if !allowAllPending && viewer != "" && len(seeAllPending) > 0 && seeAllPending[0] {
-		allowAllPending = true
-	}
-	seeAllPendingRows := allowAllPending
+	seeAllPendingRows := viewer != "" && (seeAllPending || d.IsGlobalApprover(viewer))
 	var todos []DashboardTodo
 	seen := map[string]struct{}{}
 	appendTodo := func(t DashboardTodo) {
@@ -312,30 +350,33 @@ func (d *DB) DashboardTodos(f DashboardFilter, viewer string, page, pageSize int
 		seen[t.ID] = struct{}{}
 		todos = append(todos, t)
 	}
-	for _, r := range rows {
+	appendIssue := func(r *Issue, extra bool) {
 		if r.Status != StatusPending {
-			continue
+			return
 		}
-		if viewer != "" && !seeAllPendingRows && !strings.EqualFold(r.AssignedTo, viewer) {
-			continue
-		}
-		appendTodo(DashboardTodo{
-			ID: r.ID, Name: todoListName(r.TicketNo, r.DBName, r.Description), CreatedBy: r.Submitter, CreatorName: r.Submitter,
-			Status: r.Status, IssueType: r.IssueType, TenantID: r.TenantID,
-			CreatedAt: r.CreatedAt, UpdatedAt: r.UpdatedAt, Source: "issue",
-		})
-	}
-	// 跨租待办：平台资源申请（管理员/白名单全平台或 assigned_to）；其它类型仅 assigned_to=自己的异租 pending。
-	appendIssueTodos := func(extra []Issue) {
-		for _, r := range extra {
-			if r.Status != StatusPending {
-				continue
+		if r.IssueType == IssueTypeClientAccessApply {
+			// 跟踪模式下异租指派已由主查询返回，补查不再读取缺少审批流的摘要。
+			if extra && f.ClientTracking != nil {
+				return
 			}
-			appendTodo(DashboardTodo{
-				ID: r.ID, Name: todoListName(r.TicketNo, r.DBName, r.Description), CreatedBy: r.Submitter, CreatorName: r.Submitter,
-				Status: r.Status, IssueType: r.IssueType, TenantID: r.TenantID,
-				CreatedAt: r.CreatedAt, UpdatedAt: r.UpdatedAt, Source: "issue",
-			})
+			if todo, ok := clientDashboardTodo(r, f, viewer); ok {
+				appendTodo(todo)
+			}
+			return
+		}
+		if extra || viewer == "" || seeAllPendingRows || strings.EqualFold(r.AssignedTo, viewer) {
+			appendTodo(issueTodo(r))
+		}
+	}
+	for i := range rows {
+		appendIssue(&rows[i].Issue, false)
+	}
+	if err := ctx.Err(); err != nil {
+		return DashboardTodoPage{}, err
+	}
+	appendIssueTodos := func(extra []Issue) {
+		for i := range extra {
+			appendIssue(&extra[i], true)
 		}
 	}
 	if f.IssueType == "" || f.IssueType == IssueTypeResourceApply {
@@ -350,7 +391,7 @@ func (d *DB) DashboardTodos(f DashboardFilter, viewer string, page, pageSize int
 			appendIssueTodos(extra)
 		}
 	}
-	if viewer != "" && f.IssueType != IssueTypeResourceApply {
+	if viewer != "" && f.IssueType != IssueTypeResourceApply && !(f.ClientTracking != nil && f.IssueType == IssueTypeClientAccessApply) {
 		if extra, e2 := d.ListIssuesAssignedToAcrossTenants(viewer, f.IssueType, StatusPending, f.Q); e2 == nil {
 			appendIssueTodos(extra)
 		}
@@ -361,18 +402,16 @@ func (d *DB) DashboardTodos(f DashboardFilter, viewer string, page, pageSize int
 				if !d.UserCanReviewDQLPhase(&extra[i], viewer) {
 					continue
 				}
-				r := extra[i]
-				appendTodo(DashboardTodo{
-					ID: r.ID, Name: todoListName(r.TicketNo, r.DBName, r.Description), CreatedBy: r.Submitter, CreatorName: r.Submitter,
-					Status: r.Status, IssueType: r.IssueType, TenantID: r.TenantID,
-					CreatedAt: r.CreatedAt, UpdatedAt: r.UpdatedAt, Source: "issue",
-				})
+				appendTodo(issueTodo(&extra[i]))
 			}
 		}
 	}
+	if err := ctx.Err(); err != nil {
+		return DashboardTodoPage{}, err
+	}
 	migs, err := d.ListMigrations()
 	if err != nil {
-		return nil, 0, err
+		return DashboardTodoPage{}, err
 	}
 	for _, m := range migs {
 		if m.Status != StatusPending && m.Status != StatusInit {
@@ -386,16 +425,55 @@ func (d *DB) DashboardTodos(f DashboardFilter, viewer string, page, pageSize int
 			Status: StatusPending, IssueType: "migration", CreatedAt: m.CreatedAt, UpdatedAt: m.UpdatedAt, Source: "migration",
 		})
 	}
-	total := len(todos)
-	start := (page - 1) * pageSize
-	if start > total {
-		start = total
+	return paginateTodos(todos, page, pageSize), nil
+}
+
+func issueTodo(r *Issue) DashboardTodo {
+	return DashboardTodo{
+		ID: r.ID, Name: todoListName(r.TicketNo, r.DBName, r.Description), CreatedBy: r.Submitter, CreatorName: r.Submitter,
+		Status: r.Status, IssueType: r.IssueType, TenantID: r.TenantID,
+		CreatedAt: r.CreatedAt, UpdatedAt: r.UpdatedAt, Source: "issue",
 	}
-	end := start + pageSize
-	if end > total {
-		end = total
+}
+
+func clientDashboardTodo(r *Issue, f DashboardFilter, viewer string) (DashboardTodo, bool) {
+	scope := f.ClientTracking
+	if scope == nil {
+		return issueTodo(r), clientTodoVisible(f.ViewerID, viewer, r.AssignedTo, r.Submitter, r.SQLContent)
 	}
-	return todos[start:end], total, nil
+	if scope.TenantID == "" || scope.ReadOnly && r.TenantID != scope.TenantID {
+		return DashboardTodo{}, false
+	}
+	owner, reviewer, _ := ClientIssueRoles(r, f.ViewerID, viewer)
+	if !reviewer && !owner {
+		return DashboardTodo{}, false
+	}
+	todo := issueTodo(r)
+	canApprove := reviewer && !scope.ReadOnly
+	todo.CanApprove = &canApprove
+	switch {
+	case scope.ReadOnly:
+		todo.ClientView = "read_only"
+	case reviewer:
+		todo.ClientView = "review"
+	default:
+		todo.ClientView = "submitted"
+	}
+	return todo, true
+}
+
+func paginateTodos(todos []DashboardTodo, page, size int) DashboardTodoPage {
+	result := DashboardTodoPage{Total: len(todos)}
+	for _, t := range todos {
+		if t.CanApprove == nil || *t.CanApprove {
+			result.Pending++
+		}
+	}
+	if page-1 <= len(todos)/size {
+		start := (page - 1) * size
+		result.List = todos[start : start+min(size, len(todos)-start)]
+	}
+	return result
 }
 
 // todoListName 是待办列表用的短标题。原因只留第一行开头，避免整段描述撑开工作台。
@@ -534,6 +612,8 @@ func issueTypeLabel(t string) string {
 		return "StarRocks 集群变更"
 	case IssueTypeDbDeploy:
 		return "数据库集群部署"
+	case IssueTypeClientAccessApply:
+		return "客户端访问申请"
 	case IssueTypeResourceApply:
 		return "平台资源申请"
 	case IssueTypeCloudPg:

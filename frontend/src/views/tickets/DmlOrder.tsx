@@ -579,7 +579,7 @@ export default function DmlOrder() {
       if (merged.mismatch) message.warning(merged.mismatch)
       else if (merged.message) message.warning(merged.message)
       const lists = hits.map((item) => item.names)
-      const uniq = unionApproverNames(lists)
+      const uniq = merged.mismatch ? [] : unionApproverNames(lists)
       setApprovers(uniq)
       const cur = formRef.current
       if (cur.assigned_to && !uniq.includes(cur.assigned_to)) patchForm({ assigned_to: '' })

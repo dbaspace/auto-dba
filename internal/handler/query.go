@@ -140,7 +140,7 @@ func (h *DatabaseHandler) patVisibleTenantIDs(c *gin.Context) ([]string, error) 
 		return nil, err
 	}
 	ids := store.MemberTenantIDs(tenants, middleware.TenantID(c))
-	grant, err := h.Store.ActiveClientAccessGrantForUser(middleware.UserID(c))
+	grant, err := middleware.ClientGrantForRequest(c, h.Store)
 	if err != nil {
 		return nil, err
 	}
@@ -374,7 +374,7 @@ func (h *DatabaseHandler) Query(c *gin.Context) {
 		var grant *store.ClientAccessGrant
 		var gerr error
 		if h.Store != nil {
-			grant, gerr = h.Store.ActiveClientAccessGrantForUser(middleware.UserID(c))
+			grant, gerr = middleware.ClientGrantForRequest(c, h.Store)
 		}
 		if gerr != nil {
 			h.auditSubmittedQuery(c, req.SQL, rec.DBName, gerr.Error(), inst, false, 0, 0, reqID)

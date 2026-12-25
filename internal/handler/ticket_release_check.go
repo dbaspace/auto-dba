@@ -33,6 +33,9 @@ type prodDB struct {
 }
 
 type releaseRow struct {
+	Plan                   *publicationProgressSummary `json:"release_plan,omitempty"`
+	ScopeHistory           []scopeSummary              `json:"release_scopes,omitempty"`
+	scopeEvents            []store.DDLEvent
 	StatementDone          int              `json:"statement_done,omitempty"`
 	StatementTotal         int              `json:"statement_total,omitempty"`
 	Change                 *store.DDLChange `json:"change,omitempty"`
@@ -113,6 +116,7 @@ type prodTicket struct {
 }
 
 type releaseDB struct {
+	OutsidePlan  bool         `json:"outside_plan,omitempty"`
 	Done         int          `json:"statement_done,omitempty"`
 	Total        int          `json:"statement_total,omitempty"`
 	RegisteredID string       `json:"registered_id,omitempty"`
@@ -170,53 +174,14 @@ func (h *TicketHandler) loadReleaseBoard(c *gin.Context) *releaseBoard {
 func (h *TicketHandler) buildReleaseBoard(ctx context.Context, tid, prodID, testID string) (*releaseBoard, error) {
 	return h.queryReleaseBoard(ctx, tid, prodID, testID, "", nil)
 }
-func (h *TicketHandler) queryReleaseBoard(ctx context.Context, tid, prodID, testID, text string, include func(boardGroup) bool) (*releaseBoard, error) {
-	var rows []releaseSide
-	groupOf := h.tenantEnvGroup(tid)
-	insts, err := h.Store.ListInstancesPageContext(ctx, tid, "", "")
-	if err != nil {
-		return nil, err
-	}
-	byID := map[string]*store.Instance{}
-	for i := range insts {
-		byID[insts[i].ID] = &insts[i]
-	}
-	dbs, err := h.Store.ReleaseDatabases(tid)
-	if err != nil {
-		return nil, err
-	}
-	var missing []string
-	err = h.Store.VisitBoardDDL(ctx, tid, func(it store.ReleaseDDL, meta store.Instance) {
-		if byID[it.InstanceID] == nil {
-			missing = append(missing, it.InstanceID)
-		}
-		side := releaseSide{issue: it, group: groupOf(&meta), sha: ticketver.LogicalSHA(store.IssueTypeDDL, it.SQLContent, it.NeedRollback)}
-		side.fingerprint = changeKey(side)
-		side.textKey = boardTextKey(it.SQLContent)
-		side.textMatch = text != "" && containsBoard(it.SQLContent, text)
-		side.evidence = side.evidenceHash()
-		side.issue.SQLContent = ""
-		rows = append(rows, side)
-	})
-	if err != nil {
-		return nil, err
-	}
-	for _, db := range dbs {
-		if byID[db.InstanceID] == nil {
-			missing = append(missing, db.InstanceID)
-		}
-	}
-	shared, err := h.Store.GetInstancesByIDsPageContext(ctx, missing)
-	if err != nil {
-		return nil, err
-	}
-	for id, inst := range shared {
-		byID[id] = inst
-	}
-	envs, err := h.Store.ListEnvironments()
-	if err != nil {
-		return nil, err
-	}
+
+type releaseInventory struct {
+	targets, other     []releaseTarget
+	owners, registered map[string]string
+	envOf              func(*store.Instance) string
+}
+
+func buildReleaseInventory(dbs []store.Database, byID map[string]*store.Instance, envs []store.Environment, groupOf func(*store.Instance) string) releaseInventory {
 	codes := map[string]string{}
 	for _, env := range envs {
 		codes[env.ID] = env.Code
@@ -254,6 +219,59 @@ func (h *TicketHandler) queryReleaseBoard(ctx context.Context, tid, prodID, test
 			other = append(other, target)
 		}
 	}
+	return releaseInventory{targets: targets, other: other, owners: owners, registered: registered, envOf: envOf}
+}
+
+func (h *TicketHandler) queryReleaseBoard(ctx context.Context, tid, prodID, testID, text string, include func(boardGroup) bool) (*releaseBoard, error) {
+	var rows []releaseSide
+	groupOf := h.tenantEnvGroup(tid)
+	insts, err := h.Store.ListInstancesPageContext(ctx, tid, "", "")
+	if err != nil {
+		return nil, err
+	}
+	byID := map[string]*store.Instance{}
+	for i := range insts {
+		byID[insts[i].ID] = &insts[i]
+	}
+	dbs, err := h.Store.ReleaseDatabasesContext(ctx, tid)
+	if err != nil {
+		return nil, err
+	}
+	var missing []string
+	err = h.Store.VisitBoardDDL(ctx, tid, func(it store.ReleaseDDL, meta store.Instance) {
+		if byID[it.InstanceID] == nil {
+			missing = append(missing, it.InstanceID)
+		}
+		side := releaseSide{issue: it, group: groupOf(&meta), sha: ticketver.LogicalSHA(store.IssueTypeDDL, it.SQLContent, it.NeedRollback)}
+		side.fingerprint = changeKey(side)
+		side.textKey = boardTextKey(it.SQLContent)
+		side.textMatch = text != "" && containsBoard(it.SQLContent, text)
+		side.evidence = side.evidenceHash()
+		side.issue.SQLContent = ""
+		rows = append(rows, side)
+	})
+	if err != nil {
+		return nil, err
+	}
+	for _, db := range dbs {
+		if byID[db.InstanceID] == nil {
+			missing = append(missing, db.InstanceID)
+		}
+	}
+	shared, err := h.Store.GetInstancesByIDsPageContext(ctx, missing)
+	if err != nil {
+		return nil, err
+	}
+	for id, inst := range shared {
+		byID[id] = inst
+	}
+	envs, err := h.Store.ListEnvironments()
+	if err != nil {
+		return nil, err
+	}
+	inventory := buildReleaseInventory(dbs, byID, envs, groupOf)
+	targets, other := inventory.targets, inventory.other
+	owners, registered, envOf := inventory.owners, inventory.registered, inventory.envOf
 	events, err := h.Store.DDLEvents(tid)
 	if err != nil {
 		return nil, err
@@ -435,8 +453,7 @@ func (h *TicketHandler) queryReleaseBoard(ctx context.Context, tid, prodID, test
 						item.Version = event.Value
 					}
 				}
-				event.Source = ""
-				item.Events = append(item.Events, event)
+				item.addBoardEvent(event)
 			}
 		}
 		owner := owners[test.InstanceID+"\x00"+test.DBName]

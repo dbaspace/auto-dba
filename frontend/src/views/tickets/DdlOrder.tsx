@@ -326,6 +326,7 @@ export default function DdlOrder() {
   const [reviewerLoading, setReviewerLoading] = useState(false)
   const [checkLoading, setCheckLoading] = useState(false)
   const [submitting, setSubmitting] = useState(false)
+  const submitInFlight = useRef(false)
   const [pickedService, setPickedService] = useState<{ scope: string; ids: string[] }>()
   const [serviceResult, setServiceResult] = useState<{ key: string; scope: string; view?: ServiceView }>()
   const [serviceRetry, retryService] = useState(0)
@@ -602,7 +603,7 @@ export default function DdlOrder() {
       setFlowName(merged.templateName)
       setStageAssignees((prev) => keptStageAssignees(prev, merged.stages))
       const lists = results.map((r) => r.names)
-      const out = unionApproverNames(lists)
+      const out = merged.mismatch ? [] : unionApproverNames(lists)
       setApprovers(out)
       if (merged.mismatch) {
         setApproverHint(merged.mismatch)
@@ -862,6 +863,15 @@ export default function DdlOrder() {
     },
   )
   async function submit() {
+    if (submitInFlight.current) return
+    submitInFlight.current = true
+    try {
+      await submitOnce()
+    } finally {
+      submitInFlight.current = false
+    }
+  }
+  async function submitOnce() {
     if (blocked) { message.warning(blocked); return }
     if(match.invalid){message.warning('请选择可覆盖生产 SQL 的测试工单');return}
     try {
@@ -928,7 +938,12 @@ export default function DdlOrder() {
       shard_table_prefix: String(f.shard_table_prefix || '').trim(),
       is_debug: f.is_debug,
     }
-    if (!(await match.confirm())) return
+    const selected = dataSourceOptions.filter((s) => selectedDsKeys.has(s.key))
+    const approval = await match.confirm(dataSourceOptions, selected, () => {
+      antdForm.scrollToField('data_source_ids', { block: 'center' })
+      antdForm.getFieldInstance('data_source_ids')?.focus?.()
+    })
+    if (!approval) return
     if (authEpoch !== getAuthEpoch()) {
       message.warning('租户会话已变更，请重新选择数据库和服务')
       return
@@ -940,7 +955,7 @@ export default function DdlOrder() {
         {
           type: 'ddl',
           test_ticket_ids: f.env==='prod'?match.ids:undefined,
-          ddl_confirmation:f.env==='prod'?match.confirmation:undefined,
+          ...approval,
           db_type: f.instance_type,
           instance_id: rec.instance_id,
           database_id: rec.database_id,
@@ -960,6 +975,7 @@ export default function DdlOrder() {
       clearOnSubmitSuccess()
       goTicketListAndClose(dispatch, navigate, location, menus)
     } catch (e: any) {
+      if (f.env === 'prod' && [400, 409].includes(e.response?.status)) match.refresh()
       message.error(e.response?.data?.message || '提交失败')
     } finally {
       setSubmitting(false)

@@ -1,4 +1,8 @@
+import ClientAccessTicket from './ClientAccessTicket'
+import { notifyClientTicketChange } from './useTicketRefresh'
+import { waitingForDelivery } from './clientApplication'
 import { PublicationReport } from './DdlMatch'
+import { ScopeReport, type ScopeSummary } from './DdlScope'
 import React, { useEffect, useMemo, useRef, useState } from 'react'
 import { useLocation, useNavigate, useParams } from 'react-router-dom'
 import { Alert, Avatar, Button, Checkbox, Descriptions, Input, Modal, Progress, Select, Spin, Tag, message } from 'antd'
@@ -445,6 +449,7 @@ export default function TicketDetail() {
   const dispatch = useAppDispatch()
   const menus = useAppSelector((s) => s.auth.menus)
   const activeKey = useAppSelector((s) => s.tabs.activeKey)
+  const impersonating = useAppSelector((s) => !!s.auth.user.impersonating)
 
   const backToTicketList = () => {
     const detailKey = tabKey(location.pathname, location.search)
@@ -1318,7 +1323,8 @@ export default function TicketDetail() {
       setNotifyAudits(null)
       const status = err?.response?.status
       const msg = err?.response?.data?.message || err?.message || '加载失败'
-      setLoadError(status === 404 ? '工单不存在或已删除' : msg)
+      const unavailable = impersonating ? '工单不存在或当前租户模式下无权查看' : '工单不存在或已删除'
+      setLoadError(status === 404 ? unavailable : msg)
     } finally {
       setLoading(false)
     }
@@ -1502,6 +1508,7 @@ export default function TicketDetail() {
     setActing(true)
     try {
       const it = itemRef.current
+      const stage = it.issue_type === 'client_access_apply' ? { expected_stage: it.exec.flow.current } : {}
       let currentComment = comment
       let okMsg = '已处理'
       if (kind === 'reject') {
@@ -1513,7 +1520,7 @@ export default function TicketDetail() {
           currentComment = value || ''
           setComment(currentComment)
         }
-        await api.put(`/tickets/${it.id}/reject`, { reason: currentComment }, { silent: true })
+        await api.put(`/tickets/${it.id}/reject`, { reason: currentComment, ...stage }, { silent: true })
         if (it.issue_type === 'cdc_sync') {
           message.success('操作成功')
           setComment('')
@@ -1521,7 +1528,7 @@ export default function TicketDetail() {
           return
         }
       } else if (kind === 'approve') {
-        const { data } = await api.put(`/tickets/${it.id}/approve`, {}, { silent: true })
+        const { data } = await api.put(`/tickets/${it.id}/approve`, stage, { silent: true })
         if (data?.message) okMsg = String(data.message)
         if (it.issue_type === 'cdc_sync') {
           const { data: fresh } = await api.get('/tickets/' + it.id, { silent: true })
@@ -1590,6 +1597,7 @@ export default function TicketDetail() {
         )
         if (data?.message) okMsg = String(data.message)
       }
+      if (it.issue_type === 'client_access_apply') notifyClientTicketChange('reviewed')
       message.success(okMsg)
       setComment('')
       await load()
@@ -1608,7 +1616,7 @@ export default function TicketDetail() {
   }, [])
 
   // 待审批、已通过、执行中时静默刷新，终态后停止。页签切走或浏览器在后台时不请求。
-  const detailLive = item?.status === 'pending' || item?.status === 'approved' || item?.status === 'running'
+  const detailLive = waitingForDelivery(item) || item?.status === 'pending' || item?.status === 'approved' || item?.status === 'running'
   const detailTabActive = !!params.id && activeKey.split('?')[0] === `/ops/tickets/${params.id}`
   useEffect(() => {
     if (!detailLive || !detailTabActive || !params.id) return
@@ -1626,7 +1634,7 @@ export default function TicketDetail() {
         if (typeof data.can_approve === 'boolean') setCanApproveFlag(data.can_approve)
         if (typeof data.can_stop === 'boolean') setCanStop(data.can_stop)
         if (typeof data.can_transfer === 'boolean') setCanTransferFlag(data.can_transfer)
-        if (!stillLive(next.status)) {
+        if (!stillLive(next.status) && !waitingForDelivery(next)) {
           window.clearInterval(timer)
           timer = 0
         }
@@ -1673,7 +1681,7 @@ export default function TicketDetail() {
     let cancelled = false
     async function fillEnvByInstance() {
       // 平台资源申请执行记录里的 id 可能是库/资源 ID，勿按实例去拉
-      if (item?.issue_type === 'resource_apply') return
+      if (item?.issue_type === 'resource_apply' || item?.issue_type === 'client_access_apply') return
       const needDomains = SQL_TYPES.has(item?.issue_type)
       if (!neededInstanceIds.length && !needDomains) return
 
@@ -1786,6 +1794,7 @@ export default function TicketDetail() {
         )}
       </div>
       {item?.ddl_match?.analysis && <PublicationReport a={item.ddl_match.analysis}/>}
+      {item?.ddl_match?.release_scopes?.map((scope: ScopeSummary) => <ScopeReport key={scope.test_no} scope={scope} />)}
       {item?.ddl_match && <Alert type={item.ddl_match.changed||item.ddl_match.remaining?'warning':'info'}
         message={item.ddl_match.changed?'工单版本或目标已变化，请重新核对关联版本':item.ddl_match.id+' · '+item.ddl_match.tests+' 张测试单 · '+item.ddl_match.targets+' 个计划库'}
         description={[item.ddl_match.reason,item.ddl_match.remaining].filter(Boolean).join(' · ')} />}
@@ -1807,7 +1816,9 @@ export default function TicketDetail() {
           }
         />
       ) : null}
-      {item && (
+      {item?.issue_type === 'client_access_apply' ? (
+        <ClientAccessTicket item={item} canApprove={canApproveFlag} acting={acting} act={act} />
+      ) : item && (
         <div className="review-split">
           <aside className="review-aside">
             <div className="meta-head">

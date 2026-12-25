@@ -1,0 +1,35 @@
+.client-review-line {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  max-width: 100%;
+  overflow-x: auto;
+  white-space: nowrap;
+  list-style: none;
+  margin: 12px 0 20px;
+  padding: 4px 0 10px;
+}
+
+.client-review-line > li {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 8px;
+}
+
+.client-review-line > li > .anticon {
+  margin-inline-end: 8px;
+}
+
+.client-review-dot {
+  width: 10px;
+  height: 10px;
+  border: 2px solid currentColor;
+  border-radius: 50%;
+}
+
+.client-review-line > [aria-current="step"] .client-review-dot {
+  background: currentColor;
+  box-shadow: 0 0 0 3px color-mix(in srgb, currentColor 12%, transparent);
+}

@@ -1,6 +1,7 @@
 package store
 
 import (
+	"context"
 	"database/sql"
 	"errors"
 	"strings"
@@ -90,7 +91,11 @@ func (d *DB) DeleteRegion(id string) error {
 }
 
 func (d *DB) ListEnvironments() ([]Environment, error) {
-	rows, err := d.Query(`SELECT id, code, name, description, created_at, updated_at FROM tbl_environments ORDER BY name`)
+	return d.ListEnvironmentsContext(context.Background())
+}
+
+func (d *DB) ListEnvironmentsContext(ctx context.Context) ([]Environment, error) {
+	rows, err := d.QueryContext(ctx, `SELECT id, code, name, description, created_at, updated_at FROM tbl_environments ORDER BY name`)
 	if err != nil {
 		return nil, err
 	}

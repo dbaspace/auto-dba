@@ -12,11 +12,33 @@ import (
 // 追加写入，保留解除关联、重新映射和恢复前的完整审计记录。
 const PublicationKind = "publish_statements"
 
+// PublicationScope is the submission-time decision. DDLEvent.Targets remains
+// the exact set this production ticket is allowed to execute against.
+type PublicationScope struct {
+	Rule     string              `json:"rule"`
+	Decision string              `json:"decision"`
+	Basis    string              `json:"basis"`
+	TestNo   string              `json:"test_no"`
+	ProdHash string              `json:"prod_hash"`
+	Matched  []PublicationTarget `json:"matched"`
+	Planned  []string            `json:"planned"`
+	Excluded []string            `json:"excluded"`
+}
+
+type PublicationTarget struct {
+	ID       string `json:"id"`
+	Env      string `json:"env"`
+	Instance string `json:"instance"`
+	Name     string `json:"name"`
+	DB       string `json:"db"`
+}
+
 type Publication struct {
-	Used         []int           `json:"used,omitempty"`
-	Analysis     json.RawMessage `json:"analysis,omitempty"`
-	Confirmation string          `json:"confirmation,omitempty"`
-	Rule         string          `json:"rule,omitempty"`
+	ReleaseScope *PublicationScope `json:"release_scope,omitempty"`
+	Used         []int             `json:"used,omitempty"`
+	Analysis     json.RawMessage   `json:"analysis,omitempty"`
+	Confirmation string            `json:"confirmation,omitempty"`
+	Rule         string            `json:"rule,omitempty"`
 	// Reproduce the submitted report when rechecking the frozen publication.
 	SummaryOnly          bool `json:"summary_only,omitempty"`
 	TestVersion, Total   int
@@ -158,6 +180,10 @@ var ErrDuplicateRelease = errors.New("该目标已有在途或已执行的生产
 // ReleaseDatabases uses the registered database owner even on shared instances.
 // Only unassigned databases inherit the instance tenant.
 func (d *DB) ReleaseDatabases(tenant string) ([]Database, error) {
+	return d.ReleaseDatabasesContext(context.Background(), tenant)
+}
+
+func (d *DB) ReleaseDatabasesContext(ctx context.Context, tenant string) ([]Database, error) {
 	q := `SELECT d.id,d.instance_id,d.db_name,COALESCE(NULLIF(TRIM(d.tenant_id),''),i.tenant_id,'')
  FROM tbl_databases d JOIN tbl_instances i ON i.id=d.instance_id`
 	var args []any
@@ -165,7 +191,7 @@ func (d *DB) ReleaseDatabases(tenant string) ([]Database, error) {
 		q += " WHERE COALESCE(NULLIF(TRIM(d.tenant_id),''),i.tenant_id,'')=?"
 		args = append(args, tenant)
 	}
-	rows, err := d.Query(q+" ORDER BY d.instance_id,d.db_name,d.id", args...)
+	rows, err := d.QueryContext(ctx, q+" ORDER BY d.instance_id,d.db_name,d.id", args...)
 	if err != nil {
 		return nil, err
 	}

@@ -14,6 +14,8 @@ import * as echarts from 'echarts'
 import api from '../../api/request'
 import { useAppSelector } from '../../store'
 import ChartBox from './ChartBox'
+import { useTicketRefresh } from '../tickets/useTicketRefresh'
+import { canApproveTodo, clientTodoLabel, todoCounts } from './workbenchTodos'
 import MyDraftsModal from '../../components/MyDraftsModal'
 import {
   DRAFTS_CHANGED_EVENT,
@@ -26,7 +28,7 @@ import {
 import './Dashboard.css'
 
 const TYPE_LABEL: Record<string, string> = {
-  dql: '数据导出', dml: 'DML', ddl: 'DDL', dcl: '权限申请', resource_apply: '平台资源申请', cloud_pg: '云 PostgreSQL 变更', cloud_mysql: '云 MySQL 变更', cloud_redis: '云 Redis 变更', cloud_kafka: '云 Kafka 变更', cloud_host: '云主机变更',
+  dql: '数据导出', dml: 'DML', ddl: 'DDL', dcl: '权限申请', resource_apply: '平台资源申请', client_access_apply: '客户端访问申请', cloud_pg: '云 PostgreSQL 变更', cloud_mysql: '云 MySQL 变更', cloud_redis: '云 Redis 变更', cloud_kafka: '云 Kafka 变更', cloud_host: '云主机变更',
   kafka: 'Kafka', redis: 'Redis',
   mullang: '多语模版', cdc_sync: 'CDC同步', cdc: 'CDC同步', migration: '数据迁移',
   archive: '数据归档', flashback: '闪回', createdb: '新增数据库',
@@ -122,23 +124,21 @@ function actTone(a: any) {
   if (s === 'executed' || s === 'approved') return 'success'
   return 'primary'
 }
-function canApprove(row: any) {
-  return (
-    row.status === 'pending' ||
-    (row.source === 'migration' && (row.status === 'pending' || row.status === 'init'))
-  )
-}
 
 export default function Dashboard() {
   const navigate = useNavigate()
   const user = useAppSelector((s) => s.auth.user)
+  const tabActive = useAppSelector((s) => s.tabs.activeKey.split('?')[0] === '/ops/dashboard')
+  const impersonating = !!user.impersonating
   const isAdmin = String(user?.role || '').toLowerCase() === 'admin'
   const [filters, setFilters] = useState<Filters>({ status: '', issue_type: '', idc: '', idc_scope: '' })
   const [stats, setStats] = useState<any>(null)
   const [statsLoading, setStatsLoading] = useState(false)
   const [loadError, setLoadError] = useState(false)
   const [todos, setTodos] = useState<any[]>([])
-  const [pendingCount, setPendingCount] = useState(0)
+  const [pendingCount, setPendingCount] = useState<number | null>(null)
+  const [todoTotal, setTodoTotal] = useState(0)
+  const [todoError, setTodoError] = useState(false)
   const [todoPage, setTodoPage] = useState(1)
   const [todoLoading, setTodoLoading] = useState(false)
   const [activities, setActivities] = useState<any[]>([])
@@ -153,10 +153,8 @@ export default function Dashboard() {
   const [auditLoading, setAuditLoading] = useState(false)
   const [auditError, setAuditError] = useState(false)
 
-  const filtersRef = useRef(filters)
-  filtersRef.current = filters
-  const todoPageRef = useRef(todoPage)
-  todoPageRef.current = todoPage
+  const overviewRequest = useRef<AbortController>()
+  const todoRequest = useRef<AbortController>()
 
   function sumStatus(keys: string[]) {
     const set = new Set(keys)
@@ -192,8 +190,7 @@ export default function Dashboard() {
     [activities, actPage],
   )
 
-  function queryParams() {
-    const f = filtersRef.current
+  function queryParams(f: Filters) {
     const q: Record<string, any> = {}
     if (f.status) q.status = f.status
     if (f.issue_type) q.issue_type = f.issue_type
@@ -202,47 +199,67 @@ export default function Dashboard() {
     return q
   }
 
-  async function loadStats() {
+  async function loadStats(params: Filters, signal: AbortSignal) {
     setStatsLoading(true)
     setLoadError(false)
     try {
-      const res = await api.get('/tickets/dashboard/stats', { params: queryParams() })
-      setStats(res.data.data)
+      const res = await api.get('/tickets/dashboard/stats', { params: queryParams(params), signal, silent: true })
+      if (!signal.aborted) setStats(res.data.data)
     } catch {
+      if (signal.aborted) return
       setStats(null)
       setLoadError(true)
     } finally {
-      setStatsLoading(false)
+      if (!signal.aborted) setStatsLoading(false)
     }
   }
-  async function loadTodos() {
+  async function loadTodos(page: number, params = filters) {
+    todoRequest.current?.abort()
+    todoRequest.current = new AbortController()
+    const { signal } = todoRequest.current
     setTodoLoading(true)
+    setTodoError(false)
     try {
       const res = await api.get('/tickets/todos', {
-        params: { ...queryParams(), current: todoPageRef.current, page_size: 10 },
+        params: { ...queryParams(params), current: page, page_size: 10, include_client_tracking: 1 },
+        signal, silent: true,
       })
+      if (signal.aborted) return
       const data = res.data.data
-      setTodos(data?.list || [])
-      setPendingCount(data?.pending_count || 0)
+      const { pending, total } = todoCounts(data)
+      const last = Math.max(1, Math.ceil(total / 10))
+      if (page > last) {
+        void loadTodos(last, params)
+        return
+      }
+      setTodos(data.list)
+      setPendingCount(pending)
+      setTodoTotal(total)
+      setTodoPage(page)
     } catch {
+      if (signal.aborted) return
       setTodos([])
-      setPendingCount(0)
+      setPendingCount(null)
+      setTodoTotal(0)
+      setTodoError(true)
     } finally {
-      setTodoLoading(false)
+      if (!signal.aborted) setTodoLoading(false)
     }
   }
-  async function loadActs() {
+  async function loadActs(params: Filters, signal: AbortSignal) {
     setActLoading(true)
     try {
-      const res = await api.get('/tickets/activities', { params: { ...queryParams(), limit: 20 } })
+      const res = await api.get('/tickets/activities', { params: { ...queryParams(params), limit: 20 }, signal, silent: true })
+      if (signal.aborted) return
       setActivities(res.data.data?.list || [])
+      setActPage(1)
     } catch {
-      setActivities([])
+      if (!signal.aborted) setActivities([])
     } finally {
-      setActLoading(false)
+      if (!signal.aborted) setActLoading(false)
     }
   }
-  async function loadAuditStats() {
+  async function loadAuditStats(signal: AbortSignal) {
     if (!isAdmin) {
       setAuditStats(null)
       setAuditError(false)
@@ -251,33 +268,31 @@ export default function Dashboard() {
     setAuditLoading(true)
     setAuditError(false)
     try {
-      const res = await api.get('/query-audits/stats', { params: { days: 7 }, silent: true })
-      setAuditStats(res.data.data || null)
+      const res = await api.get('/query-audits/stats', { params: { days: 7 }, silent: true, signal })
+      if (!signal.aborted) setAuditStats(res.data.data || null)
     } catch {
+      if (signal.aborted) return
       setAuditStats(null)
       setAuditError(true)
     } finally {
-      setAuditLoading(false)
+      if (!signal.aborted) setAuditLoading(false)
     }
   }
-  function loadAll() {
-    loadStats()
-    loadTodos()
-    loadActs()
-    loadAuditStats()
+  function loadAll(params: Filters, page: number) {
+    overviewRequest.current?.abort()
+    overviewRequest.current = new AbortController()
+    const { signal } = overviewRequest.current
+    void loadStats(params, signal)
+    void loadTodos(page, params)
+    void loadActs(params, signal)
+    void loadAuditStats(signal)
   }
 
   function toggle(key: keyof Filters, value?: string) {
     if (!value) return
-    setFilters((prev) => {
-      const next = { ...prev, [key]: prev[key] === value ? '' : value }
-      filtersRef.current = next
-      return next
-    })
-    setTodoPage(1)
-    todoPageRef.current = 1
-    // 用 setTimeout 让 ref 更新后再请求
-    setTimeout(loadAll, 0)
+    const next = { ...filters, [key]: filters[key] === value ? '' : value }
+    setFilters(next)
+    loadAll(next, 1)
   }
 
   function refreshDraftCount() {
@@ -458,8 +473,13 @@ export default function Dashboard() {
     }
   })()
 
+  useTicketRefresh(tabActive, (firstPage) => loadAll(filters, firstPage ? 1 : todoPage))
+  useEffect(() => () => {
+    overviewRequest.current?.abort()
+    todoRequest.current?.abort()
+  }, [tabActive])
+
   useEffect(() => {
-    loadAll()
     refreshDraftCount()
     window.addEventListener(DRAFTS_CHANGED_EVENT, refreshDraftCount)
     return () => window.removeEventListener(DRAFTS_CHANGED_EVENT, refreshDraftCount)
@@ -479,7 +499,7 @@ export default function Dashboard() {
           <span className="todo-id">{shortId(row.id)}</span>
           <span className="todo-name-text">{row.name || '-'}</span>
           {row.source === 'migration' && <Tag color="blue" className="todo-name-tag">数据迁移</Tag>}
-          {row.issue_type === 'resource_apply' && (row.tenant_name || row.tenant_id) ? (
+          {['resource_apply', 'client_access_apply'].includes(row.issue_type) && (row.tenant_name || row.tenant_id) ? (
             <Tag className="todo-name-tag">{row.tenant_name || row.tenant_id}</Tag>
           ) : null}
         </div>
@@ -489,15 +509,18 @@ export default function Dashboard() {
     { title: '创建时间', width: 150, render: (_, row) => fmtTime(row.created_at) },
     {
       title: '状态',
-      width: 100,
-      render: (_, row) => <Tag color={statusColor(row.status)}>{statusText(row.status)}</Tag>,
+      width: 158,
+      render: (_, row) => {
+        const label = row.issue_type === 'client_access_apply' && clientTodoLabel(row, impersonating)
+        return <Tag color={statusColor(row.status)}>{label || statusText(row.status)}</Tag>
+      },
     },
     {
       title: '操作',
       width: 120,
       render: (_, row) => (
         <>
-          {canApprove(row) && (
+          {canApproveTodo(row, impersonating) && (
             <Button type="link" size="small" style={{ color: '#52c41a' }} onClick={() => goDetail(row)}>通过</Button>
           )}
           <Button type="link" size="small" onClick={() => goDetail(row)}>查看</Button>
@@ -530,7 +553,7 @@ export default function Dashboard() {
               </div>
               <div className="kpi">
                 <div className="kpi-top"><span>待审批</span><span className="kpi-ico" style={{ background: '#fa8c16' }}>⌛</span></div>
-                <div className="kpi-num">{fmt(pendingCount ?? waitInWindow)}</div>
+                <div className="kpi-num">{pendingCount === null ? '—' : fmt(pendingCount)}</div>
                 <div className="kpi-foot">平台分布 {fmt(waitInWindow)}</div>
               </div>
               <div className="kpi">
@@ -560,7 +583,7 @@ export default function Dashboard() {
         <div className="workbench">
           <div className="wb-card todo-card">
             <div className="wb-head">
-              <span>待办工单 {pendingCount ? <span className="muted">（{pendingCount}）</span> : null}</span>
+              <span>待办工单 {todoError ? '（—）' : todoTotal ? <span className="muted">（{todoTotal}）</span> : null}</span>
               <Button type="link" onClick={() => navigate('/ops/tickets')}>查看全部 &gt;</Button>
             </div>
             <div className="todo-table-wrap">
@@ -573,18 +596,18 @@ export default function Dashboard() {
                 size="small"
                 loading={todoLoading}
                 pagination={false}
-                locale={{ emptyText: <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="暂无待您审批的工单（含迁移）" /> }}
+                locale={{ emptyText: <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description={todoError ? '待办加载失败，请稍后重试' : '暂无待审批或跟踪的工单（含迁移）'} /> }}
               />
             </div>
-            {pendingCount > 10 && (
+            {todoTotal > 10 && (
               <div className="pager">
                 <Pagination
                   size="small"
-                  total={pendingCount}
+                  total={todoTotal}
                   pageSize={10}
                   current={todoPage}
                   showTotal={(t) => `共 ${t} 条`}
-                  onChange={(p) => { setTodoPage(p); todoPageRef.current = p; loadTodos() }}
+                  onChange={(p) => void loadTodos(p)}
                 />
               </div>
             )}

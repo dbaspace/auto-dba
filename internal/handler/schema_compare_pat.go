@@ -285,7 +285,7 @@ func (h *MigrationHandler) patCompareTenantIDs(c *gin.Context) ([]string, error)
 		return nil, err
 	}
 	ids := store.MemberTenantIDs(tenants, middleware.TenantID(c))
-	grant, err := h.Store.ActiveClientAccessGrantForUser(middleware.UserID(c))
+	grant, err := middleware.ClientGrantForRequest(c, h.Store)
 	if err != nil {
 		return nil, err
 	}

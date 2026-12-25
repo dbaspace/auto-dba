@@ -218,6 +218,8 @@ type UserProfile struct {
 	LarkID       string `json:"lark_id,omitempty"`
 	LarkOpenID   string `json:"lark_open_id,omitempty"`
 	LarkSyncTime string `json:"lark_sync_time,omitempty"`
+	// 只有最近一次同步明确匹配该邮箱时，才可接收私密令牌。
+	LarkEmailVerified bool `json:"lark_email_verified,omitempty"`
 }
 
 func (d *DB) attachUserProfile(u *User) {
@@ -243,6 +245,7 @@ func (d *DB) attachUserProfile(u *User) {
 	u.LarkID = p.LarkID
 	u.LarkOpenID = p.LarkOpenID
 	u.LarkSyncTime = p.LarkSyncTime
+	u.LarkEmailVerified = p.LarkEmailVerified
 }
 
 // UpdateUserProfile 个人资料保存；飞书同步字段沿用库中原值。
@@ -253,6 +256,7 @@ func (d *DB) UpdateUserProfile(id, displayName string, p UserProfile) error {
 	}
 	old := d.loadUserProfile(id)
 	p.LarkEmail, p.LarkID, p.LarkOpenID, p.LarkSyncTime = old.LarkEmail, old.LarkID, old.LarkOpenID, old.LarkSyncTime
+	p.LarkEmailVerified = old.LarkEmailVerified
 	b, err := json.Marshal(p)
 	if err != nil {
 		return err

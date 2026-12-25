@@ -10,6 +10,7 @@ export type TicketRef = {
   status?: string
 }
 export type Target = {
+  outside_plan?: boolean
   statement_done?: number
   statement_total?: number
   registered_id?: string
@@ -50,6 +51,8 @@ export function completenessOptions(counts: Partial<Record<Completeness, number>
 }
 
 export type Release = {
+  release_scopes?: import('./DdlScope').ScopeSummary[]
+  release_plan?: { done: number; total: number; envs: number; statement_done: number; statement_total: number; added?: number }
   statement_done?: number
   statement_total?: number
   change?: {match_rule?:string;match_reason?:string;covered?:Record<string,number[]>;counts?:Record<string,number>;remaining?:string;id:string; name:string; revision:number; previous?:string; targets?:string[]; prods?:string[]; dispositions?:Record<string,string>}
@@ -151,10 +154,20 @@ export function coverage(row: Release) {
   if (row.conclusion === '历史已执行') return '历史记录'
   const n = new Set(row.databases?.map((d) => d.env).filter(Boolean)).size
   return row.prod_scope
-    ? row.prod_done + '/' + row.prod_scope + (n ? ' · ' + n + ' 个环境' : '')
+    ? row.prod_done + '/' + row.prod_scope + (row.release_plan ? ' 库' : '') + (n ? ' · ' + n + ' 个环境' : '')
     : row.prod_tickets?.length || row.review || row.kind === 'other'
       ? '范围待确认'
       : '无匹配生产库'
+}
+
+export function statementProgress(row: Release) {
+  const progress = row.release_plan || row
+  return progress.statement_total ? (progress.statement_done || 0) + '/' + progress.statement_total : ''
+}
+
+export function planCoverage(row: Release) {
+  const plan = row.release_plan
+  return plan ? '计划 ' + plan.done + '/' + plan.total + ' 库 · ' + plan.envs + ' 个环境' : ''
 }
 
 // 仅概括首条语句，无法识别的方言保留原文；不用于判断 SQL 是否等价。

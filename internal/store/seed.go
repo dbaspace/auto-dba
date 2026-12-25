@@ -201,6 +201,9 @@ func (d *DB) seedRBAC(now string) error {
 	if err := d.ensureRedisTicketMenu(now); err != nil {
 		return err
 	}
+	if err := d.ensureClientApplyMenu(now); err != nil {
+		return err
+	}
 	if err := d.ensureResourceApplyMenu(now); err != nil {
 		return err
 	}
@@ -351,7 +354,7 @@ func (d *DB) seedRBAC(now string) error {
 	}
 	var allIDs, opIDs []string
 	denyOp := map[string]bool{"/config/menus": true, "/config/roles": true, "/config/users": true, "/config/args": true, "/config/login-logs": true, "/config/query-audits": true, "/config/ldap": true}
-	denyOpID := map[string]bool{"m-rbac": true}
+	denyOpID := map[string]bool{"m-rbac": true, "m-tickets-client-access-apply": true}
 	for _, m := range menus {
 		allIDs = append(allIDs, m.ID)
 		if !denyOp[m.Path] && !denyOpID[m.ID] {
@@ -405,6 +408,8 @@ func defaultMenuIcon(id, path string) string {
 		return "appstore"
 	case "m-tickets-cloud-apply":
 		return "cloud"
+	case "m-tickets-client-access-apply":
+		return "key"
 	case "m-tickets-dcl":
 		return "key"
 	case "m-tickets-createdb":
@@ -823,6 +828,17 @@ func (d *DB) ensureResourceApplyMenu(now string) error {
 		return err
 	}
 	return d.GrantMenuToAllRoles(m.ID)
+}
+
+const URNClientApply = "um.sidebar.ops-client-access-apply"
+
+func (d *DB) ensureClientApplyMenu(now string) error {
+	m := &Menu{ID: "m-tickets-client-access-apply", ParentID: "m-tickets", Title: "客户端访问申请", Path: "/ops/client-access-apply",
+		URN: URNClientApply, PermissionDesc: "申请本人客户端访问", Icon: "key", SortOrder: 20, Enabled: true, CreatedAt: now, UpdatedAt: now}
+	if err := d.EnsureMenu(m); err != nil {
+		return err
+	}
+	return d.grantMenuToRoleCode(m.ID, "admin")
 }
 
 func (d *DB) ensureCloudApplyMenu(now string) error {

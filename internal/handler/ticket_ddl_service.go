@@ -78,7 +78,7 @@ func (h *TicketHandler) lookupDDLService(c *gin.Context, req ticketSubmitReq, vi
 		return ddlServiceLookup{}
 	}
 	preview := gin.H{}
-	items, err := h.reviewPublication(c, it, nil, "", preview, &view)
+	items, err := h.reviewPublication(c, it, nil, "", preview, &view, nil)
 	if err != nil {
 		return ddlServiceLookup{Message: "无法核对测试工单，请确认生产库和租户权限后重试"}
 	}

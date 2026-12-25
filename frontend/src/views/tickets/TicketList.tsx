@@ -1,5 +1,8 @@
 import React, { useEffect, useRef, useState } from 'react'
-import { useNavigate, useSearchParams } from 'react-router-dom'
+import { useLocation, useNavigate, useSearchParams } from 'react-router-dom'
+import { useAppSelector } from '../../store'
+import { useTicketRefresh } from './useTicketRefresh'
+import { formatTicketTime } from './ticketTime'
 import { Button, Input, Pagination, Progress, Select, Space, Tag } from 'antd'
 import ResponsiveTable from '../../components/ResponsiveTable'
 import api from '../../api/request'
@@ -11,6 +14,7 @@ const TYPES = [
   { value: 'dml', label: '数据库操作' },
   { value: 'dql', label: '数据导出' },
   { value: 'dcl', label: '账号权限' },
+  { value: 'client_access_apply', label: '客户端访问申请' },
   { value: 'resource_apply', label: '平台资源申请' },
   { value: 'kafka', label: 'Kafka' },
   { value: 'cdc_sync', label: 'CDC' },
@@ -30,7 +34,7 @@ const STATUSES = [
   { value: 'running', label: '执行中' },
   { value: 'rejected', label: '已驳回' },
   { value: 'canceled', label: '已撤销' },
-  { value: 'executed', label: '已执行/已下载' },
+  { value: 'executed', label: '已执行/已下载/已开通' },
   { value: 'failed', label: '执行失败' },
   { value: 'stopped', label: '已终止' },
 ]
@@ -53,6 +57,7 @@ function typeText(t: string) {
       redis: 'Redis',
       sr_cluster: 'StarRocks 集群变更',
       db_deploy: '数据库集群部署',
+      client_access_apply: '客户端访问申请',
       resource_apply: '平台资源申请',
       dns_change: 'DNS 变更',
       cloud_pg: '云 PostgreSQL 变更',
@@ -66,6 +71,7 @@ function typeText(t: string) {
   )
 }
 function statusText(s: string, issueType?: string) {
+  if (s === 'executed' && issueType === 'client_access_apply') return '已开通'
   if (s === 'executed' && issueType === 'dql') return '已下载'
   return (
     {
@@ -91,6 +97,8 @@ function statusColor(s: string) {
 
 export default function TicketList() {
   const navigate = useNavigate()
+  const location = useLocation()
+  const tabActive = useAppSelector((s) => s.tabs.activeKey === location.pathname + location.search)
   const [searchParams] = useSearchParams()
   const [filters, setFilters] = useState({
     type: String(searchParams.get('type') || ''),
@@ -131,15 +139,14 @@ export default function TicketList() {
     load(next)
   }
 
-  useEffect(() => {
-    void load()
-    return () => { requestId.current++ }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [])
+  useTicketRefresh(tabActive, (firstPage) => {
+    void load(filters, firstPage ? 1 : page, pageSize)
+  })
+  useEffect(() => () => { requestId.current++ }, [tabActive])
 
   const hasRunning = rows.some((r) => r.status === 'running')
   useEffect(() => {
-    if (!hasRunning || loading) return
+    if (!tabActive || !hasRunning || loading) return
     let active = true
     const timer = window.setInterval(() => {
       const id = requestId.current
@@ -158,7 +165,7 @@ export default function TicketList() {
       active = false
       window.clearInterval(timer)
     }
-  }, [hasRunning, loading, filters, serverPaged, page, pageSize])
+  }, [tabActive, hasRunning, loading, filters, serverPaged, page, pageSize])
 
   return (
     <div className="ops-page" style={{ overflow: 'auto' }}>
@@ -277,7 +284,11 @@ export default function TicketList() {
           },
           { title: '提交人', dataIndex: 'submitter_name', width: 120 },
           { title: '审批人', dataIndex: 'assigned_to', width: 120 },
-          { title: '创建时间', dataIndex: 'created_at', width: 200 },
+          {
+            title: '创建时间', dataIndex: 'created_at', width: 260,
+            onCell: () => ({ style: { whiteSpace: 'nowrap' } }),
+            render: (v: string) => formatTicketTime(v),
+          },
           {
             title: '操作',
             width: 90,

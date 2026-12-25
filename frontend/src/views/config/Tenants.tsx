@@ -20,7 +20,7 @@ import {
 import type { InputRef } from 'antd/es/input'
 import api, { abortAuthReissue, beginAuthReissue, finishAuthReissue, getAuthEpoch } from '../../api/request'
 import Auth from '../../components/Auth'
-import { ApproverTemplateFields, toTemplateOptions, type ApproverTemplateOption } from './ApproverTemplateBinds'
+import { ApproverTemplateFields, tenantBindingPayload, tenantTemplateOptions, type ApproverTemplateOption } from './ApproverTemplateBinds'
 import { Perm, usePermission } from '../../hooks/usePermission'
 import { useAppDispatch, useAppSelector } from '../../store'
 import { setUser } from '../../store/authSlice'
@@ -66,6 +66,17 @@ type Tenant = {
   ddl_require_service?: number
 }
 
+function tenantEditFields(t: Tenant) {
+  return {
+    name: t.name,
+    status: t.status,
+    plan: t.plan || 'standard',
+    description: t.description,
+    admin_user_ids: t.admin_user_ids || [],
+    ddl_require_service: t.ddl_require_service ? 1 : 0,
+  }
+}
+
 function isSystemTenant(t: Tenant) {
   const code = String(t.code || '').toLowerCase()
   return t.id === 'tenant-default' || code === 'default' || code === 'dba'
@@ -108,6 +119,9 @@ function TenantPanel() {
   const [editOpen, setEditOpen] = useState(false)
   const [tenantTemplateId, setTenantTemplateId] = useState('')
   const [tenantTemplateByType, setTenantTemplateByType] = useState<Record<string, string>>({})
+  const templateRequest = useRef(0)
+  const [canConfigureClient, setCanConfigureClient] = useState(false)
+  const [savingEdit, setSavingEdit] = useState(false)
   const [tenantTemplates, setTenantTemplates] = useState<ApproverTemplateOption[]>([])
   const [memberOpen, setMemberOpen] = useState(false)
   const [grantOpen, setGrantOpen] = useState(false)
@@ -289,39 +303,66 @@ function TenantPanel() {
   }
 
   async function openEdit(t: Tenant) {
+    const request = ++templateRequest.current
+    setCanConfigureClient(false)
+    setTenantTemplates([])
     setCurrent(t)
     void ensureUsersAndRoles()
-    editForm.setFieldsValue({
-      name: t.name,
-      status: t.status,
-      plan: t.plan || 'standard',
-      description: t.description,
-      admin_user_ids: t.admin_user_ids || [],
-      ddl_require_service: t.ddl_require_service ? 1 : 0,
-    })
+    editForm.setFieldsValue(tenantEditFields(t))
     setTenantTemplateId(t.approver_template_id || '')
     setTenantTemplateByType(t.approver_template_by_type || {})
     setEditOpen(true)
     try {
-      const { data } = await api.get('/approver-templates', { params: { tenant_id: t.id }, silent: true })
-      setTenantTemplates(toTemplateOptions(data?.data))
+      const { data } = await api.get('/approver-templates', { params: { tenant_id: t.id, include_global: 1 }, silent: true })
+      if (request !== templateRequest.current) return
+      const allowed = data?.can_configure_client_apply === true
+      setCanConfigureClient(allowed)
+      setTenantTemplates(tenantTemplateOptions(data?.data, t.id, allowed))
     } catch {
-      setTenantTemplates([])
+      if (request === templateRequest.current) setTenantTemplates([])
     }
   }
 
-  async function onEdit() {
-    if (!current) return
-    const v = await editForm.validateFields()
-    await api.put(`/tenants/${current.id}`, v)
-    await api.put(`/tenants/${current.id}/approver-template`, {
-      template_id: tenantTemplateId,
-      by_type: tenantTemplateByType,
-      write_by_type: true,
-    })
-    message.success('已更新')
+  function closeEdit() {
+    if (savingEdit) return
+    templateRequest.current++
     setEditOpen(false)
-    load()
+  }
+
+  async function onEdit() {
+    if (!current || savingEdit) return
+    const request = templateRequest.current
+    const epoch = getAuthEpoch()
+    const v = await editForm.validateFields()
+    if (request !== templateRequest.current || epoch !== getAuthEpoch()) return
+    // 只改模版时不要回写旧资料，尤其不能恢复已被撤销的管理员角色。
+    const original = tenantEditFields(current)
+    const profileChanged = Object.entries(original).some(([key, value]) => JSON.stringify(v[key]) !== JSON.stringify(value))
+    if (JSON.stringify(v.admin_user_ids || []) === JSON.stringify(original.admin_user_ids)) delete v.admin_user_ids
+    const previous = current.approver_template_by_type || {}
+    const bindingChanged = tenantTemplateId !== (current.approver_template_id || '') ||
+      [...Object.keys(previous), ...Object.keys(tenantTemplateByType)].some(key => previous[key] !== tenantTemplateByType[key])
+    const binding = tenantBindingPayload(tenantTemplateId, tenantTemplateByType, current.approver_template_by_type, canConfigureClient)
+    setSavingEdit(true)
+    try {
+      if (profileChanged) await api.put(`/tenants/${current.id}`, v)
+      if (request !== templateRequest.current || epoch !== getAuthEpoch()) return
+      if (bindingChanged) {
+        try {
+          await api.put(`/tenants/${current.id}/approver-template`, binding, { silent: true })
+        } catch (e: any) {
+          message.error(`${profileChanged ? '租户资料已保存，' : ''}审核人模版未保存。${e.response?.data?.message || '请刷新后重试。'}`)
+          if (request === templateRequest.current && [403, 409].includes(e.response?.status)) setEditOpen(false)
+          void load()
+          return
+        }
+      }
+      message.success('已更新')
+      if (request === templateRequest.current) setEditOpen(false)
+      void load()
+    } finally {
+      setSavingEdit(false)
+    }
   }
 
   async function loadGrantResources(tenantId: string, type: string, background = false) {
@@ -872,7 +913,7 @@ function TenantPanel() {
         />
       </Modal>
 
-      <Modal title={`编辑 · ${current?.name || ''}`} open={editOpen} onOk={onEdit} onCancel={() => setEditOpen(false)} destroyOnClose>
+      <Modal title={`编辑 · ${current?.name || ''}`} open={editOpen} confirmLoading={savingEdit} onOk={onEdit} onCancel={closeEdit} destroyOnClose>
         <Form form={editForm} layout="vertical">
           <Form.Item name="name" label="名称" rules={[{ required: true }]}>
             <Input />
@@ -916,6 +957,7 @@ function TenantPanel() {
           <Form.Item label="审核人模版">
             <ApproverTemplateFields
               templates={tenantTemplates}
+              excludeTypes={canConfigureClient ? [] : ['client_access_apply']}
               legacyId={tenantTemplateId}
               byType={tenantTemplateByType}
               onChange={({ legacyId, byType }) => {
@@ -923,7 +965,7 @@ function TenantPanel() {
                 setTenantTemplateByType(byType)
               }}
               resourceTenantId={current?.id}
-              hint="未单独绑某一类模版的库，这一类工单仍先由该库审核人审，再走实例或租户上这一类或未分类模版。云资产申请只看这里的绑定，不走库审批。"
+              hint="未单独绑某一类模版的库，这一类工单仍先由该库审核人审，再走实例或租户上这一类或未分类模版。云资产申请只看租户绑定。客户端访问申请优先使用本租户绑定的模版，未绑定时使用全局模版。变更仅影响新申请。"
             />
           </Form.Item>
         </Form>

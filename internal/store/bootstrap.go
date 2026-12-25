@@ -232,6 +232,9 @@ func (d *DB) seedFast() error {
 			if err := d.ensureResourceApplyMenu(now); err != nil {
 				return err
 			}
+			if err := d.ensureClientApplyMenu(now); err != nil {
+				return err
+			}
 			if err := d.ensureCloudApplyMenu(now); err != nil {
 				return err
 			}

@@ -5,6 +5,8 @@ export interface FlowStage {
 
 export interface FlowHit {
   template_id?: string
+  template_scope?: string
+  resource_tenant_id?: string
   template_name?: string
   stages?: FlowStage[]
   data?: { name?: string }[]
@@ -48,6 +50,18 @@ export function mergeApproverHits(hits: FlowHit[]): MergedFlow {
     return { active: false, mismatch: '', templateId: '', templateName: '', stages: [], message: '', flatNames }
   }
   const unique = [...new Set(bound)]
+  const tenants = new Set(hits.map((hit) => String(hit.resource_tenant_id || '').trim()))
+  if (hits.length > 1 && hits.some((hit) => hit.template_scope === 'global') && (tenants.size !== 1 || tenants.has(''))) {
+    return {
+      active: true,
+      mismatch: '共用全局模版的目标必须属于同一租户，请按租户分开提交',
+      templateId: '',
+      templateName: '',
+      stages: [],
+      message: '',
+      flatNames: [],
+    }
+  }
   if (unique.length > 1 || bound.length !== hits.length) {
     return {
       active: true,
@@ -76,16 +90,20 @@ export function mergeApproverHits(hits: FlowHit[]): MergedFlow {
   }
 }
 
-export const APPROVER_TEMPLATE_TYPES = [
+export const RESOURCE_APPROVER_TEMPLATE_TYPES = [
   { value: 'dql', label: '数据导出' },
   { value: 'ddl', label: 'DDL' },
   { value: 'dml', label: 'DML' },
   { value: 'flashback', label: '闪回' },
-  { value: 'cloud_apply', label: '云资产申请' },
 ]
 
-/** 库和实例绑不上云资产申请，创建时还没有目标库。 */
-export const RESOURCE_APPROVER_TEMPLATE_TYPES = APPROVER_TEMPLATE_TYPES.filter((item) => item.value !== 'cloud_apply')
+const TENANT_APPLICATION_TYPES = [
+  { value: 'cloud_apply', label: '云资产申请' },
+  { value: 'client_access_apply', label: '客户端访问申请' },
+]
+
+export const TENANT_ONLY_TEMPLATE_TYPES = TENANT_APPLICATION_TYPES.map((item) => item.value)
+export const APPROVER_TEMPLATE_TYPES = [...RESOURCE_APPROVER_TEMPLATE_TYPES, ...TENANT_APPLICATION_TYPES]
 
 export function approverTemplateTypeLabel(issueType?: string) {
   const found = APPROVER_TEMPLATE_TYPES.find((item) => item.value === String(issueType || ''))

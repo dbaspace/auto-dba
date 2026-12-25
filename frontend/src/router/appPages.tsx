@@ -31,6 +31,7 @@ import {
   CloudAccounts,
   CloudPolicies,
   CloudPostgres,
+  ClientAccessApply,
   CloudResourceApply,
   ClusterDeployEngine,
   ClusterDeployHub,
@@ -180,6 +181,7 @@ export function TabPagePanel({ pathname, search }: { pathname: string; search?: 
       <Route path="/ops/dcl" element={<DclGrants />} />
       <Route path="/ops/resource-apply" element={<ResourceApply />} />
       <Route path="/ops/cloud-apply" element={<CloudResourceApply />} />
+      <Route path="/ops/client-access-apply" element={<ClientAccessApply />} />
       <Route path="/ops/kafka" element={<KafkaOrder />} />
       <Route path="/ops/redis" element={<RedisOrder />} />
       <Route path="/ops/slots" element={<SlotList />} />

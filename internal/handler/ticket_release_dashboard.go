@@ -126,6 +126,16 @@ func (b *boardIndex) targetsFor(s releaseSide) []releaseTarget {
 	return b.targetBuckets[[2]string{s.issue.TenantID, s.engine}]
 }
 func (b *boardIndex) scope(t releaseSide, prods []releaseSide) ([]prodDB, string) {
+	targets, problem := b.scopeTargets(t, prods)
+	var out []prodDB
+	for _, db := range targets {
+		out = append(out, prodDB{InstanceID: db.Instance, InstName: db.Name, DBName: db.DB})
+	}
+	return out, problem
+}
+
+// Preserve registration and environment identity for submission previews.
+func (b *boardIndex) scopeTargets(t releaseSide, prods []releaseSide) ([]releaseTarget, string) {
 	selected := map[string]bool{}
 	mapping := b.mappings[mapKey(t)]
 	if ids, ok := b.logical[mapKey(t)]; ok && len(mapping) == 0 {
@@ -140,7 +150,7 @@ func (b *boardIndex) scope(t releaseSide, prods []releaseSide) ([]prodDB, string
 	if prefix, shard := boardPrefix(t); len(selected) == 0 && shard && prefix == "" {
 		return nil, "分库规则不完整，请核对分库前缀"
 	}
-	var out []prodDB
+	var out []releaseTarget
 	seen := map[string]string{}
 	found := 0
 	for _, db := range b.targetsFor(t) {
@@ -172,7 +182,7 @@ func (b *boardIndex) scope(t releaseSide, prods []releaseSide) ([]prodDB, string
 			continue
 		}
 		seen[key] = db.DB
-		out = append(out, prodDB{InstanceID: db.Instance, InstName: db.Name, DBName: db.DB})
+		out = append(out, db)
 	}
 	if found != len(selected) {
 		return out, "生产库映射已失效，请重新选择目标"

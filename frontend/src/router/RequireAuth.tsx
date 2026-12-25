@@ -34,7 +34,7 @@ export default function RequireAuth({ children }: { children: React.ReactNode })
     return <Navigate to={firstAllowed(allowedPaths())} replace />
   }
   const allowed = allowedPaths()
-  if (allowed.length && !pathAllowed(path, allowed)) {
+  if ((allowed.length || path === '/ops/client-access-apply') && !pathAllowed(path, allowed)) {
     return <Navigate to="/403" replace />
   }
   return <>{children}</>

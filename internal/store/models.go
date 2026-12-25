@@ -29,6 +29,7 @@ type User struct {
 	LarkOpenID            string `json:"lark_open_id,omitempty"`
 	LarkEmail             string `json:"lark_email,omitempty"`
 	LarkSyncTime          string `json:"lark_sync_time,omitempty"`
+	LarkEmailVerified     bool   `json:"-"`
 	// HasLoggedIn 仅 ListUsers 填充：tbl_user_sessions 中出现过
 	HasLoggedIn bool `json:"has_logged_in"`
 }

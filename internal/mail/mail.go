@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net"
 	"net/smtp"
+	"net/textproto"
 	"net/url"
 	"strings"
 	"sync"
@@ -33,7 +34,11 @@ type Config struct {
 	UseTLS   bool
 	AuthWay  string
 	Rate     int
+	// Sensitive 仅用于私密通知，必须协商 TLS 并以 DATA 的答复判断是否受理。
+	Sensitive bool
 }
+
+var ErrAcceptanceUnknown = errors.New("SMTP 受理结果未知")
 
 func (c Config) addr() string {
 	port := c.Port
@@ -133,14 +138,16 @@ func SendHTMLAttachment(cfg Config, to, subject, note, filename, htmlBody string
 }
 
 func deliverRaw(cfg Config, host, from, to string, raw []byte) error {
-	waitRate(cfg.Rate)
+	if !cfg.Sensitive {
+		waitRate(cfg.Rate)
+	}
 	addr := cfg.addr()
 	auth := smtpAuth(cfg, host)
 	var err error
 	if cfg.UseTLS && (cfg.Port == 465 || cfg.Port == 0) {
-		err = sendSMTPS(addr, host, auth, from, []string{to}, raw)
+		err = sendSMTPS(addr, host, auth, from, []string{to}, raw, cfg.Sensitive)
 	} else {
-		err = sendSMTP(addr, host, auth, from, []string{to}, raw)
+		err = sendSMTP(addr, host, auth, from, []string{to}, raw, cfg.Sensitive)
 	}
 	return wrapSMTPTimeout(err)
 }
@@ -168,7 +175,7 @@ func wrapSMTPTimeout(err error) error {
 	return err
 }
 
-func sendSMTP(addr, host string, auth smtp.Auth, from string, to []string, msg []byte) error {
+func sendSMTP(addr, host string, auth smtp.Auth, from string, to []string, msg []byte, sensitive bool) error {
 	dialer := &net.Dialer{Timeout: smtpDialTimeout}
 	conn, err := dialer.Dial("tcp", addr)
 	if err != nil {
@@ -184,16 +191,25 @@ func sendSMTP(addr, host string, auth smtp.Auth, from string, to []string, msg [
 		return err
 	}
 	defer client.Close()
+	if err := negotiateTLS(client, host, sensitive); err != nil {
+		return err
+	}
+	return deliverSMTP(client, auth, from, to, msg, sensitive)
+}
+
+func negotiateTLS(client *smtp.Client, host string, required bool) error {
 	if ok, _ := client.Extension("STARTTLS"); ok {
 		tlsCfg := &tls.Config{ServerName: host, MinVersion: tls.VersionTLS12}
 		if err := client.StartTLS(tlsCfg); err != nil {
 			return fmt.Errorf("SMTP STARTTLS 失败: %w", err)
 		}
+	} else if required {
+		return errors.New("SMTP 未提供 STARTTLS")
 	}
-	return deliverSMTP(client, auth, from, to, msg)
+	return nil
 }
 
-func sendSMTPS(addr, host string, auth smtp.Auth, from string, to []string, msg []byte) error {
+func sendSMTPS(addr, host string, auth smtp.Auth, from string, to []string, msg []byte, sensitive bool) error {
 	tlsCfg := &tls.Config{ServerName: host, MinVersion: tls.VersionTLS12}
 	dialer := &net.Dialer{Timeout: smtpDialTimeout}
 	conn, err := tls.DialWithDialer(dialer, "tcp", addr, tlsCfg)
@@ -210,10 +226,10 @@ func sendSMTPS(addr, host string, auth smtp.Auth, from string, to []string, msg 
 		return err
 	}
 	defer client.Close()
-	return deliverSMTP(client, auth, from, to, msg)
+	return deliverSMTP(client, auth, from, to, msg, sensitive)
 }
 
-func deliverSMTP(client *smtp.Client, auth smtp.Auth, from string, to []string, msg []byte) error {
+func deliverSMTP(client *smtp.Client, auth smtp.Auth, from string, to []string, msg []byte, sensitive bool) error {
 	if auth != nil {
 		if err := client.Auth(auth); err != nil {
 			return fmt.Errorf("SMTP 认证失败: %w", err)
@@ -232,11 +248,20 @@ func deliverSMTP(client *smtp.Client, auth smtp.Auth, from string, to []string, 
 		return err
 	}
 	if _, err := w.Write(msg); err != nil {
-		_ = w.Close()
+		if !sensitive {
+			_ = w.Close()
+		}
 		return err
 	}
 	if err := w.Close(); err != nil {
+		var reply *textproto.Error
+		if sensitive && !errors.As(err, &reply) {
+			return ErrAcceptanceUnknown
+		}
 		return err
+	}
+	if sensitive {
+		return nil
 	}
 	return client.Quit()
 }

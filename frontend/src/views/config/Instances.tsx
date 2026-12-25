@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react'
+import React, { useEffect, useMemo, useRef, useState } from 'react'
 import { Button, Checkbox, Input, InputNumber, Modal, Pagination, Radio, Select, Tag, Tooltip, message } from 'antd'
 import { clickHouseCredentials, clickHouseTarget, initialProtocol, isProtocolTag, protocols, protocolTags } from './clickHouseCredentials'
 import ResponsiveTable from '../../components/ResponsiveTable'
@@ -15,6 +15,7 @@ import {
   type InstanceTypeOption,
 } from '../../utils/instanceTypes'
 import { ApproverTemplateFields, toTemplateOptions, type ApproverTemplateOption } from './ApproverTemplateBinds'
+import { TENANT_ONLY_TEMPLATE_TYPES } from '../../utils/approvalFlow'
 import './Instances.css'
 
 type TypeOption = InstanceTypeOption
@@ -201,6 +202,7 @@ export default function Instances() {
   const [visible, setVisible] = useState(false)
   const [testing, setTesting] = useState(false)
   const [form, setForm] = useState<InstanceRow>({})
+  const templateRequest = useRef(0)
   const [templateOptions, setTemplateOptions] = useState<ApproverTemplateOption[]>([])
   const [templateResourceTenantId, setTemplateResourceTenantId] = useState('')
   const [cloudAccounts, setCloudAccounts] = useState<any[]>([])
@@ -499,17 +501,16 @@ export default function Instances() {
   }
 
   async function loadTemplates(tenantId?: string) {
+    const request = ++templateRequest.current
+    setTemplateOptions([])
     const tid = String(tenantId || currentTenantId || '').trim()
     setTemplateResourceTenantId(tid)
-    if (!tid) {
-      setTemplateOptions([])
-      return
-    }
+    if (!tid) return
     try {
-      const { data } = await api.get('/approver-templates', { params: { tenant_id: tid }, silent: true })
-      setTemplateOptions(toTemplateOptions(data?.data))
+      const { data } = await api.get('/approver-templates', { params: { tenant_id: tid, include_global: 1 }, silent: true })
+      if (request === templateRequest.current) setTemplateOptions(toTemplateOptions(data?.data))
     } catch {
-      setTemplateOptions([])
+      if (request === templateRequest.current) setTemplateOptions([])
     }
   }
 
@@ -1451,7 +1452,7 @@ export default function Instances() {
                 byType={form.approver_template_by_type}
                 onChange={({ legacyId, byType }) => setForm((f) => ({ ...f, approver_template_id: legacyId, approver_template_by_type: byType }))}
                 resourceTenantId={templateResourceTenantId}
-                excludeTypes={['cloud_apply']}
+                excludeTypes={TENANT_ONLY_TEMPLATE_TYPES}
                 hint="未单独绑某一类模版的库，这一类工单仍先由该库审核人审，再走实例或租户上这一类或未分类模版。"
               />
             </div>

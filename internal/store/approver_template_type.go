@@ -1,15 +1,30 @@
 package store
 
 import (
+	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"strings"
 	"time"
 )
 
-// ApproverTemplateIssueTypes 审核人模版可以指定的工单类型。空类型表示原来的四种都适用，不含云资产申请。
+const IssueTypeClientAccessApply = "client_access_apply"
+
+// 空类型只覆盖原有四类库工单，不覆盖显式绑定到租户的申请。
 func ApproverTemplateIssueTypes() []string {
-	return []string{IssueTypeDQL, IssueTypeDDL, IssueTypeDML, IssueTypeFlashback, IssueTypeCloudApply}
+	return []string{IssueTypeDQL, IssueTypeDDL, IssueTypeDML, IssueTypeFlashback, IssueTypeCloudApply, IssueTypeClientAccessApply}
+}
+
+func tenantApplicationLabel(kind string) string {
+	switch kind {
+	case IssueTypeCloudApply:
+		return "云资产申请"
+	case IssueTypeClientAccessApply:
+		return "客户端访问申请"
+	default:
+		return ""
+	}
 }
 
 // NormalizeApproverIssueType 空字符串表示未分类。非法类型返回错误。
@@ -23,15 +38,15 @@ func NormalizeApproverIssueType(raw string) (string, error) {
 			return s, nil
 		}
 	}
-	return "", errors.New("适用工单只能是数据导出、DDL、DML、闪回或云资产申请")
+	return "", errors.New("适用工单只能是数据导出、DDL、DML、闪回、云资产申请或客户端访问申请")
 }
 
-// TemplateAppliesTo 未分类模版适用于数据导出、DDL、DML、闪回。云资产申请必须类型完全一致。
+// TemplateAppliesTo 未分类模版适用于数据导出、DDL、DML、闪回。租户申请必须类型完全一致。
 func TemplateAppliesTo(templateType, ticketType string) bool {
 	templateType = strings.ToLower(strings.TrimSpace(templateType))
 	ticketType = strings.ToLower(strings.TrimSpace(ticketType))
-	if ticketType == IssueTypeCloudApply {
-		return templateType == IssueTypeCloudApply
+	if tenantApplicationLabel(ticketType) != "" {
+		return templateType == ticketType
 	}
 	if !IssueTypeUsesApproverTemplate(ticketType) {
 		return false
@@ -76,7 +91,7 @@ func EncodeApproverTemplateByType(m map[string]string) string {
 }
 
 // ResolveApproverTemplate 按库、实例、租户解析当前工单类型的模版。
-// 某一级写了该类型的绑定但模版类型不符时，不再使用这一级的未分类模版，改为继续向上找。
+// 显式类型绑定会停止查找，只有该层没有类型绑定时才尝试未分类模版。
 func (d *DB) ResolveApproverTemplate(instanceID, dbName, issueType string) (*ApproverTemplate, *Database, string, error) {
 	issueType = strings.ToLower(strings.TrimSpace(issueType))
 	if d == nil || !IssueTypeUsesApproverTemplate(issueType) {
@@ -107,7 +122,7 @@ func (d *DB) ResolveApproverTemplate(instanceID, dbName, issueType string) (*App
 			return tpl, db, tid, err
 		}
 	}
-	if inst != nil {
+	if inst != nil && strings.TrimSpace(inst.TenantID) == tid {
 		tpl, stop, err := d.templateFromBinding(issueType, tid, inst.ApproverTemplateID, inst.ApproverTemplateByType)
 		if err != nil || tpl != nil || stop {
 			return tpl, db, tid, err
@@ -151,7 +166,12 @@ func (d *DB) usableApproverTemplate(id, resourceTid, issueType string) (*Approve
 	if err != nil || tpl == nil {
 		return nil, err
 	}
-	if strings.TrimSpace(resourceTid) != "" && strings.TrimSpace(tpl.TenantID) != strings.TrimSpace(resourceTid) {
+	resourceTid = strings.TrimSpace(resourceTid)
+	if tpl.IsGlobal() {
+		if resourceTid == "" {
+			return nil, errors.New("无法确认全局模版对应的资源租户")
+		}
+	} else if tpl.Scope != ApproverScopeTenant || (resourceTid != "" && strings.TrimSpace(tpl.TenantID) != resourceTid) {
 		return nil, nil
 	}
 	if !TemplateAppliesTo(tpl.IssueType, issueType) {
@@ -290,19 +310,24 @@ func previewLoginBlocked(disabled, failed int, lockedAt, cooldown string, now ti
 
 // TenantCloudApplyTemplate 只认当前租户上显式绑定的云资产申请模版。未分类模版不算。
 func (d *DB) TenantCloudApplyTemplate(tenantID string) (*ApproverTemplate, error) {
+	return d.TenantApplicationTemplate(tenantID, IssueTypeCloudApply)
+}
+
+// TenantApplicationTemplate 只读取申请租户对该类型的显式绑定，不走库、实例或未分类模版。
+func (d *DB) TenantApplicationTemplate(tenantID, kind string) (*ApproverTemplate, error) {
 	tenantID = strings.TrimSpace(tenantID)
-	if d == nil || tenantID == "" {
+	if d == nil || tenantID == "" || tenantApplicationLabel(kind) == "" {
 		return nil, nil
 	}
 	tenant, err := d.GetTenant(tenantID)
 	if err != nil || tenant == nil {
 		return nil, err
 	}
-	id := strings.TrimSpace(tenant.ApproverTemplateByType[IssueTypeCloudApply])
+	id := strings.TrimSpace(tenant.ApproverTemplateByType[kind])
 	if id == "" {
 		return nil, nil
 	}
-	return d.usableApproverTemplate(id, tenantID, IssueTypeCloudApply)
+	return d.usableApproverTemplate(id, tenantID, kind)
 }
 
 // CloudApplyFlowFromTemplate 按模版自定义级别生成审批快照，不补库审批。
@@ -365,30 +390,20 @@ func CloudApplyFlowFromTemplate(tpl *ApproverTemplate, active, picks []string) (
 	}, nil
 }
 
-func (d *DB) clearApproverTemplateReferences(id string) error {
-	id = strings.TrimSpace(id)
-	if id == "" {
-		return nil
-	}
-	if _, err := d.Exec(`UPDATE tbl_databases SET approver_template_id='' WHERE approver_template_id=?`, id); err != nil {
-		return err
-	}
-	if _, err := d.Exec(`UPDATE tbl_instances SET approver_template_id='' WHERE approver_template_id=?`, id); err != nil {
-		return err
-	}
-	if _, err := d.Exec(`UPDATE tbl_tenants SET approver_template_id='' WHERE approver_template_id=?`, id); err != nil {
-		return err
-	}
+func clearApproverTemplateReferences(ctx context.Context, tx *sql.Tx, id string) error {
 	for _, table := range []string{"tbl_databases", "tbl_instances", "tbl_tenants"} {
-		if err := d.stripApproverTemplateFromByType(table, id); err != nil {
+		if _, err := tx.ExecContext(ctx, `UPDATE `+table+` SET approver_template_id='' WHERE approver_template_id=$1`, id); err != nil {
+			return err
+		}
+		if err := stripApproverTemplateFromByType(ctx, tx, table, id); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func (d *DB) stripApproverTemplateFromByType(table, id string) error {
-	rows, err := d.Query(`SELECT id, COALESCE(approver_template_by_type,'') FROM `+table+` WHERE COALESCE(approver_template_by_type,'') LIKE ?`, "%"+id+"%")
+func stripApproverTemplateFromByType(ctx context.Context, tx *sql.Tx, table, id string) error {
+	rows, err := tx.QueryContext(ctx, `SELECT id, COALESCE(approver_template_by_type,'') FROM `+table+` WHERE COALESCE(approver_template_by_type,'') LIKE $1 ORDER BY id FOR UPDATE`, "%"+id+"%")
 	if err != nil {
 		return err
 	}
@@ -410,6 +425,10 @@ func (d *DB) stripApproverTemplateFromByType(table, id string) error {
 		parsed := ParseApproverTemplateByType(item.raw)
 		changed := false
 		for key, value := range parsed {
+			// 客户端绑定只允许在所属租户核验权限后明确解除。其他类型不得顺带清理异常引用。
+			if table == "tbl_tenants" && key == IssueTypeClientAccessApply {
+				continue
+			}
 			if value == id {
 				delete(parsed, key)
 				changed = true
@@ -418,7 +437,7 @@ func (d *DB) stripApproverTemplateFromByType(table, id string) error {
 		if !changed {
 			continue
 		}
-		if _, err := d.Exec(`UPDATE `+table+` SET approver_template_by_type=?, updated_at=? WHERE id=?`, EncodeApproverTemplateByType(parsed), now, item.id); err != nil {
+		if _, err := tx.ExecContext(ctx, `UPDATE `+table+` SET approver_template_by_type=$1, updated_at=$2 WHERE id=$3`, EncodeApproverTemplateByType(parsed), now, item.id); err != nil {
 			return err
 		}
 	}

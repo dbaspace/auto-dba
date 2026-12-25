@@ -4,14 +4,15 @@ import type { ColumnsType } from 'antd/es/table'
 import ResponsiveTable from '../../components/ResponsiveTable'
 import api from '../../api/request'
 import { useAppSelector } from '../../store'
-import { APPROVER_TEMPLATE_TYPES, approverTemplateTypeLabel } from '../../utils/approvalFlow'
+import { TemplateScopeField, templatePolicy, type TemplateScope, type ScopedTemplate } from './ApproverTemplateScope'
+import { APPROVER_TEMPLATE_TYPES, TENANT_ONLY_TEMPLATE_TYPES, approverTemplateTypeLabel } from '../../utils/approvalFlow'
 
 interface Stage {
   title: string
   approvers: string[]
 }
 
-interface TemplateRow {
+interface TemplateRow extends ScopedTemplate {
   id: string
   name: string
   issue_type?: string
@@ -30,8 +31,15 @@ interface PlatformUser {
 const emptyStage = (): Stage => ({ title: '', approvers: [] })
 
 export default function ApproverTemplates() {
-  const user = useAppSelector((s) => s.auth.user) as { current_tenant?: { name?: string } } | null
-  const tenantName = String(user?.current_tenant?.name || '').trim()
+  const user = useAppSelector((s) => s.auth.user) as { id?: string; impersonating?: boolean; current_tenant?: { id?: string; name?: string } } | null
+  const tenant = user?.current_tenant
+  return <TenantTemplates key={JSON.stringify([user?.id, tenant?.id, user?.impersonating])} tenantName={String(tenant?.name || '').trim()} />
+}
+
+function TenantTemplates({ tenantName }: { tenantName: string }) {
+  const [canManageGlobal, setCanManageGlobal] = useState(false)
+  const [canConfigureClient, setCanConfigureClient] = useState(false)
+  const [scope, setScope] = useState<TemplateScope>('tenant')
   const [rows, setRows] = useState<TemplateRow[]>([])
   const [users, setUsers] = useState<PlatformUser[]>([])
   const [loading, setLoading] = useState(false)
@@ -44,11 +52,21 @@ export default function ApproverTemplates() {
   const [typeFilter, setTypeFilter] = useState('')
   const [stages, setStages] = useState<Stage[]>([])
 
+  const policy = templatePolicy(canManageGlobal, editing, canConfigureClient)
+  const clientApply = issueType === 'client_access_apply'
+  const tenantOnly = TENANT_ONLY_TEMPLATE_TYPES.includes(issueType)
   async function load() {
     setLoading(true)
     try {
-      const { data } = await api.get('/approver-templates')
+      const { data } = await api.get('/approver-templates', { params: { include_global: 1 } })
+      setCanManageGlobal(data.can_manage_global === true)
+      setCanConfigureClient(data.can_configure_client_apply === true)
       setRows(data.data || [])
+    } catch {
+      setCanManageGlobal(false)
+      setCanConfigureClient(false)
+      setRows([])
+      message.error('审核人模版加载失败')
     } finally {
       setLoading(false)
     }
@@ -61,6 +79,7 @@ export default function ApproverTemplates() {
 
   function beginCreate() {
     setEditing(null)
+    setScope('tenant')
     setName('')
     setDescription('')
     setIssueType('dql')
@@ -69,6 +88,9 @@ export default function ApproverTemplates() {
   }
 
   function beginEdit(row: TemplateRow) {
+    const next = templatePolicy(canManageGlobal, row, canConfigureClient)
+    if (next.readOnly) return
+    setScope(next.scope)
     setEditing(row)
     setName(row.name)
     setDescription(row.description || '')
@@ -78,6 +100,10 @@ export default function ApproverTemplates() {
   }
 
   async function save() {
+    if (scope === 'global' && !canManageGlobal) {
+      message.warning('仅平台管理员可维护全局模版')
+      return
+    }
     if (!name.trim()) {
       message.warning('请填写模版名称')
       return
@@ -86,15 +112,21 @@ export default function ApproverTemplates() {
       message.warning('请选择适用工单')
       return
     }
-    if (issueType === 'cloud_apply' && stages.length === 0) {
-      message.warning('云资产申请至少要有一级审核')
+    if (policy.readOnly || (clientApply && scope === 'tenant' && !canConfigureClient)) {
+      message.warning('无权配置本租户的客户端访问申请模版')
       return
     }
-    if (editing && (editing.issue_type || '') !== issueType) {
+    if (tenantOnly && stages.length === 0) {
+      message.warning(`${approverTemplateTypeLabel(issueType)}至少要有一级审核`)
+      return
+    }
+    if (editing && scope === 'tenant' && (editing.issue_type || '') !== issueType) {
       const confirmed = await new Promise<boolean>((resolve) => {
         Modal.confirm({
           title: '修改适用工单',
-          content: `设成「${approverTemplateTypeLabel(issueType)}」后，这个模版不再用于其它工单类型。已有绑定会被清掉，需要重新绑定。`,
+          content: editing.issue_type === 'client_access_apply' && editing.tenant_using
+            ? '变更后将解除本租户的客户端访问申请绑定，新申请改用全局模版。已提交工单仍按原流程审批。'
+            : `设成「${approverTemplateTypeLabel(issueType)}」后，这个模版不再用于其它工单类型。已有绑定会被清掉，需要重新绑定。`,
           okText: '继续保存',
           onOk: () => resolve(true),
           onCancel: () => resolve(false),
@@ -104,7 +136,10 @@ export default function ApproverTemplates() {
     }
     setSaving(true)
     try {
-      const body = { name: name.trim(), description: description.trim(), issue_type: issueType, stages }
+      const body = {
+        name: name.trim(), description: description.trim(), issue_type: issueType, stages,
+        ...(editing ? {} : { scope }),
+      }
       if (editing) await api.put(`/approver-templates/${editing.id}`, body)
       else await api.post('/approver-templates', body)
       message.success('已保存')
@@ -112,31 +147,56 @@ export default function ApproverTemplates() {
       await load()
     } catch (e: any) {
       message.error(e.response?.data?.message || '保存失败')
+      if ([403, 409].includes(e.response?.status)) {
+        setOpen(false)
+        await load()
+      }
     } finally {
       setSaving(false)
     }
   }
 
   function remove(row: TemplateRow) {
+    const { readOnly, locked } = templatePolicy(canManageGlobal, row, canConfigureClient)
+    if (readOnly || locked) return
     const tenantText = row.tenant_using ? '本租户正在使用这份模版。' : '本租户没有使用这份模版。'
     Modal.confirm({
       title: `删除模版「${row.name}」`,
-      content: `将解除 ${row.database_count || 0} 个库、${row.instance_count || 0} 个实例上的绑定。${tenantText}库和实例上的审核人名单还在，已提交工单仍按原流程审批。`,
+      content: row.scope === 'global' && row.issue_type === 'client_access_apply'
+        ? '删除后，未绑定租户模版的租户将暂停受理新的客户端访问申请。已提交工单仍按原流程审批。'
+        : row.issue_type === 'client_access_apply' && row.tenant_using
+        ? '删除后本租户的新申请将使用全局模版。若无全局模版，新申请将暂停受理。已提交工单仍按原流程审批。'
+        : row.scope === 'global'
+        ? '删除后各租户将无法再选用这份全局模版，已提交工单仍按原流程审批。'
+        : `将解除 ${row.database_count || 0} 个库、${row.instance_count || 0} 个实例上的绑定。${tenantText}库和实例上的审核人名单还在，已提交工单仍按原流程审批。`,
       okText: '删除',
       okButtonProps: { danger: true },
       onOk: async () => {
-        await api.delete(`/approver-templates/${row.id}`)
-        message.success('已删除')
+        try {
+          await api.delete(`/approver-templates/${row.id}`)
+          message.success('已删除')
+        } catch (e: any) {
+          message.error(e.response?.data?.message || '删除失败')
+        }
         await load()
       },
     })
   }
 
   const columns: ColumnsType<TemplateRow> = [
-    { title: '名称', dataIndex: 'name', width: 180 },
+    {
+      title: '名称',
+      width: 225,
+      render: (_, row) => (
+        <span>
+          {row.scope === 'global' ? <Tag color="purple">全局</Tag> : <Tag>租户</Tag>}
+          {row.name}
+        </span>
+      ),
+    },
     {
       title: '适用工单',
-      width: 110,
+      width: 140,
       render: (_, row) => approverTemplateTypeLabel(row.issue_type),
     },
     {
@@ -144,7 +204,7 @@ export default function ApproverTemplates() {
       render: (_, row) =>
         (row.stages || []).length
           ? (row.stages || []).map((stage) => <Tag key={stage.title}>{stage.title}</Tag>)
-          : '只有库审批',
+          : TENANT_ONLY_TEMPLATE_TYPES.includes(row.issue_type || '') ? '未配置审核级别' : '只有库审批',
     },
     { title: '绑定库', dataIndex: 'database_count', width: 90 },
     { title: '绑定实例', dataIndex: 'instance_count', width: 100 },
@@ -156,16 +216,18 @@ export default function ApproverTemplates() {
     {
       title: '操作',
       width: 140,
-      render: (_, row) => (
-        <Space size={0}>
-          <Button type="link" onClick={() => beginEdit(row)}>
-            编辑
-          </Button>
-          <Button type="link" danger onClick={() => remove(row)}>
-            删除
-          </Button>
-        </Space>
-      ),
+      render: (_, row) => {
+        const { readOnly, locked } = templatePolicy(canManageGlobal, row, canConfigureClient)
+        if (readOnly) return <span style={{ color: '#6b7280' }}>只读</span>
+        return (
+          <Space size={0}>
+            <Button type="link" onClick={() => beginEdit(row)}>编辑</Button>
+            <Button type="link" danger disabled={locked} title={locked ? '全局模版须全部解绑后才能删除' : undefined} onClick={() => remove(row)}>
+              删除
+            </Button>
+          </Space>
+        )
+      },
     },
   ]
 
@@ -175,7 +237,7 @@ export default function ApproverTemplates() {
         <div>
           <div style={{ fontSize: 16, fontWeight: 600 }}>审核人模版</div>
           <div style={{ color: '#6b7280', fontSize: 12, marginTop: 4 }}>
-            {`以下模版属于当前登录租户${tenantName ? `「${tenantName}」` : ''}。第一级固定为库审批，使用已登记库上的审核人。下面的级别可自定义，审核人可以不是本租户成员。`}
+            {`这里展示当前租户${tenantName ? `「${tenantName}」` : ''}的模版和可选用的全局模版。客户端访问申请未绑定时使用全局模版。绑定统计仅显示当前租户的直接引用。`}
           </div>
         </div>
         <Button type="primary" onClick={beginCreate}>
@@ -212,13 +274,25 @@ export default function ApproverTemplates() {
           <div style={{ marginBottom: 4 }}>名称</div>
           <Input value={name} onChange={(e) => setName(e.target.value)} />
         </div>
+        <TemplateScopeField
+          tenantName={tenantName}
+          canManageGlobal={canManageGlobal}
+          editing={editing}
+          scope={scope}
+          clientApply={clientApply}
+          onChange={(value) => {
+            if (value === 'tenant' && clientApply && !canConfigureClient) setIssueType('')
+            setScope(value)
+          }}
+        />
         <div style={{ marginBottom: 12 }}>
           <div style={{ marginBottom: 4 }}>适用工单</div>
           <Select
             style={{ width: '100%' }}
             placeholder="请选择适用工单"
+            disabled={policy.locked}
             value={issueType || undefined}
-            options={APPROVER_TEMPLATE_TYPES}
+            options={APPROVER_TEMPLATE_TYPES.filter((t) => scope === 'global' || canConfigureClient || t.value !== 'client_access_apply')}
             onChange={(value) => setIssueType(value)}
           />
         </div>
@@ -227,7 +301,15 @@ export default function ApproverTemplates() {
           <Input value={description} onChange={(e) => setDescription(e.target.value)} />
         </div>
         <div style={{ marginBottom: 8, padding: 8, background: '#f8fafc', borderRadius: 6 }}>
-          1. 库审批（固定，不能删除、不能调整顺序，人选在已登记库上配置）
+          {clientApply
+            ? scope === 'global'
+              ? '未绑定租户模版的客户端访问申请使用此全局模版。请从第一级开始配置审核人，修改只影响新申请。'
+              : '请从第一级开始配置审核人。在「租户管理」中绑定后，优先使用本模版。修改只影响本租户的新申请。'
+            : editing?.issue_type === 'client_access_apply' && scope === 'global'
+            ? '更改适用工单后，未绑定租户模版的租户将暂停受理新的客户端访问申请。已提交工单仍按原流程审批。'
+            : tenantOnly
+            ? `${approverTemplateTypeLabel(issueType)}只绑定在租户上，不走库审批。请至少配置一级审核。`
+            : '第一级固定为库审批，人选在已登记库上配置。自定义级别可选择本租户以外的平台用户。'}
         </div>
         {stages.map((stage, index) => (
           <div key={index} style={{ display: 'flex', gap: 8, marginBottom: 8 }}>

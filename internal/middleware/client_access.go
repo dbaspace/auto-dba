@@ -50,8 +50,7 @@ func ClientAccessGate(db *store.DB) gin.HandlerFunc {
 			return
 		}
 		start := time.Now()
-		uid := UserID(c)
-		grant, _ := db.ActiveClientAccessGrantForUser(uid)
+		grant, _ := ClientGrantForRequest(c, db)
 		if grant == nil {
 			denyClientAccess(db, c, start, http.StatusForbidden, "no client access grant", "未开通本地 AI/CLI/MCP 访问授权", "client_access_denied")
 			return
@@ -217,4 +216,17 @@ func writeClientAPIAudit(db *store.DB, c *gin.Context, start time.Time, status i
 	if err := db.CreateClientAPIAudit(it); err != nil {
 		log.Printf("client api audit: %v", err)
 	}
+}
+
+// ClientGrantForRequest 工单令牌使用绑定授权，手工令牌的来源、租户和配额不受新工单影响。
+func ClientGrantForRequest(c *gin.Context, db *store.DB) (*store.ClientAccessGrant, error) {
+	if v, ok := c.Get("client_application_grant"); ok {
+		if g, ok := v.(*store.ClientAccessGrant); ok && g.UserID == UserID(c) {
+			return g, nil
+		}
+	}
+	if IsPATAuth(c) {
+		return db.ActiveManualClientAccessGrantForUser(UserID(c))
+	}
+	return db.ActiveClientAccessGrantForUser(UserID(c))
 }

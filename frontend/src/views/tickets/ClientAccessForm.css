@@ -1,0 +1,103 @@
+.client-access-apply {
+  width: 100%;
+  container: client-apply / inline-size;
+}
+
+.client-access-apply > .ant-card-body {
+  padding: 0 24px 22px;
+}
+
+.client-access-apply > .ant-card-body:not(:has(.client-access-form)) {
+  padding-top: 22px;
+}
+
+.client-access-form {
+  --ca-divider: 1px solid var(--ant-color-border-secondary, rgba(128, 138, 158, .18));
+  overflow-wrap: anywhere;
+}
+
+.client-access-form .ca-identity,
+.client-access-form .ca-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px 24px;
+}
+
+.client-access-form .ca-identity {
+  padding: 18px 0;
+  border-bottom: var(--ca-divider);
+}
+
+.client-access-form .ca-identity > * + * {
+  padding-left: 24px;
+  border-left: var(--ca-divider);
+}
+
+.client-access-form .ca-body {
+  display: grid;
+  grid-template-columns: minmax(0, 3fr) minmax(0, 2fr);
+  grid-template-areas: "inputs access" "notify access";
+  align-items: start;
+  gap: 18px 24px;
+  padding: 20px 0;
+}
+
+.client-access-form .ca-inputs { grid-area: inputs; }
+.client-access-form .ca-notify { grid-area: notify; }
+.client-access-form .ca-body > * { min-width: 0; }
+.client-access-form .ca-body .ant-form-item:last-child { margin-bottom: 0; }
+.client-access-form .ant-form-item-extra {
+  padding-top: 5px;
+  font-size: 13px;
+}
+
+.client-access-form .ca-access {
+  grid-area: access;
+  border: 1px solid;
+  border-radius: 8px;
+  padding: 18px 20px 5px;
+}
+
+.client-access-form .ca-access h3 {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 0 0 4px;
+  font-size: 15px;
+  font-weight: 600;
+}
+
+.client-access-form .ca-access dl,
+.client-access-form .ca-access dd { margin: 0; }
+
+.client-access-form .ca-access dl > div {
+  display: grid;
+  grid-template-columns: 5.3em minmax(0, 1fr);
+  gap: 12px;
+  padding: 14px 0;
+}
+
+.client-access-form .ca-access dl > div + div { border-top: var(--ca-divider); }
+.client-access-form .ca-access dt { opacity: .72; }
+.client-access-form .ca-sources { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 13px; }
+.client-access-form .ca-sources > div + div { margin-top: 6px; }
+.client-access-form .ca-actions { padding-top: 18px; border-top: var(--ca-divider); }
+.client-access-form .ca-actions .ant-btn { min-width: 90px; height: 36px; }
+
+@container client-apply (max-width: 767px) {
+  .client-access-apply > .ant-card-body { padding-inline: 16px; }
+  .client-access-form .ca-body {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-areas: "inputs" "access" "notify";
+  }
+  .client-access-form .ca-access { padding: 14px 14px 4px; }
+  .client-access-form .ca-access dl > div { padding: 10px 0; gap: 8px; }
+  .client-access-form .ca-identity { column-gap: 16px; }
+  .client-access-form .ca-identity > * + * { padding-left: 0; border-left: 0; }
+  .client-access-form .ca-notify:empty { display: none; }
+}
+
+@container client-apply (max-width: 480px) {
+  .client-access-form .ca-actions .ant-btn { width: 100%; height: 40px; }
+}

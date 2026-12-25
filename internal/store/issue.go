@@ -16,7 +16,7 @@ import (
 // issueKeywordSQL 工单关键词：单号、库名、申请原因保持原有大小写敏感匹配，SQL 正文不区分大小写。
 func issueKeywordSQL(prefix string) string {
 	p := prefix
-	return `(` + p + `ticket_no LIKE ? OR ` + p + `db_name LIKE ? OR ` + p + `description LIKE ? OR ` + p + `sql_content ILIKE ?)`
+	return `(` + p + `ticket_no LIKE ? OR ` + p + `db_name LIKE ? OR ` + p + `description LIKE ? OR (` + p + `issue_type <> 'client_access_apply' AND ` + p + `sql_content ILIKE ?))`
 }
 
 func ValidIssueType(t string) bool {
@@ -24,7 +24,7 @@ func ValidIssueType(t string) bool {
 	case IssueTypeDDL, IssueTypeDML, IssueTypeDCL, IssueTypeDQL, IssueTypeKafka,
 		IssueTypeCDC, IssueTypeArchive, IssueTypeFlashback, IssueTypeMigration, IssueTypeMullang, IssueTypeCreateDB,
 		IssueTypeHA, IssueTypeRedis, IssueTypeBackupRestore, IssueTypeSrCluster, IssueTypeDbDeploy,
-		IssueTypeResourceApply, IssueTypeK8sChange, IssueTypeDnsChange,
+		IssueTypeResourceApply, IssueTypeClientAccessApply, IssueTypeK8sChange, IssueTypeDnsChange,
 		IssueTypeCloudPg, IssueTypeCloudMysql, IssueTypeCloudRedis, IssueTypeCloudKafka, IssueTypeCloudHost:
 		return true
 	default:

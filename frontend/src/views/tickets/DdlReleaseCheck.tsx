@@ -1,4 +1,5 @@
 import { PublicationPolicy, PublicationReport } from './DdlMatch'
+import { ScopeReport } from './DdlScope'
 import { EyeOutlined } from '@ant-design/icons'
 import type { TableProps } from 'antd'
 import React, { useMemo, useState } from 'react'
@@ -19,6 +20,8 @@ import {
   correctionHint,
   targetProgress,
   coverage,
+  planCoverage,
+  statementProgress,
   labels,
   Release,
   statusOf,
@@ -260,16 +263,19 @@ function ReleaseBoard() {
       ),
     },
     { title: '工单完整性', width: 122, render: (_, row) => <CompletenessTag row={row} /> },
-    { title:'语句进度 / 历史组', width:175, render:(_,r)=>r.statement_total ? (r.statement_done || 0) + '/' + r.statement_total : r.change ? <Button type="link" size="small" onClick={()=>select(r.test_ticket_id)}>{r.change.id}</Button> : '—' },
+    { title:'语句进度 / 历史组', width:175, render:(_,r)=>statementProgress(r) || (r.change ? <Button type="link" size="small" onClick={()=>select(r.test_ticket_id)}>{r.change.id}</Button> : '—') },
     { title: '测试工单', width: 165, render: (_, r) => <Tickets items={r.test_tickets} /> },
     { title: '生产工单', width: 180, render: (_, r) => <Tickets items={r.prod_tickets} /> },
     {
       title: '生产覆盖',
       width: 225,
       render: (_, r) => (
-        <Button type="link" style={{ padding: 0 }} onClick={() => select(r.test_ticket_id)}>
-          {r.change?.targets?.length ? '本次 '+r.planned_done+'/'+r.change.targets.length+' · ' : ''}{coverage(r)}
-          {r.new_targets?.length ? <Tag color="orange">新增 {r.new_targets.length}</Tag> : null}
+        <Button type="link" style={{ padding: 0, height: 'auto', textAlign: 'left' }} onClick={() => select(r.test_ticket_id)}>
+          <span>
+            {r.release_plan && <>{planCoverage(r)}<br />全部 </>}
+            {r.change?.targets?.length ? '本次 '+r.planned_done+'/'+r.change.targets.length+' · ' : ''}{coverage(r)}
+            {!!(r.release_plan?.added || r.new_targets?.length) && <Tag color="orange">新增 {r.release_plan?.added || r.new_targets?.length}</Tag>}
+          </span>
         </Button>
       ),
     },
@@ -469,7 +475,7 @@ function ReleaseBoard() {
         )}
       </div>
       <Typography.Text type="secondary">
-        同一变更合并展示。无匹配生产库时，提交测试工单即完整。执行结果请看状态和生产覆盖，覆盖数据仅反映执行记录。
+        同一变更合并展示。无匹配生产库时，提交测试工单即完整。已确认发布范围的变更按计划库统计语句进度和上线状态，全部覆盖仅反映实际执行记录。
       </Typography.Text>
       {field && (
         <Modal open title={field.title} onCancel={() => setField(undefined)} width={720} footer={null}>
@@ -596,22 +602,28 @@ function ReleaseBoard() {
                 reload={load}
               />
             )}
-            {!detail.restricted && !!detail.statement_total && <details>
+            {!detail.restricted && (!!detail.statement_total || !!detail.release_scopes?.length) && <details>
               <summary>变更时间线与发布确认</summary>
               {[...detail.test_tickets,...(detail.prod_tickets||[])].sort((a,b)=>(a.created||'').localeCompare(b.created||'')).map(t=>{
                 const event=detail.events?.find(e=>e.kind==='publish_statements'&&e.prod_id===t.ticket_id)
                 const pub=event?.publication
+                const scope=detail.release_scopes?.find(s=>s.prod_id===t.ticket_id)
                 return <div key={t.ticket_id} style={{marginBlock:12}}>
                   <Tickets full items={[t]}/>
+                  {scope && <ScopeReport scope={scope} />}
                   {pub && <div>匹配测试语句 {new Set(pub.Ordinals).size} 条 · 对应生产语句 {new Set(pub.Production).size} 条 {pub.confirmation && ' · 差异确认人 '+event?.actor}</div>}
                   {pub?.analysis && <PublicationReport a={pub.analysis}/>}
                 </div>
               })}
             </details>}
-            <strong>当前生产覆盖　{coverage(detail)}</strong>
+            {detail.release_plan && <strong>{planCoverage(detail)}　计划语句进度 {statementProgress(detail)}</strong>}
+            <strong>{detail.release_plan ? '当前全部生产覆盖' : '当前生产覆盖'}　{coverage(detail)}</strong>
+            {!!detail.release_plan?.added && !detail.new_targets?.length && (
+              <Alert type="info" message={'提交后新增 ' + detail.release_plan.added + ' 个匹配库，未计入已确认计划'} />
+            )}
             {detail.snapshot && (
               <div>
-                发布时覆盖　{detail.snapshot.done || 0}/{detail.snapshot.scope?.length} · {detail.snapshot.at}
+                {detail.release_plan ? '发布时全部覆盖' : '发布时覆盖'}　{detail.snapshot.done || 0}/{detail.snapshot.scope?.length} · {detail.snapshot.at}
               </div>
             )}
             {!!detail.new_targets?.length && (
@@ -662,7 +674,7 @@ function ReleaseBoard() {
                         {
                           title: '执行记录',
                           render: (_, r) =>
-                            r.statement_total ? (r.statement_done || 0) + '/' + r.statement_total + ' 条' : r.landed ? '成功' : r.historical ? '缺少逐库明细' : r.blocked || '未确认成功',
+                            r.outside_plan ? '本次未选' : r.statement_total ? (r.statement_done || 0) + '/' + r.statement_total + ' 条' : r.landed ? '成功' : r.historical ? '缺少逐库明细' : r.blocked || '未确认成功',
                         },
                         {
                           title: '操作',

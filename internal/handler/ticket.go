@@ -65,6 +65,7 @@ type ticketCheckReq struct {
 }
 
 type ticketSubmitReq struct {
+	ReleaseScope      *scopeChoice      `json:"ddl_scope"`
 	Confirmation      string            `json:"ddl_confirmation"`
 	TestTicketIDs     []string          `json:"test_ticket_ids"`
 	Match             *matchChoice      `json:"ddl_match"`
@@ -477,6 +478,7 @@ func (h *TicketHandler) GetTargetApprovers(c *gin.Context) {
 			c.JSON(http.StatusOK, gin.H{
 				"data":               out,
 				"resource_tenant_id": preview.ResourceTid,
+				"template_scope":     preview.TemplateScope,
 				"template_id":        preview.TemplateID,
 				"template_name":      preview.TemplateName,
 				"stages":             preview.Stages,
@@ -887,6 +889,10 @@ func (h *TicketHandler) Submit(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"message": "请通过 StarRocks 集群工作台预检并提交工单"})
 		return
 	}
+	if req.Type == store.IssueTypeClientAccessApply {
+		c.JSON(400, gin.H{"message": "请使用客户端访问申请入口"})
+		return
+	}
 	if req.Type == store.IssueTypeResourceApply {
 		c.JSON(http.StatusBadRequest, gin.H{"message": "请使用 POST /resource-apply 提交平台资源申请"})
 		return
@@ -1150,7 +1156,11 @@ func (h *TicketHandler) Submit(c *gin.Context) {
 			c.JSON(400, gin.H{"message": "提交方式已更新，请刷新页面后重新提交"})
 			return
 		}
-		if _, err := h.analyzePublication(c, issue, req.TestTicketIDs, req.Confirmation, nil); err != nil {
+		if _, err := h.reviewPublication(c, issue, req.TestTicketIDs, req.Confirmation, nil, nil, req.ReleaseScope); err != nil {
+			if errors.Is(err, errScopeChanged) {
+				c.JSON(http.StatusConflict, gin.H{"message": err.Error(), "scope_changed": true})
+				return
+			}
 			c.JSON(400, gin.H{"message": err.Error()})
 			return
 		}
@@ -1412,6 +1422,10 @@ func (h *TicketHandler) fillTicketListFields(ctx context.Context, list []store.I
 		it := &list[i]
 		it.TenantName = names[it.TenantID]
 		it.SQLContent = ""
+		if it.IssueType == store.IssueTypeClientAccessApply {
+			it.RejectReason = ""
+			continue
+		}
 		if global && (it.Env == "" || it.DBType == "") {
 			prefixIDs = append(prefixIDs, it.ID)
 		}
@@ -1430,7 +1444,7 @@ func (h *TicketHandler) fillTicketListFields(ctx context.Context, list []store.I
 }
 
 func (h *TicketHandler) GetDetail(c *gin.Context) {
-	it, err := h.loadIssueForActor(c, c.Param("id"))
+	it, err := h.loadIssueWithClientVisibility(c, c.Param("id"), clientVisibleDetail)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"message": err.Error()})
 		return
@@ -1442,6 +1456,10 @@ func (h *TicketHandler) GetDetail(c *gin.Context) {
 	it = h.maybeFinishApprovedCreateDB(c.Request.Context(), it)
 	if n := tenantNameMap(h.Store)[it.TenantID]; n != "" {
 		it.TenantName = n
+	}
+	if it.IssueType == store.IssueTypeClientAccessApply {
+		h.clientApplyDetail(c, it)
+		return
 	}
 	canApprove := it.Status == store.StatusPending && h.actorCanApproveIssue(c, it)
 	canTransfer := it.Status == store.StatusPending && strings.EqualFold(it.Submitter, middleware.Username(c))
@@ -1456,6 +1474,8 @@ func (h *TicketHandler) GetDetail(c *gin.Context) {
 		if events, err := h.Store.DDLEvents(it.TenantID); err == nil {
 			var tests, targets int
 			var summary any
+			var scoped []store.DDLEvent
+			var scopes []*store.PublicationScope
 			var changed bool
 			for _, e := range events {
 				if e.Kind == store.PublicationKind && e.ProdID == it.ID {
@@ -1463,12 +1483,28 @@ func (h *TicketHandler) GetDetail(c *gin.Context) {
 					if e.Publication != nil && len(e.Publication.Analysis) > 0 {
 						summary = e.Publication.Analysis
 					}
+					if e.Publication != nil && e.Publication.ReleaseScope != nil {
+						scoped = append(scoped, e)
+						scopes = append(scopes, e.Publication.ReleaseScope)
+					}
 					targets = len(e.Targets)
 					changed = changed || e.Basis != publicationHash(it, it.CurrentVersionNo)
 				}
 			}
 			if tests > 0 {
 				match = gin.H{"analysis": summary, "id": "测试工单关联", "tests": tests, "targets": targets, "changed": changed, "reason": "可在关联版本查看逐库发布进度"}
+				if len(scopes) > 0 {
+					var reports []scopeSummary
+					// Keep the approval summary available even when grants cannot be loaded.
+					var visible scopeAccess
+					if reader, err := h.publicationReader(c); err == nil {
+						visible, _ = h.scopeVisibility(c, scopes, reader.grants)
+					}
+					for i, s := range scopes {
+						reports = append(reports, summarizeScope(s, scoped[i], visible))
+					}
+					match["release_scopes"] = reports
+				}
 			}
 		}
 		if g, err := h.Store.ChangeForIssue(c.Request.Context(), it.TenantID, it.ID); err == nil && g != nil && len(g.Prods) > 0 {
@@ -1491,6 +1527,10 @@ func (h *TicketHandler) Approve(c *gin.Context) {
 	it, err := h.loadIssueForActor(c, c.Param("id"))
 	if err != nil || it == nil {
 		c.JSON(http.StatusNotFound, gin.H{"message": "工单不存在"})
+		return
+	}
+	if it.IssueType == store.IssueTypeClientAccessApply {
+		h.reviewClientApply(c, it, false)
 		return
 	}
 	if it.Status != store.StatusPending {
@@ -1661,15 +1701,19 @@ func (h *TicketHandler) Approve(c *gin.Context) {
 }
 
 func (h *TicketHandler) Reject(c *gin.Context) {
-	var req struct {
-		Reason string `json:"reason"`
-	}
-	_ = c.ShouldBindJSON(&req)
 	it, err := h.loadIssueForActor(c, c.Param("id"))
 	if err != nil || it == nil {
 		c.JSON(http.StatusNotFound, gin.H{"message": "工单不存在"})
 		return
 	}
+	if it.IssueType == store.IssueTypeClientAccessApply {
+		h.reviewClientApply(c, it, true)
+		return
+	}
+	var req struct {
+		Reason string `json:"reason"`
+	}
+	_ = c.ShouldBindJSON(&req)
 	if it.Status != store.StatusPending {
 		c.JSON(http.StatusBadRequest, gin.H{"message": "仅待审批工单可驳回"})
 		return
@@ -1744,6 +1788,10 @@ func (h *TicketHandler) TransferAssignee(c *gin.Context) {
 	it, err := h.Store.GetIssueInTenant(c.Param("id"), effectiveListTenantID(h.Store, c))
 	if err != nil || it == nil {
 		c.JSON(http.StatusNotFound, gin.H{"message": "工单不存在"})
+		return
+	}
+	if it.IssueType == store.IssueTypeClientAccessApply {
+		c.JSON(403, gin.H{"message": "客户端访问申请不支持此操作"})
 		return
 	}
 	if it.Status != store.StatusPending {
@@ -1905,6 +1953,18 @@ func (h *TicketHandler) Cancel(c *gin.Context) {
 		c.JSON(http.StatusNotFound, gin.H{"message": "工单不存在"})
 		return
 	}
+	if it.IssueType == store.IssueTypeClientAccessApply {
+		if owner, _, _ := clientActor(c, it); !owner {
+			c.JSON(403, gin.H{"message": "仅本人可撤销申请"})
+			return
+		}
+		if err := h.cancelIssue(c.Request.Context(), it, ""); err != nil {
+			c.JSON(409, gin.H{"message": err.Error()})
+			return
+		}
+		c.JSON(200, gin.H{"ok": true})
+		return
+	}
 	if it.Submitter != middleware.Username(c) && !middleware.IsPrivileged(middleware.Role(c)) {
 		c.JSON(http.StatusForbidden, gin.H{"message": "仅提交人或管理员可撤销"})
 		return
@@ -1919,6 +1979,9 @@ func (h *TicketHandler) Cancel(c *gin.Context) {
 func (h *TicketHandler) cancelIssue(ctx context.Context, it *store.Issue, reason string) error {
 	if h == nil || h.Store == nil || it == nil {
 		return nil
+	}
+	if it.IssueType == store.IssueTypeClientAccessApply {
+		return h.Store.CancelClientApplication(ctx, it.ID, reason)
 	}
 	if err := h.Store.UpdateIssueStatus(it.ID, store.StatusCanceled, reason); err != nil {
 		return err
@@ -1935,6 +1998,10 @@ func (h *TicketHandler) Reopen(c *gin.Context) {
 	it, err := h.Store.GetIssueInTenant(c.Param("id"), effectiveListTenantID(h.Store, c))
 	if err != nil || it == nil {
 		c.JSON(http.StatusNotFound, gin.H{"message": "工单不存在"})
+		return
+	}
+	if it.IssueType == store.IssueTypeClientAccessApply {
+		c.JSON(403, gin.H{"message": "客户端访问申请不支持此操作"})
 		return
 	}
 	if h.Store != nil && h.Store.HardenTicketExecute() && !h.actorCanExecuteIssue(c, it) {
@@ -1969,6 +2036,10 @@ func (h *TicketHandler) Execute(c *gin.Context) {
 	it, err := h.Store.GetIssueInTenant(c.Param("id"), effectiveListTenantID(h.Store, c))
 	if err != nil || it == nil {
 		c.JSON(http.StatusNotFound, gin.H{"message": "工单不存在"})
+		return
+	}
+	if it.IssueType == store.IssueTypeClientAccessApply {
+		c.JSON(403, gin.H{"message": "客户端访问申请不支持此操作"})
 		return
 	}
 	if h.Store != nil && h.Store.HardenTicketExecute() && !h.actorCanExecuteIssue(c, it) {
@@ -2967,6 +3038,10 @@ func (h *TicketHandler) actorCanApproveIssue(c *gin.Context, it *store.Issue) bo
 	if it == nil {
 		return false
 	}
+	if it.IssueType == store.IssueTypeClientAccessApply {
+		_, ok, _ := clientActor(c, it)
+		return ok && it.Status == store.StatusPending
+	}
 	user := middleware.Username(c)
 	priv := middleware.IsPrivileged(middleware.Role(c))
 	if it.IssueType == store.IssueTypeResourceApply {
@@ -3037,10 +3112,17 @@ func (h *TicketHandler) actorCanExecuteIssue(c *gin.Context, it *store.Issue) bo
 
 // loadIssueForActor 本租可见；异租额外允许：提交人/指定审批人；平台资源申请另允许平台管理员/白名单。
 func (h *TicketHandler) loadIssueForActor(c *gin.Context, id string) (*store.Issue, error) {
+	return h.loadIssueWithClientVisibility(c, id, clientVisibleIssue)
+}
+
+func (h *TicketHandler) loadIssueWithClientVisibility(c *gin.Context, id string, visible func(*gin.Context, *store.Issue) *store.Issue) (*store.Issue, error) {
 	tid := effectiveListTenantID(h.Store, c)
 	it, err := h.Store.GetIssueInTenant(id, tid)
 	if err != nil {
 		return nil, err
+	}
+	if it != nil && it.IssueType == store.IssueTypeClientAccessApply {
+		return visible(c, it), nil
 	}
 	if it != nil {
 		return it, nil
@@ -3048,6 +3130,9 @@ func (h *TicketHandler) loadIssueForActor(c *gin.Context, id string) (*store.Iss
 	raw, err := h.Store.GetIssue(id)
 	if err != nil || raw == nil {
 		return raw, err
+	}
+	if raw.IssueType == store.IssueTypeClientAccessApply {
+		return visible(c, raw), nil
 	}
 	if h.actorCanStopIssue(c, raw) {
 		return raw, nil
@@ -3277,6 +3362,7 @@ func dashboardFilterFromQuery(c *gin.Context, viewer string) store.DashboardFilt
 		DateFrom:  c.Query("date_from"),
 		DateTo:    c.Query("date_to"),
 		Viewer:    viewer,
+		ViewerID:  middleware.UserID(c),
 		TenantID:  middleware.TenantID(c),
 	}
 }
@@ -3325,21 +3411,26 @@ func (h *TicketHandler) Todos(c *gin.Context) {
 	page, size := store.ParsePage(c.Query("current"), c.Query("page_size"))
 	seeAllWB := h.canViewPlatformWorkbench(c)
 	seeAllRA := h.isPlatformResourceApplyReviewer(c) || seeAllWB
-	list, total, err := h.Store.DashboardTodos(h.dashboardFilterForWorkbench(c, ""), middleware.Username(c), page, size, seeAllRA, seeAllWB)
+	f := h.dashboardFilterForWorkbench(c, "")
+	if c.Query("include_client_tracking") == "1" && !middleware.IsPATAuth(c) {
+		f.ClientTracking = &store.ClientTodoScope{TenantID: middleware.TenantID(c), ReadOnly: middleware.IsImpersonating(c)}
+	}
+	result, err := h.Store.DashboardTodosContext(c.Request.Context(), f, middleware.Username(c), page, size, seeAllRA, seeAllWB)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"message": err.Error()})
 		return
 	}
+	list := result.List
 	if list == nil {
 		list = []store.DashboardTodo{}
 	}
-	names := tenantNameMap(h.Store)
+	names := tenantNameMapContext(c.Request.Context(), h.Store)
 	for i := range list {
 		if n := names[list[i].TenantID]; n != "" {
 			list[i].TenantName = n
 		}
 	}
-	c.JSON(http.StatusOK, gin.H{"data": gin.H{"pending_count": total, "list": list, "pagination": gin.H{"total": total, "current": page, "page_size": size}}})
+	c.JSON(http.StatusOK, gin.H{"data": gin.H{"pending_count": result.Pending, "list": list, "pagination": gin.H{"total": result.Total, "current": page, "page_size": size}}})
 }
 
 func (h *TicketHandler) Activities(c *gin.Context) {

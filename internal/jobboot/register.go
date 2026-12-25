@@ -171,6 +171,17 @@ func RegisterPlatformJobs(r *jobreg.Registry, d Deps) {
 	})
 
 	r.Register(jobreg.JobDesc{
+		Key: "ticket.client_delivery", Name: "客户端令牌投递超时检查", Group: "ticket",
+		Description:  "吊销签发后 10 分钟仍未确认送达渠道的自动令牌",
+		ScheduleKind: jobreg.ScheduleInterval, DefaultSpec: "1m", RiskLevel: jobreg.RiskMedium, MisfirePolicy: jobreg.MisfireSkip,
+	}, func(ctx context.Context) error {
+		if d.Ticket == nil || d.Ticket.Store == nil {
+			return nil
+		}
+		return d.Ticket.Store.RecoverClientDeliveries(ctx)
+	})
+
+	r.Register(jobreg.JobDesc{
 		Key: "ticket.auto_cancel", Name: "工单待审超时取消", Group: "ticket",
 		Description:  "超过 8 小时仍待审批的工单系统取消",
 		ScheduleKind: jobreg.ScheduleInterval, DefaultSpec: "5m",

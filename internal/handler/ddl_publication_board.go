@@ -76,4 +76,76 @@ func (r *releaseRow) publicationProgress(g boardGroup, e *boardEvidence) {
 		r.StatementTotal += d.Total
 	}
 	r.Conclusion = ticketver.ReleaseConclusion(true, r.ProdDone, r.ProdScope, false)
+	r.applyPublicationPlan(g)
+}
+
+type publicationProgressSummary struct {
+	Done           int `json:"done"`
+	Total          int `json:"total"`
+	Envs           int `json:"envs"`
+	StatementDone  int `json:"statement_done"`
+	StatementTotal int `json:"statement_total"`
+	Added          int `json:"added,omitempty"`
+}
+
+// Count the plan separately so the full inventory and its landing evidence
+// remain available for audit and for the original per-database actions.
+func (r *releaseRow) applyPublicationPlan(g boardGroup) {
+	var latest *store.PublicationScope
+	for _, e := range g.links {
+		if e.Publication.ReleaseScope != nil {
+			latest = e.Publication.ReleaseScope
+		}
+	}
+	if latest == nil {
+		return
+	}
+	total := g.links[0].Publication.Total
+	trail, ok := replayScope(g.links, g.prods, g.tests[0].fingerprint, total)
+	if !ok {
+		r.Review = true
+		r.Reasons = append(r.Reasons, "生产范围确认记录或关联版本已变化，请核实")
+		return
+	}
+	if !trail.subset {
+		return
+	}
+	matched := map[string]bool{}
+	for _, d := range latest.Matched {
+		matched[d.ID] = true
+	}
+	plan := &publicationProgressSummary{Total: len(trail.planned), StatementTotal: total * len(trail.planned)}
+	envs := map[string]bool{}
+	seen := map[string]bool{}
+	for _, d := range r.Databases {
+		id := d.RegisteredID
+		if !trail.planned[id] {
+			if !matched[id] {
+				plan.Added++
+			}
+			continue
+		}
+		if original, exists := trail.frozen[id]; exists && !sameRegistration(original, store.PublicationTarget{ID: id, Instance: d.InstanceID, DB: d.DBName, Env: d.Env}) {
+			ok = false
+		}
+		if seen[id] {
+			ok = false
+		}
+		seen[id] = true
+		envs[d.Env] = true
+		plan.StatementDone += d.Done
+		if d.Landed {
+			plan.Done++
+		}
+	}
+	if !ok || plan.Total == 0 || len(seen) != plan.Total {
+		r.Review = true
+		r.Reasons = append(r.Reasons, "已确认的生产库缺失或归属已变化，请核实原发布范围")
+		return
+	}
+	for i, d := range r.Databases {
+		r.Databases[i].OutsidePlan = !trail.planned[d.RegisteredID]
+	}
+	plan.Envs = len(envs)
+	r.Plan = plan
 }

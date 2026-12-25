@@ -17,11 +17,12 @@ type approverTarget struct {
 }
 
 type approverPreview struct {
-	TemplateID   string
-	TemplateName string
-	ResourceTid  string
-	Stages       []store.ApproverStage
-	Message      string
+	TemplateID    string
+	TemplateScope string
+	TemplateName  string
+	ResourceTid   string
+	Stages        []store.ApproverStage
+	Message       string
 }
 
 func (h *TicketHandler) writeCloudApplyApprovers(c *gin.Context) {
@@ -105,7 +106,7 @@ func (h *TicketHandler) previewApproverFlow(instanceID, dbName, issueType string
 		}
 	}
 	return &approverPreview{
-		TemplateID: tpl.ID, TemplateName: tpl.Name, ResourceTid: tid, Stages: stages, Message: msg,
+		TemplateID: tpl.ID, TemplateScope: tpl.Scope, TemplateName: tpl.Name, ResourceTid: tid, Stages: stages, Message: msg,
 	}, nil
 }
 
@@ -173,6 +174,19 @@ type dqlStageExtra struct {
 	Plain bool
 }
 
+func globalApproverTargetsMatch(tenantIDs []string) bool {
+	if len(tenantIDs) < 2 {
+		return true
+	}
+	first := strings.TrimSpace(tenantIDs[0])
+	for _, id := range tenantIDs[1:] {
+		if first == "" || first != strings.TrimSpace(id) {
+			return false
+		}
+	}
+	return true
+}
+
 // buildSubmitApprovalFlow 多个目标必须落到同一份模版。都没绑时返回 nil，调用方保持单级审批。
 func (h *TicketHandler) buildSubmitApprovalFlow(issueType string, targets []approverTarget, picks []string, extra *dqlStageExtra) (*store.ApprovalFlow, string) {
 	if h == nil || h.Store == nil || len(targets) == 0 {
@@ -184,12 +198,14 @@ func (h *TicketHandler) buildSubmitApprovalFlow(issueType string, targets []appr
 		dbName string
 	}
 	rows := make([]resolved, 0, len(targets))
+	tenantIDs := make([]string, 0, len(targets))
 	for _, t := range targets {
-		tpl, level1, _, err := h.templateForTarget(t.InstanceID, t.DBName, issueType)
+		tpl, level1, tid, err := h.templateForTarget(t.InstanceID, t.DBName, issueType)
 		if err != nil {
 			return nil, err.Error()
 		}
 		rows = append(rows, resolved{tpl: tpl, level1: level1, dbName: t.DBName})
+		tenantIDs = append(tenantIDs, tid)
 	}
 	var tpl *store.ApproverTemplate
 	bound := 0
@@ -211,6 +227,9 @@ func (h *TicketHandler) buildSubmitApprovalFlow(issueType string, targets []appr
 	}
 	if bound != len(rows) {
 		return nil, "所选目标的审核人模版不一致，请分开提交"
+	}
+	if tpl.IsGlobal() && !globalApproverTargetsMatch(tenantIDs) {
+		return nil, "共用全局模版的目标必须属于同一租户，请按租户分开提交"
 	}
 	union := []string{}
 	seen := map[string]struct{}{}

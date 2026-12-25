@@ -9,12 +9,14 @@ export default function ApprovalFlowFields({
   disabled,
   note,
   onChange,
+  readOnlySingle,
 }: {
   stages: FlowStage[]
   templateName?: string
   assignees: string[]
   loading?: boolean
   disabled?: boolean
+  readOnlySingle?: boolean
   note?: string
   onChange: (index: number, value: string) => void
 }) {
@@ -30,7 +32,7 @@ export default function ApprovalFlowFields({
           </div>
           <div className="approval-flow-body">
             <div className="approval-flow-title">{stage.title}</div>
-            <Select
+            {readOnlySingle && stage.approvers.length === 1 ? <span>{stage.approvers[0]}</span> : <Select
               showSearch
               allowClear
               disabled={disabled || !stage.approvers.length}
@@ -41,7 +43,7 @@ export default function ApprovalFlowFields({
               value={assignees[index] || undefined}
               onChange={(value) => onChange(index, value || '')}
               options={stage.approvers.map((name) => ({ value: name, label: name }))}
-            />
+            />}
           </div>
         </div>
       ))}

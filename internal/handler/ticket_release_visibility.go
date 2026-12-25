@@ -253,6 +253,10 @@ func (h *TicketHandler) visibleReleaseBoard(c *gin.Context, tid string) *release
 			return nil
 		}
 	}
+	if err := h.showBoardScopes(c, board.Data, granted); err != nil {
+		c.JSON(500, gin.H{"message": "读取生产范围权限失败"})
+		return nil
+	}
 	return board
 }
 

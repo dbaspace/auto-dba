@@ -6,12 +6,14 @@ export interface ApproverTemplateOption {
   name: string
   issue_type?: string
   tenant_id?: string
+  scope?: 'tenant' | 'global'
 }
 
 export function toTemplateOptions(list: unknown): ApproverTemplateOption[] {
   const rows = Array.isArray(list) ? list : []
   return rows
-    .map((item: { id?: string; name?: string; issue_type?: string; tenant_id?: string }) => ({
+    .map((item: Partial<ApproverTemplateOption>) => ({
+      scope: item?.scope,
       id: String(item?.id || ''),
       name: String(item?.name || item?.id || ''),
       issue_type: String(item?.issue_type || ''),
@@ -20,14 +22,38 @@ export function toTemplateOptions(list: unknown): ApproverTemplateOption[] {
     .filter((item) => item.id)
 }
 
+const clientApplyType = 'client_access_apply'
+
+export function tenantTemplateOptions(list: unknown, tenantId: string, canConfigure: boolean) {
+  return toTemplateOptions(list).filter((item) =>
+    item.issue_type !== clientApplyType || (canConfigure && item.scope === 'tenant' && item.tenant_id === tenantId),
+  )
+}
+
+// 未编辑、无权配置和旧服务未返回权限时省略该项。只有主动移除时才发送空值。
+export function tenantBindingPayload(legacyId: string, byType: Record<string, string>, original: Record<string, string> | undefined, canConfigure: boolean) {
+  const previous = original?.[clientApplyType] || ''
+  const next = byType[clientApplyType] || ''
+  const slots = { ...byType }
+  const changed = canConfigure && next !== previous
+  if (changed) slots[clientApplyType] = next
+  else delete slots[clientApplyType]
+  return {
+    template_id: legacyId, write_by_type: true, by_type: slots,
+    ...(changed ? { expected_client_binding: previous } : {}),
+  }
+}
+
 const TEMPLATE_TYPE_VALUES = new Set(APPROVER_TEMPLATE_TYPES.map((item) => item.value))
 
 export function templateOptionLabel(item: ApproverTemplateOption, resourceTenantId?: string) {
   const base = item.issue_type ? `${item.name}（${approverTemplateTypeLabel(item.issue_type)}）` : `${item.name}（未分类，四种工单都用）`
+  if (item.scope === 'global') return `[全局] ${base}`
+  const label = item.scope === 'tenant' ? `[租户] ${base}` : base
   const owner = String(item.tenant_id || '').trim()
   const resource = String(resourceTenantId || '').trim()
-  if (owner && resource && owner !== resource) return `${base}，将改归属到该租户`
-  return base
+  if (owner && resource && owner !== resource) return `${label}，将改归属到该租户`
+  return label
 }
 
 export function boundTemplateIds(legacyId?: string, byType?: Record<string, string>) {
@@ -99,7 +125,7 @@ export function ApproverTemplateFields({
     ...visibleTemplates.map((item) => ({ value: item.id, label: templateOptionLabel(item, resourceTenantId) })),
     ...selected.filter((id) => !known.has(id)).map((id) => ({ value: id, label: id })),
   ]
-  const emptyHint = templates.length ? '' : '该租户还没有模版，请先切换到这个租户再新建。'
+  const emptyHint = visibleTemplates.length ? '' : '暂无可选的租户或全局模版，已有绑定会保留。'
   return (
     <div>
       <Select

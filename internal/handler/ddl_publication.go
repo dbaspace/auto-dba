@@ -121,11 +121,7 @@ func missingPublicationTargets(it *store.Issue, ids []string, prefix string) err
 	return fmt.Errorf("暂时无法关联测试工单。以下数据源在当前租户下未找到已登记的%s。\n%s\n请核对库登记和所属租户，或取消勾选不参与本次发布的数据源。", target, strings.Join(sources, "\n"))
 }
 
-func (h *TicketHandler) publicationTargets(it *store.Issue) ([]store.Database, string, error) {
-	dbs, err := h.Store.ReleaseDatabases(it.TenantID)
-	if err != nil {
-		return nil, "", err
-	}
+func (h *TicketHandler) publicationTargets(it *store.Issue, dbs []store.Database) ([]store.Database, string, error) {
 	var targets []store.Database
 	var missing []string
 	prefix := ddlShardDBPrefix(it.NeedRollback)
@@ -193,12 +189,12 @@ func (h *TicketHandler) publication(c *gin.Context, it *store.Issue, ids []strin
 	return h.analyzePublication(c, it, ids, "", nil)
 }
 func (h *TicketHandler) analyzePublication(c *gin.Context, it *store.Issue, ids []string, confirmation string, preview gin.H) ([]publicationCandidate, error) {
-	return h.reviewPublication(c, it, ids, confirmation, preview, nil)
+	return h.reviewPublication(c, it, ids, confirmation, preview, nil, nil)
 }
 
 // Service discovery is read-scoped. Only the production picker and its
 // submission check may use another member's ticket as evidence.
-func (h *TicketHandler) reviewPublication(c *gin.Context, it *store.Issue, ids []string, confirmation string, preview gin.H, discovery *ddlServiceView) ([]publicationCandidate, error) {
+func (h *TicketHandler) reviewPublication(c *gin.Context, it *store.Issue, ids []string, confirmation string, preview gin.H, discovery *ddlServiceView, choice *scopeChoice) ([]publicationCandidate, error) {
 	it.Publications = nil
 	it.MatchStamp = ""
 	prod, err := h.productionDDL(it)
@@ -206,7 +202,7 @@ func (h *TicketHandler) reviewPublication(c *gin.Context, it *store.Issue, ids [
 		return nil, err
 	}
 	if !prod {
-		if len(ids) > 0 {
+		if len(ids) > 0 || choice != nil {
 			return nil, errors.New("非生产工单不能关联测试工单")
 		}
 		return nil, nil
@@ -220,7 +216,11 @@ func (h *TicketHandler) reviewPublication(c *gin.Context, it *store.Issue, ids [
 	if err != nil {
 		return nil, err
 	}
-	targets, engine, err := h.publicationTargets(it)
+	dbs, err := h.Store.ReleaseDatabasesContext(ctx, tid)
+	if err != nil {
+		return nil, err
+	}
+	targets, engine, err := h.publicationTargets(it, dbs)
 	if err != nil {
 		return nil, err
 	}
@@ -252,10 +252,11 @@ func (h *TicketHandler) reviewPublication(c *gin.Context, it *store.Issue, ids [
 	if err != nil {
 		return nil, err
 	}
-	allowed, basis, err := h.publicationSources(tid, engine, targets, events, ddlShardDBPrefix(it.NeedRollback))
+	logical, err := h.Store.LogicalDatabases(tid)
 	if err != nil {
 		return nil, err
 	}
+	allowed, basis := resolvePublicationSources(tid, engine, targets, events, ddlShardDBPrefix(it.NeedRollback), dbs, logical)
 	times, fallback, err := h.publicationTimes(ctx, tid)
 	if err != nil {
 		return nil, err
@@ -267,9 +268,13 @@ func (h *TicketHandler) reviewPublication(c *gin.Context, it *store.Issue, ids [
 	user := reader.user
 	env := h.tenantEnvGroup(tid)
 	intents := map[string]string{}
+	previous := map[string]releaseSide{}
 	for _, e := range events {
 		if e.Kind == "intent" {
 			intents[e.TestID] = e.Value
+		}
+		if e.Kind == store.PublicationKind && slices.Contains(ids, e.TestID) {
+			previous[e.ProdID] = releaseSide{}
 		}
 	}
 	changes, err := h.Store.DDLChanges(tid)
@@ -297,6 +302,11 @@ func (h *TicketHandler) reviewPublication(c *gin.Context, it *store.Issue, ids [
 			return
 		}
 		states[t.ID] = t.Status
+		if _, ok := previous[t.ID]; ok {
+			p := releaseSide{issue: t, group: env(&meta), engine: strings.ToLower(engine), fingerprint: changeKey(releaseSide{issue: t})}
+			p.issue.SQLContent = ""
+			previous[t.ID] = p
+		}
 		d, ok := allowed[t.DatabaseID]
 		if env(&meta) != ticketenv.CodeTest {
 			return
@@ -422,6 +432,11 @@ func (h *TicketHandler) reviewPublication(c *gin.Context, it *store.Issue, ids [
 	for _, t := range tests {
 		instances = append(instances, t.InstanceID)
 	}
+	if len(ids) > 0 && (preview != nil || choice != nil) {
+		for _, d := range dbs {
+			instances = append(instances, d.InstanceID)
+		}
+	}
 	byID, err := h.Store.GetInstancesByIDsPageContext(ctx, uniqueTrimmedIDs(instances))
 	if err != nil {
 		return nil, err
@@ -520,10 +535,12 @@ func (h *TicketHandler) reviewPublication(c *gin.Context, it *store.Issue, ids [
 		return items, err
 	}
 	hits := analysis.Hits
+	var selectedTests []releaseSide
 	for _, t := range items {
 		if len(hits[t.ID]) == 0 {
 			continue
 		}
+		selectedTests = append(selectedTests, releaseSide{issue: t.ticket, engine: strings.ToLower(strings.TrimSpace(engine))})
 		link := &store.Publication{
 			TestVersion: t.ticket.CurrentVersionNo, Total: t.Total, TestHash: changeKey(releaseSide{issue: t.ticket}),
 			SummaryOnly: t.SummaryOnly,
@@ -563,6 +580,20 @@ func (h *TicketHandler) reviewPublication(c *gin.Context, it *store.Issue, ids [
 	for _, e := range it.Publications {
 		e.Publication.Rule = rule
 	}
+	if preview != nil || choice != nil {
+		envs, err := h.Store.ListEnvironmentsContext(ctx)
+		if err != nil {
+			it.Publications = nil
+			return items, err
+		}
+		inventory := buildReleaseInventory(dbs, byID, envs, env)
+		index := newBoardIndex(selectedTests, inventory.targets, events)
+		index.applyLogical(selectedTests, logical, inventory.other)
+		if err := h.reviewScopes(c, it, index, previous, reader, preview, choice); err != nil {
+			it.Publications = nil
+			return items, err
+		}
+	}
 	return items, nil
 }
 func publicationHash(it *store.Issue, v int) string {
@@ -589,14 +620,19 @@ func (h *TicketHandler) checkPublication(it *store.Issue) (map[string]bool, erro
 	if !prod || len(links) == 0 {
 		return nil, errors.New("生产工单缺少有效测试关联或环境已变化，请重新提交")
 	}
-	targets, engine, err := h.publicationTargets(it)
+	dbs, err := h.Store.ReleaseDatabases(it.TenantID)
 	if err != nil {
 		return nil, err
 	}
-	allowed, basis, err := h.publicationSources(it.TenantID, engine, targets, events, ddlShardDBPrefix(it.NeedRollback))
+	targets, engine, err := h.publicationTargets(it, dbs)
 	if err != nil {
 		return nil, err
 	}
+	logical, err := h.Store.LogicalDatabases(it.TenantID)
+	if err != nil {
+		return nil, err
+	}
+	allowed, basis := resolvePublicationSources(it.TenantID, engine, targets, events, ddlShardDBPrefix(it.NeedRollback), dbs, logical)
 	env := h.tenantEnvGroup(it.TenantID)
 	frozen := map[string]bool{}
 	times, _, err := h.publicationTimes(context.Background(), it.TenantID)
@@ -737,6 +773,15 @@ func (h *TicketHandler) publicationSources(tid, engine string, targets []store.D
 	if err != nil {
 		return nil, nil, err
 	}
+	dbs, err := h.Store.ReleaseDatabases(tid)
+	if err != nil {
+		return nil, nil, err
+	}
+	allowed, basis := resolvePublicationSources(tid, engine, targets, events, prefix, dbs, logical)
+	return allowed, basis, nil
+}
+
+func resolvePublicationSources(tid, engine string, targets []store.Database, events []store.DDLEvent, prefix string, dbs []store.Database, logical []store.LogicalDatabase) (map[string]store.Database, map[string]string) {
 	groups := map[string]string{}
 	for _, g := range logical {
 		if g.Engine == engine {
@@ -744,10 +789,6 @@ func (h *TicketHandler) publicationSources(tid, engine string, targets []store.D
 				groups[id] = g.ID
 			}
 		}
-	}
-	dbs, err := h.Store.ReleaseDatabases(tid)
-	if err != nil {
-		return nil, nil, err
 	}
 	mapping := map[string][]string{}
 	for _, e := range events {
@@ -766,7 +807,7 @@ func (h *TicketHandler) publicationSources(tid, engine string, targets []store.D
 		}
 	}
 
-	return allowed, basis, nil
+	return allowed, basis
 }
 
 func canRepublish(status string) bool {
