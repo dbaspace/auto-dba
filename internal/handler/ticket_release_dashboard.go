@@ -6,6 +6,7 @@ import (
 	"sort"
 	"strings"
 
+	"auto-dba/internal/cdc"
 	"auto-dba/internal/ddlsvc"
 	"auto-dba/internal/middleware"
 	"auto-dba/internal/store"
@@ -136,6 +137,23 @@ func (b *boardIndex) scope(t releaseSide, prods []releaseSide) ([]prodDB, string
 
 // Preserve registration and environment identity for submission previews.
 func (b *boardIndex) scopeTargets(t releaseSide, prods []releaseSide) ([]releaseTarget, string) {
+	return b.releaseTargets(t, prods, false)
+}
+
+// Legacy estimates retain their original prefix behavior. In mixed groups
+// only count numeric shards, never similarly named ancillary databases.
+func (b *boardIndex) releaseTargets(t releaseSide, prods []releaseSide, mixed bool) ([]releaseTarget, string) {
+	mixed = mixed || slices.ContainsFunc(b.history[t.issue.ID], func(e store.DDLEvent) bool {
+		return e.Kind == store.PublicationKind && e.Publication != nil && e.Publication.MixedBasis != ""
+	})
+	matches := func(db releaseTarget, s releaseSide) bool {
+		if mixed {
+			if prefix, shard := boardPrefix(s); shard {
+				return db.Tenant == s.issue.TenantID && db.Engine == s.engine && cdc.MatchNumericShardName(db.DB, prefix)
+			}
+		}
+		return targetMatches(db, s)
+	}
 	selected := map[string]bool{}
 	mapping := b.mappings[mapKey(t)]
 	if ids, ok := b.logical[mapKey(t)]; ok && len(mapping) == 0 {
@@ -162,10 +180,10 @@ func (b *boardIndex) scopeTargets(t releaseSide, prods []releaseSide) ([]release
 				continue
 			}
 			found++
-		} else if !targetMatches(db, t) {
+		} else if !matches(db, t) {
 			linked := false
 			for _, p := range prods {
-				if coversTarget(p, db) {
+				if matches(db, p) && slices.Contains(ddlDataSourceIDs(p.issue.NeedRollback, p.issue.InstanceID), db.Instance) {
 					linked = true
 					break
 				}

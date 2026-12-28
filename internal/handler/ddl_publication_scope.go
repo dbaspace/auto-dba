@@ -161,7 +161,7 @@ func (b *boardIndex) computeScopes(it *store.Issue, user string, previous map[st
 		if !ok {
 			return nil, result, errScopeChanged
 		}
-		matched, problem := b.scopeTargets(test, append(prods, current))
+		matched, problem := b.releaseTargets(test, append(prods, current), pub.MixedBasis != "")
 		if problem != "" {
 			return nil, result, errors.New(problem)
 		}
@@ -171,6 +171,9 @@ func (b *boardIndex) computeScopes(it *store.Issue, user string, previous map[st
 		}
 		scopes = append(scopes, s)
 		result.Required = result.Required || s.Decision == scopeSubset
+		if pub.MixedBasis != "" {
+			decisions = append(decisions, pub.MixedBasis)
+		}
 		if pub.ServiceBasis != nil {
 			decisions = append(decisions, pub.ServiceBasis)
 		}

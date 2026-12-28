@@ -91,3 +91,45 @@ func TestOfflineDDLScopeTransaction(t *testing.T) {
 		})
 	}
 }
+
+// Simulate the revision seen by two submitters under the publication lock.
+// The second request must refresh its preview even for a disjoint batch.
+func TestOfflineDDLBatchRevisionGuard(t *testing.T) {
+	var prior []DDLEvent
+	for _, target := range []string{"CN", "EU", "US", "SEA", "POBEICE"} {
+		for _, stale := range []bool{true, false} {
+			recorder := &scopeRecorder{}
+			conn := sql.OpenDB(recorder)
+			db := &DB{db: conn, driver: "postgres"}
+			it := &Issue{ID: "P-" + target, IssueType: IssueTypeDDL, TenantID: "tenant", Submitter: "dev", MatchStamp: "stamp"}
+			if stale {
+				it.MatchStamp = "older"
+			}
+			it.Publications = []DDLEvent{{TenantID: it.TenantID, Kind: PublicationKind, TestID: "same-test", Targets: []string{target}, Publication: &Publication{MixedBasis: "proof", TestVersion: 1, Ordinals: []int{1, 2}, Production: []int{1, 2}}}}
+			err := db.CreateIssue(it)
+			if closeErr := conn.Close(); closeErr != nil {
+				t.Fatal(closeErr)
+			}
+			if stale {
+				if !errors.Is(err, ErrChangeConflict) || recorder.wroteIssue || recorder.event != "" || !recorder.rolledBack {
+					t.Fatal(target, err, recorder)
+				}
+				continue
+			}
+			if err != nil || !recorder.committed {
+				t.Fatal(target, err)
+			}
+			var event DDLEvent
+			if err := json.Unmarshal([]byte(recorder.event), &event); err != nil {
+				t.Fatal(err)
+			}
+			if event.TestID != "same-test" || event.ProdID != it.ID || len(event.Targets) != 1 || event.Targets[0] != target || event.Publication.MixedBasis != "proof" {
+				t.Fatal(event)
+			}
+			prior = append(prior, event)
+		}
+	}
+	if len(prior) != 5 || prior[0].ProdID != "P-CN" {
+		t.Fatal(prior)
+	}
+}

@@ -2,7 +2,7 @@ import React from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { afterAll, describe, expect, it, vi } from 'vitest'
 import { Modal } from 'antd'
-import { statusRows, matchHint, confirmPublication, historyRows, PublicationReport, scanWarning, type Analysis } from './DdlMatch'
+import { publicationScopes, batchAvailability, statusRows, matchHint, confirmPublication, historyRows, PublicationReport, scanWarning, type Analysis } from './DdlMatch'
 import { ScopeReport, type ScopeSummary } from './DdlScope'
 import { publicationSQL } from './ddlRelease'
 
@@ -209,5 +209,47 @@ describe('v1.12.256 发布状态分类', () => {
     expect(matchHint({ comparison: 'invalid' })).toContain('无法比对')
     expect(matchHint({ reference_incomplete: true })).toContain('暂未完成')
     expect(matchHint({ comparison: 'ready' })).toBe('')
+  })
+})
+
+describe('分批引用同一测试工单', () => {
+  it('分库、实例、库、租户会话切换会使原选择失效，SQL 或服务变化也不能沿用旧确认', () => {
+    const target = { database_id: 'cn-00', instance_id: 'cn', db_name: 'db_member_00', domain: 'cn.example',
+      need_rollback: JSON.stringify({ shard_db: true, shard_db_prefix: 'db_member_', data_source_ids: ['cn'] }), biz_service_id: 'member-system' }
+    const original = publicationScopes(true, target, '', 1, 'statement')
+    for (const change of [
+      { database_id: 'cn-01' }, { instance_id: 'eu' }, { db_name: 'db_member' },
+      { need_rollback: JSON.stringify({ shard_db: false, data_source_ids: ['eu', 'us', 'sea', 'pobeice'] }) },
+    ]) {
+      const updated = publicationScopes(true, { ...target, ...change }, '', 1, 'statement')
+      expect(updated.scope).not.toBe(original.scope)
+      expect(updated.inputScope).not.toBe(original.inputScope)
+    }
+    expect(publicationScopes(true, target, '', 2, 'statement').scope).not.toBe(original.scope)
+    expect(publicationScopes(true, target, '', 1, 'changed').inputScope).not.toBe(original.inputScope)
+    expect(publicationScopes(true, { ...target, biz_service_id: 'other' }, '', 1, 'statement').inputScope).not.toBe(original.inputScope)
+  })
+
+  it('按本次选库展示共同待发语句，摘要隐藏此前关联，旧响应沿用原文案', () => {
+    const current = { parts: null, available: 2, total: 2, target_count: 4, prior_batch: true }
+    expect(batchAvailability(current)).toBe('此前已关联 · 本次 4 库均可发 2/2 条')
+    expect(batchAvailability({ ...current, target_count: 1 })).toBe('此前已关联 · 本次 1 库可发 2/2 条')
+    expect(batchAvailability({ ...current, summary_only: true })).toBe('本次 4 库均可发 2/2 条')
+    expect(batchAvailability({ ...current, available: 1 })).toContain('4 库共同可发 1/2 条')
+    expect(batchAvailability({ parts: null, available: 2, total: 2 })).toBe('2/2')
+    expect(batchAvailability({ parts: null, available: 1, total: 2 })).toContain('仅剩 1/2')
+  })
+
+  it('已发、在途和部分重叠的提示不覆盖新选择中可用的同一张测试单', () => {
+    const no = 'T46ce81ccbe98'
+    const ticket = { id: 't', no, user: 'dev', db: 'db_member_00', mine: false, parts: null, at: '', score: 100, matched: 2, production: 2, basis: '分库与基础库匹配' }
+    for (const state of ['pending', 'published', 'mixed'] as const) {
+      const result = { comparison: 'ready' as const, matched_statuses: [{ no, state, total: 2 }] }
+      const rows = statusRows({ ...result, items: [] })
+      expect(rows).toHaveLength(1)
+      expect(rows[0].published).toBe(state === 'published')
+      expect(statusRows({ ...result, items: [ticket] })).toHaveLength(0)
+      expect(historyRows([ticket], [], no.toLowerCase()).matching).toEqual([ticket])
+    }
   })
 })

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"slices"
+	"strings"
 
 	"auto-dba/internal/ddlmatch"
 	"auto-dba/internal/store"
@@ -19,10 +20,11 @@ type publicationStatus struct {
 }
 
 type targetUse struct {
-	used             map[int]bool
-	perDB            map[string]map[int]bool
-	pending, unknown bool
-	links            []*store.Publication
+	used    map[int]bool
+	perDB   map[string]map[int]bool
+	pending map[string]bool
+	unknown bool
+	links   []*store.Publication
 }
 
 type landedTargets map[[3]string]bool
@@ -121,6 +123,41 @@ func (h *TicketHandler) publicationLandings(ctx context.Context, tenant string, 
 	return hits, nil
 }
 
+// Only the actual targets of an event count. A new registration ID
+// must not turn the same physical database into a fresh execution target.
+type publicationRegistrations struct {
+	ids      map[string][2]string
+	physical map[[2]string]string
+}
+
+// Build once per event. A plan may contain hundreds of unselected peers.
+func registrationsFor(e store.DDLEvent) publicationRegistrations {
+	r := publicationRegistrations{ids: make(map[string][2]string, len(e.Targets))}
+	for _, id := range e.Targets {
+		r.ids[id] = [2]string{}
+	}
+	if e.Publication != nil && e.Publication.ReleaseScope != nil {
+		r.physical = make(map[[2]string]string, len(e.Targets))
+		for _, d := range e.Publication.ReleaseScope.Matched {
+			if _, selected := r.ids[d.ID]; selected {
+				key := [2]string{d.Instance, d.DB}
+				r.ids[d.ID] = key
+				r.physical[key] = d.ID
+			}
+		}
+	}
+	return r
+}
+
+func (r publicationRegistrations) changed(d store.Database) bool {
+	if r.physical == nil {
+		return false
+	} // old links only recorded registration IDs
+	key := [2]string{d.InstanceID, d.DBName}
+	old, selected := r.ids[d.ID]
+	return selected && old != key || r.physical[key] != "" && r.physical[key] != d.ID
+}
+
 // A statement must be free on every selected database. Scope.Matched and
 // Scope.Planned can include other releases and are never execution evidence.
 func publicationUses(events []store.DDLEvent, states map[string]string, targets []store.Database, landed landedTargets) map[string]*targetUse {
@@ -131,9 +168,13 @@ func publicationUses(events []store.DDLEvent, states map[string]string, targets 
 			continue
 		}
 		status := states[e.ProdID]
+		registrations := registrationsFor(e)
+		linked := false
 		for _, d := range targets {
 			hit, known := landed[[3]string{e.ProdID, d.InstanceID, d.DBName}]
-			if !slices.Contains(e.Targets, d.ID) || canRepublish(status) && !known {
+			changed := registrations.changed(d)
+			_, selected := registrations.ids[d.ID]
+			if !changed && (!selected || canRepublish(status) && !known) {
 				continue
 			}
 			u := result[e.TestID]
@@ -141,21 +182,21 @@ func publicationUses(events []store.DDLEvent, states map[string]string, targets 
 				u = &targetUse{used: map[int]bool{}, perDB: map[string]map[int]bool{}}
 				result[e.TestID] = u
 			}
-			u.links = append(u.links, p)
-			if (status == store.StatusExecuted || canRepublish(status)) && !hit {
-				u.unknown = true
-				continue
+			if !linked {
+				u.links = append(u.links, p)
+				linked = true
 			}
-			if p.ReleaseScope != nil && !slices.ContainsFunc(p.ReleaseScope.Matched, func(v store.PublicationTarget) bool {
-				return v.ID == d.ID && v.Instance == d.InstanceID && v.DB == d.DBName
-			}) {
+			if changed || (status == store.StatusExecuted || canRepublish(status)) && !hit {
 				u.unknown = true
 				continue
 			}
 			if !canRepublish(status) && status != store.StatusExecuted {
 				switch status {
 				case store.StatusPending, store.StatusApproved, store.StatusRunning, store.StatusScheduled, store.StatusPaused:
-					u.pending = true
+					if u.pending == nil {
+						u.pending = map[string]bool{}
+					}
+					u.pending[d.ID] = true
 				default:
 					u.unknown = true
 				}
@@ -193,8 +234,8 @@ func (u *targetUse) blocked(test store.ReleaseDDL, total int, targets []store.Da
 	if u.unknown {
 		return "unknown", "生产执行结果待核实"
 	}
-	if u.pending {
-		return "pending", "当前生产库已有工单处理中"
+	if len(u.pending) > 0 {
+		return "pending", "所选生产库已有工单处理中，请仅选择本次未占用的库"
 	}
 	if total == 0 || len(u.used) < total {
 		return "", ""
@@ -207,8 +248,51 @@ func (u *targetUse) blocked(test store.ReleaseDDL, total int, targets []store.Da
 	return "published", "当前目标全部语句已发布"
 }
 
+// Exclusions for the owner may name only the current selection. Never
+// include a previous ticket's other instances or send this with summaries.
+func (u *targetUse) targetHint(it *store.Issue, targets []store.Database, state string) string {
+	var labels []string
+	for _, d := range targets {
+		if state == "pending" && !u.pending[d.ID] || state == "mixed" && len(u.perDB[d.ID]) == 0 {
+			continue
+		}
+		if len(labels) == 4 {
+			labels = append(labels, "…")
+			break
+		}
+		names := publicationSourceLabels(it, []string{d.InstanceID})
+		labels = append(labels, strings.Join(names, " / ")+" / "+d.DBName)
+	}
+	if len(labels) == 0 {
+		return ""
+	}
+	if state == "pending" {
+		return "。在途库为 " + strings.Join(labels, "、")
+	}
+	return "。已有发布记录的库为 " + strings.Join(labels, "、")
+}
+
+func (u *targetUse) availability(t store.ReleaseDDL, parts []ddlmatch.Part, targets []store.Database, prod []ddlmatch.Part, cfg ddlmatch.Shards) (string, string) {
+	if state, reason := u.blocked(t, len(parts), targets); state != "" || u == nil {
+		return state, reason
+	}
+	// An ordinal is available only if it is free on every selected DB.
+	for i := range parts {
+		parts[i].Used = u.used[parts[i].Ord]
+	}
+	if len(u.used) > 0 && slices.ContainsFunc(targets, func(d store.Database) bool { return len(u.perDB[d.ID]) != len(u.used) }) &&
+		ddlmatch.ReusesPublished(parts, ddlmatch.Config(t.NeedRollback), prod, cfg) {
+		return "mixed", "部分库已发布本次 SQL，请按相同发布进度拆单或仅提交各库共同待发的语句"
+	}
+	return "", ""
+}
+
 func exactPublicationContent(t store.ReleaseDDL, test, prod []ddlmatch.Part, cfg ddlmatch.Shards) bool {
-	return len(prod) > 0 && ddlmatch.Config(t.NeedRollback) == cfg &&
+	return ddlmatch.Config(t.NeedRollback) == cfg && samePublicationParts(test, prod)
+}
+
+func samePublicationParts(test, prod []ddlmatch.Part) bool {
+	return len(prod) > 0 &&
 		slices.EqualFunc(test, prod, func(a, b ddlmatch.Part) bool { return a.Key == b.Key && a.Ord == b.Ord })
 }
 
@@ -219,4 +303,34 @@ func statusForMatch(t store.ReleaseDDL, state string, test, prod []ddlmatch.Part
 	return publicationStatus{No: t.TicketNo, State: state, Total: len(test)}, true
 }
 
+// The mixed exception is local and only follows a verified family,
+// service and table configuration. Never relax exact SQL disclosure.
+func publicationMatchStatus(t store.ReleaseDDL, state string, test, prod []ddlmatch.Part, cfg ddlmatch.Shards, mixed bool) (publicationStatus, bool) {
+	if mixed {
+		original := ddlmatch.Config(t.NeedRollback)
+		cfg.DB, cfg.DBPrefix = original.DB, original.DBPrefix
+	}
+	return statusForMatch(t, state, test, prod, cfg)
+}
+
 var errUsedStatement = errors.New("生产 SQL 含当前目标已发布的语句，请仅保留本次待发语句后重新核对")
+
+// Freeze execution to the current ticket, never the cumulative plan.
+func freezePublicationBatch(it *store.Issue, e store.DDLEvent, targets []store.Database, frozen map[string]bool) bool {
+	if e.Publication == nil || e.Basis != publicationHash(it, it.CurrentVersionNo) || len(targets) == 0 || len(targets) != len(e.Targets) {
+		return false
+	}
+	registrations := registrationsFor(e)
+	for _, d := range targets {
+		if _, selected := registrations.ids[d.ID]; !selected || registrations.changed(d) {
+			return false
+		}
+		frozen[d.InstanceID+"\x00"+d.DBName] = true
+	}
+	return len(frozen) == len(targets)
+}
+
+func publicationOverlap(e, other store.DDLEvent) bool {
+	return e.TestID == other.TestID && slices.ContainsFunc(e.Targets, func(k string) bool { return slices.Contains(other.Targets, k) }) &&
+		slices.ContainsFunc(e.Publication.Ordinals, func(n int) bool { return slices.Contains(other.Publication.Ordinals, n) })
+}

@@ -24,6 +24,9 @@ import (
 )
 
 type publicationCandidate struct {
+	TargetCount    int  `json:"target_count,omitempty"`
+	PriorBatch     bool `json:"prior_batch,omitempty"`
+	mixedBasis     string
 	ID             string          `json:"id"`
 	No             string          `json:"no"`
 	User           string          `json:"user"`
@@ -102,6 +105,11 @@ func missingPublicationTargets(it *store.Issue, ids []string, prefix string) err
 	if prefix != "" {
 		target = "前缀为「" + prefix + "」的数字分库"
 	}
+	sources := publicationSourceLabels(it, ids)
+	return fmt.Errorf("暂时无法关联测试工单。以下数据源在当前租户下未找到已登记的%s。\n%s\n请核对库登记和所属租户，或取消勾选不参与本次发布的数据源。", target, strings.Join(sources, "\n"))
+}
+
+func publicationSourceLabels(it *store.Issue, ids []string) []string {
 	var extra struct {
 		Sources []ddlCheckSource `json:"data_sources"`
 	}
@@ -123,17 +131,21 @@ func missingPublicationTargets(it *store.Issue, ids []string, prefix string) err
 			sources = append(sources, "实例 "+id)
 		}
 	}
-	return fmt.Errorf("暂时无法关联测试工单。以下数据源在当前租户下未找到已登记的%s。\n%s\n请核对库登记和所属租户，或取消勾选不参与本次发布的数据源。", target, strings.Join(sources, "\n"))
+	return sources
 }
 
 func (h *TicketHandler) publicationTargets(it *store.Issue, dbs []store.Database) ([]store.Database, string, error) {
+	return registeredPublicationTargets(it, dbs, h.Store.GetInstance)
+}
+
+func registeredPublicationTargets(it *store.Issue, dbs []store.Database, instance func(string) (*store.Instance, error)) ([]store.Database, string, error) {
 	var targets []store.Database
 	var missing []string
 	prefix := ddlShardDBPrefix(it.NeedRollback)
 	engine := ""
 	primary := false
 	for _, id := range ddlDataSourceIDs(it.NeedRollback, it.InstanceID) {
-		inst, e := h.Store.GetInstance(id)
+		inst, e := instance(id)
 		if e != nil || inst == nil || engine != "" && engine != inst.DBType {
 			return nil, "", errors.New("实例类型不一致")
 		}
@@ -322,6 +334,16 @@ func (h *TicketHandler) reviewPublication(c *gin.Context, it *store.Issue, ids [
 	corrections := store.ServiceCorrections(events)
 	intents := map[string]string{}
 	previous := map[string]releaseSide{}
+	history := localPublications(events, tid)
+	// Before a selection is made, only a prior numeric shard could
+	// supply additional evidence. Do not retain every historical SQL.
+	needShardHistory := false
+	for _, method := range basis {
+		if method == mixedShardBasis {
+			needShardHistory = true
+			break
+		}
+	}
 	for _, e := range events {
 		if e.Kind == "intent" {
 			intents[e.TestID] = e.Value
@@ -357,13 +379,14 @@ func (h *TicketHandler) reviewPublication(c *gin.Context, it *store.Issue, ids [
 			return
 		}
 		states[t.ID] = t.Status
-		if _, ok := previous[t.ID]; ok {
-			p := releaseSide{issue: t, group: env(&meta), engine: strings.ToLower(engine), fingerprint: changeKey(releaseSide{issue: t})}
+		group := env(&meta)
+		if _, ok := previous[t.ID]; ok || needShardHistory && group == ticketenv.CodeProd && ddlShardDBPrefix(t.NeedRollback) != "" {
+			p := releaseSide{issue: t, group: group, engine: strings.ToLower(engine), fingerprint: changeKey(releaseSide{issue: t})}
 			p.issue.SQLContent = ""
 			previous[t.ID] = p
 		}
 		d, ok := allowed[t.DatabaseID]
-		if env(&meta) != ticketenv.CodeTest {
+		if group != ticketenv.CodeTest {
 			return
 		}
 		readable := reader.canRead(t)
@@ -377,7 +400,8 @@ func (h *TicketHandler) reviewPublication(c *gin.Context, it *store.Issue, ids [
 		if !ok || t.InstanceID != d.InstanceID || t.DBName != d.DBName {
 			// Show binding problems for the same DB or shard family. An exact
 			// number must not disclose unrelated databases to a summary viewer.
-			related := t.DBName == it.DBName || sameHistoryShard(t.DBName, it.DBName)
+			_, mixed := mixedNames(t.DBName, it.DBName, "")
+			related := mixed || t.DBName == it.DBName || sameHistoryShard(t.DBName, it.DBName)
 			if preview == nil || !related && !(requested && readable) {
 				return
 			}
@@ -455,14 +479,13 @@ func (h *TicketHandler) reviewPublication(c *gin.Context, it *store.Issue, ids [
 			}
 		}
 	}
-	eligible := map[string]bool{}
+	var candidateEvents []store.DDLEvent
 	for _, t := range tests {
-		eligible[t.ID] = true
+		candidateEvents = append(candidateEvents, history[t.ID]...)
 	}
 	var attempts []string
-	for _, e := range events {
-		if e.Kind == store.PublicationKind && e.Publication != nil && e.Publication.SourceTenantID == "" && eligible[e.TestID] &&
-			(canRepublish(states[e.ProdID]) || states[e.ProdID] == store.StatusExecuted) &&
+	for _, e := range candidateEvents {
+		if (canRepublish(states[e.ProdID]) || states[e.ProdID] == store.StatusExecuted) &&
 			slices.ContainsFunc(e.Targets, func(key string) bool { return slices.Contains(keys, key) }) {
 			attempts = append(attempts, e.ProdID)
 		}
@@ -472,7 +495,7 @@ func (h *TicketHandler) reviewPublication(c *gin.Context, it *store.Issue, ids [
 	if err != nil {
 		return nil, err
 	}
-	uses := publicationUses(events, states, targets, landed)
+	uses := publicationUses(candidateEvents, states, targets, landed)
 	prodParts, parseErr := ddlmatch.Proof(it.SQLContent)
 	cfg := ddlmatch.Config(it.NeedRollback)
 	var statuses []publicationStatus
@@ -499,7 +522,7 @@ func (h *TicketHandler) reviewPublication(c *gin.Context, it *store.Issue, ids [
 			continue
 		}
 		if historical[t.ID] {
-			reject(t, "已有生产关联或处置记录，请核对发布进度", false)
+			reject(t, "已有历史补关联或变更组处置记录，请先核对原关联与发布进度", false)
 			continue
 		}
 		parts, e := ddlmatch.Proof(t.SQLContent)
@@ -507,12 +530,27 @@ func (h *TicketHandler) reviewPublication(c *gin.Context, it *store.Issue, ids [
 			reject(t, e.Error(), false)
 			continue
 		}
+		var mixed string
+		if basis[t.DatabaseID] == mixedShardBasis {
+			service := it.BizServiceID
+			if discovery != nil {
+				service = t.EffectiveServices()
+			}
+			mixed, e = mixedTest(t).proof(targets, it.NeedRollback, service, history[t.ID], func(id string) releaseSide { return previous[id] })
+			if e != nil {
+				reject(t, e.Error(), false)
+				continue
+			}
+		}
 		use := uses[t.ID]
-		state, reason := use.blocked(t, len(parts), targets)
+		state, reason := use.availability(t, parts, targets, prodParts, cfg)
 		if state != "" {
+			if preview != nil && t.Submitter == user && (state == "mixed" || state == "pending") {
+				reason += use.targetHint(it, targets, state)
+			}
 			reject(t, reason, state == "published")
 			if preview != nil && discovery == nil && ref.token == "" && user != t.Submitter && parseErr == nil {
-				if status, ok := statusForMatch(t, state, parts, prodParts, cfg); ok {
+				if status, ok := publicationMatchStatus(t, state, parts, prodParts, cfg, mixed != ""); ok {
 					if !checked {
 						checked = true
 						allowedStatus = h.Store.CheckTicketSubmitAllowed(user) == nil && h.referenceApplicant(ctx, referenceInput{it: it, targets: targets, user: user, uid: middleware.UserID(c)})
@@ -528,7 +566,6 @@ func (h *TicketHandler) reviewPublication(c *gin.Context, it *store.Issue, ids [
 		available := 0
 		for i := range parts {
 			parts[i].SummaryOnly = summaryOnly
-			parts[i].Used = use != nil && use.used[i+1]
 			if !parts[i].Used {
 				available++
 			}
@@ -537,12 +574,17 @@ func (h *TicketHandler) reviewPublication(c *gin.Context, it *store.Issue, ids [
 			reject(t, "全部语句已发布", true)
 			continue
 		}
+		if mixed != "" && (discovery == nil || strings.TrimSpace(it.SQLContent) != "") && (parseErr != nil || !mixedCandidate(parts, prodParts)) {
+			reject(t, errMixedSQL.Error(), false)
+			continue
+		}
 		item := publicationCandidate{
+			TargetCount: len(targets), PriorBatch: !summaryOnly && len(history[t.ID]) > 0, mixedBasis: mixed,
 			ID: t.ID, No: t.TicketNo, User: t.Submitter, DB: t.DBName, At: times[t.ID],
 			Mine: t.Submitter == user, Basis: publicationBasis(basis[t.DatabaseID], fallback[t.ID]),
 			SummaryOnly: summaryOnly, Available: available, Total: len(parts), ticket: t, proof: parts,
 		}
-		if parseErr == nil && discovery == nil && exactPublicationContent(t, parts, prodParts, cfg) {
+		if parseErr == nil && discovery == nil && (exactPublicationContent(t, parts, prodParts, cfg) || mixed != "" && samePublicationParts(parts, prodParts)) {
 			item.ContentMatched = len(parts)
 		}
 		if summaryOnly {
@@ -637,56 +679,13 @@ func (h *TicketHandler) reviewPublication(c *gin.Context, it *store.Issue, ids [
 	if err != nil {
 		return items, err
 	}
-	hits := analysis.Hits
-	var selectedTests []releaseSide
-	for _, t := range items {
-		if len(hits[t.ID]) == 0 {
-			continue
-		}
-		selectedTests = append(selectedTests, releaseSide{issue: t.ticket, engine: strings.ToLower(strings.TrimSpace(engine))})
-		link := &store.Publication{
-			ServiceBasis: t.ticket.Correction, TestVersion: t.ticket.CurrentVersionNo, Total: t.Total, TestHash: changeKey(releaseSide{issue: t.ticket}),
-			SummaryOnly: t.SummaryOnly,
-		}
-		for _, part := range t.proof {
-			if part.Used {
-				link.Used = append(link.Used, part.Ord)
-			}
-		}
-		for _, hit := range hits[t.ID] {
-			link.Ordinals = append(link.Ordinals, hit.Test)
-			link.Production = append(link.Production, hit.Prod)
-		}
-		it.Publications = append(it.Publications, store.DDLEvent{TenantID: tid, TestID: t.ID, Kind: store.PublicationKind, Targets: keys, Publication: link, Actor: user, Reason: "按所选测试工单核对生产 SQL", Basis: publicationHash(it, 1)})
-	}
-	const rule = "logical-v2"
-	if len(analysis.Extra) > 0 || len(analysis.Warnings) > 0 || analysis.Matched*5 < analysis.Tests*4 {
-		var versions []string
-		for _, e := range it.Publications {
-			versions = append(versions, e.TestID, e.Publication.TestHash)
-			if e.Publication.ServiceBasis != nil {
-				versions = append(versions, releaseHash(e.Publication.ServiceBasis))
-			}
-		}
-		token := releaseHash([]any{rule, tid, user, versions, keys, it.SQLContent, ticketver.CanonicalTarget(it.InstanceID, it.Domain, it.DatabaseID, it.DBName, it.NeedRollback), it.BizServiceID, analysis})
-		if preview != nil {
-			preview["confirmation"] = token
-		} else if token != confirmation {
-			return items, errors.New("请重新核对生产差异并确认提交")
-		}
-		if preview == nil {
-			it.Publications[0].Publication.Confirmation = token
-		}
-	}
-	snapshot, err := json.Marshal(analysis)
+	selectedTests, err := bindPublication(it, items, prodParts, analysis, keys, engine, user, confirmation, preview)
 	if err != nil {
 		return items, err
 	}
-	it.Publications[0].Publication.Analysis = snapshot
-	for _, e := range it.Publications {
-		e.Publication.Rule = rule
-	}
-	if preview == nil && choice == nil && slices.ContainsFunc(it.Publications, func(e store.DDLEvent) bool { return e.Publication.ServiceBasis != nil }) {
+	if preview == nil && choice == nil && slices.ContainsFunc(it.Publications, func(e store.DDLEvent) bool {
+		return e.Publication.ServiceBasis != nil || e.Publication.MixedBasis != ""
+	}) {
 		return items, errScopeChanged
 	}
 	if preview != nil || choice != nil {
@@ -705,6 +704,74 @@ func (h *TicketHandler) reviewPublication(c *gin.Context, it *store.Issue, ids [
 	}
 	return items, nil
 }
+
+// Preview and save must derive exactly the same batch from the matched
+// ordinals. Do not attach partial links if a later source fails validation.
+func bindPublication(it *store.Issue, items []publicationCandidate, prodParts []ddlmatch.Part, analysis ddlmatch.Analysis, keys []string, engine, user, confirmation string, preview gin.H) ([]releaseSide, error) {
+	tid := it.TenantID
+	var links []store.DDLEvent
+	hits := analysis.Hits
+	var selectedTests []releaseSide
+	for _, t := range items {
+		if len(hits[t.ID]) == 0 {
+			continue
+		}
+		if t.mixedBasis != "" && (len(analysis.Extra) != 0 || !mixedHitsValid(t.proof, prodParts, hits[t.ID])) {
+			return nil, errMixedSQL
+		}
+		selectedTests = append(selectedTests, releaseSide{issue: t.ticket, engine: strings.ToLower(strings.TrimSpace(engine))})
+		link := &store.Publication{
+			MixedBasis: t.mixedBasis, ServiceBasis: t.ticket.Correction, TestVersion: t.ticket.CurrentVersionNo, Total: t.Total, TestHash: changeKey(releaseSide{issue: t.ticket}),
+			SummaryOnly: t.SummaryOnly,
+		}
+		for _, part := range t.proof {
+			if part.Used {
+				link.Used = append(link.Used, part.Ord)
+			}
+		}
+		for _, hit := range hits[t.ID] {
+			link.Ordinals = append(link.Ordinals, hit.Test)
+			link.Production = append(link.Production, hit.Prod)
+		}
+		links = append(links, store.DDLEvent{TenantID: tid, TestID: t.ID, Kind: store.PublicationKind, Targets: keys, Publication: link, Actor: user, Reason: "按所选测试工单核对生产 SQL", Basis: publicationHash(it, 1)})
+	}
+	if len(links) == 0 {
+		return nil, store.ErrChangeConflict
+	}
+	const rule = "logical-v2"
+	if len(analysis.Extra) > 0 || len(analysis.Warnings) > 0 || analysis.Matched*5 < analysis.Tests*4 {
+		var versions []string
+		for _, e := range links {
+			versions = append(versions, e.TestID, e.Publication.TestHash)
+			if e.Publication.MixedBasis != "" {
+				versions = append(versions, e.Publication.MixedBasis)
+			}
+			if e.Publication.ServiceBasis != nil {
+				versions = append(versions, releaseHash(e.Publication.ServiceBasis))
+			}
+		}
+		token := releaseHash([]any{rule, tid, user, versions, keys, it.SQLContent, ticketver.CanonicalTarget(it.InstanceID, it.Domain, it.DatabaseID, it.DBName, it.NeedRollback), it.BizServiceID, analysis})
+		if preview != nil {
+			preview["confirmation"] = token
+		} else if token != confirmation {
+			return nil, errors.New("请重新核对生产差异并确认提交")
+		}
+		if preview == nil {
+			links[0].Publication.Confirmation = token
+		}
+	}
+	snapshot, err := json.Marshal(analysis)
+	if err != nil {
+		return nil, err
+	}
+	links[0].Publication.Analysis = snapshot
+	for _, e := range links {
+		e.Publication.Rule = rule
+	}
+	it.Publications = links
+	return selectedTests, nil
+}
+
 func publicationHash(it *store.Issue, v int) string {
 	return releaseHash([]string{it.DatabaseID, it.Domain, store.ChangeFingerprint(it.SQLContent, it.InstanceID, it.DBName, it.NeedRollback, it.BizServiceID, v)})
 }
@@ -766,18 +833,34 @@ func (h *TicketHandler) checkPublicationContext(ctx context.Context, it *store.I
 	if err != nil {
 		return nil, err
 	}
+	history := localPublications(events, it.TenantID)
+	priorShard := func(id string) releaseSide {
+		if ctx.Err() != nil {
+			return releaseSide{}
+		}
+		prior, err := h.Store.GetIssue(id)
+		if err != nil || prior == nil || prior.TenantID != it.TenantID || prior.IssueType != store.IssueTypeDDL {
+			return releaseSide{}
+		}
+		inst, err := h.Store.GetInstance(prior.InstanceID)
+		if err != nil || inst == nil || inst.DBType != engine {
+			return releaseSide{}
+		}
+		return releaseSide{group: env(inst), issue: store.ReleaseDDL{ID: prior.ID, TenantID: prior.TenantID, NeedRollback: prior.NeedRollback},
+			fingerprint: store.ChangeFingerprint(prior.SQLContent, prior.InstanceID, prior.DBName, prior.NeedRollback, prior.BizServiceID, prior.CurrentVersionNo)}
+	}
 	for _, e := range links {
-		if e.Publication == nil || e.Basis != publicationHash(it, it.CurrentVersionNo) || len(targets) != len(e.Targets) || times[e.TestID] == "" {
+		if times[e.TestID] == "" || !freezePublicationBatch(it, e, targets, frozen) {
 			return nil, store.ErrChangeConflict
 		}
-		for _, d := range targets {
-			if !slices.Contains(e.Targets, d.ID) {
+		for _, other := range history[e.TestID] {
+			if other.ProdID == it.ID {
+				continue
+			}
+			if slices.ContainsFunc(targets, registrationsFor(other).changed) {
 				return nil, store.ErrChangeConflict
 			}
-			frozen[d.InstanceID+"\x00"+d.DBName] = true
-		}
-		for _, other := range events {
-			if other.ProdID == it.ID || other.TestID != e.TestID || other.Publication == nil || !slices.ContainsFunc(e.Targets, func(k string) bool { return slices.Contains(other.Targets, k) }) || !slices.ContainsFunc(e.Publication.Ordinals, func(n int) bool { return slices.Contains(other.Publication.Ordinals, n) }) {
+			if !publicationOverlap(e, other) {
 				continue
 			}
 			prior, err := h.Store.GetIssue(other.ProdID)
@@ -808,6 +891,13 @@ func (h *TicketHandler) checkPublicationContext(ctx context.Context, it *store.I
 		if strict && serviceDiff(effective, it.BizServiceID) {
 			return nil, store.ErrChangeConflict
 		}
+		if basis[t.DatabaseID] == mixedShardBasis || e.Publication.MixedBasis != "" {
+			src := mixedSource{tenant: t.TenantID, id: t.ID, database: t.DatabaseID, name: t.DBName,
+				raw: t.NeedRollback, service: effective, hash: e.Publication.TestHash, version: t.CurrentVersionNo}
+			if t.Status != store.StatusExecuted || !src.verify(e, basis[t.DatabaseID], it, targets, history[t.ID], priorShard) {
+				return nil, store.ErrChangeConflict
+			}
+		}
 		if basis[t.DatabaseID] == historyShardBasis && e.Publication.Rule != "logical-v2" {
 			// Older links have no signed-off analysis for an inferred shard match.
 			return nil, store.ErrChangeConflict
@@ -835,35 +925,46 @@ func (h *TicketHandler) checkPublicationContext(ctx context.Context, it *store.I
 			return nil, store.ErrChangeConflict
 		}
 	}
-	if len(sources) > 0 {
-		prodParts, err := ddlmatch.Proof(it.SQLContent)
-		if err != nil {
-			return nil, err
-		}
-		for _, source := range sources {
-			if ddlmatch.ReusesPublished(source.Parts, configs[source.ID], prodParts, ddlmatch.Config(it.NeedRollback)) {
-				return nil, errUsedStatement
-			}
-		}
-		a, err := ddlmatch.Analyze(sources, configs, prodParts, ddlmatch.Config(it.NeedRollback))
-		if err != nil {
-			return nil, err
-		}
-		snap := links[0].Publication
-		var approved ddlmatch.Analysis
-		if json.Unmarshal(snap.Analysis, &approved) != nil {
-			return nil, store.ErrChangeConflict
-		}
-		a.Warnings = append(a.Warnings, warnings...)
-		a.Minimum = approved.Minimum
-		if a.Matched*100 < a.Tests*max(50, a.Minimum) || releaseHash(a) != releaseHash(approved) || len(sources) != len(links) {
-			return nil, store.ErrChangeConflict
-		}
-		if (len(a.Extra) > 0 || len(a.Warnings) > 0 || a.Matched*5 < a.Tests*4) && snap.Confirmation == "" {
-			return nil, errors.New("缺少差异确认，请重新提交")
-		}
+	if err := validatePublicationAnalysis(it, links, sources, configs, warnings); err != nil {
+		return nil, err
 	}
 	return frozen, nil
+}
+
+func validatePublicationAnalysis(it *store.Issue, links []store.DDLEvent, sources []ddlmatch.Source, configs map[string]ddlmatch.Shards, warnings []string) error {
+	if len(sources) == 0 {
+		return nil
+	}
+	prodParts, err := ddlmatch.Proof(it.SQLContent)
+	if err != nil {
+		return err
+	}
+	for _, source := range sources {
+		if ddlmatch.ReusesPublished(source.Parts, configs[source.ID], prodParts, ddlmatch.Config(it.NeedRollback)) {
+			return errUsedStatement
+		}
+	}
+	a, err := ddlmatch.Analyze(sources, configs, prodParts, ddlmatch.Config(it.NeedRollback))
+	if err != nil {
+		return err
+	}
+	if !validMixedAnalysis(links, sources, prodParts, a) {
+		return store.ErrChangeConflict
+	}
+	snap := links[0].Publication
+	var approved ddlmatch.Analysis
+	if json.Unmarshal(snap.Analysis, &approved) != nil {
+		return store.ErrChangeConflict
+	}
+	a.Warnings = append(a.Warnings, warnings...)
+	a.Minimum = approved.Minimum
+	if a.Matched*100 < a.Tests*max(50, a.Minimum) || releaseHash(a) != releaseHash(approved) || len(sources) != len(links) {
+		return store.ErrChangeConflict
+	}
+	if (len(a.Extra) > 0 || len(a.Warnings) > 0 || a.Matched*5 < a.Tests*4) && snap.Confirmation == "" {
+		return errors.New("缺少差异确认，请重新提交")
+	}
+	return nil
 }
 
 const historyShardBasis = "同前缀分库"
@@ -903,7 +1004,10 @@ func publicationSourceBasis(d store.Database, targets []store.Database, groups m
 		case prefix == "" && sameHistoryShard(d.DBName, target.DBName):
 			method = historyShardBasis
 		default:
-			return "库名", false
+			if _, ok := mixedNames(d.DBName, target.DBName, prefix); !ok {
+				return "库名", false
+			}
+			method = mixedShardBasis
 		}
 	}
 	return method, true
@@ -1044,6 +1148,9 @@ func publicationWarnings(w []string, no, test, prod, basis, testDB, prodDB strin
 	}
 	if basis == "分库前缀" {
 		w = append(w, no+" 按分库前缀匹配，请核对目标库范围")
+	}
+	if basis == mixedShardBasis {
+		w = append(w, fmt.Sprintf("%s 分库与基础库匹配，请确认测试库 %s 与生产库 %s 属于同一业务。本单仅执行本次选中的生产目标。", no, testDB, prodDB))
 	}
 	if basis == historyShardBasis {
 		w = append(w, fmt.Sprintf("%s 按数字后缀匹配，请确认测试库 %s 与生产库 %s 属于同一业务。关联不会扩大生产执行范围。", no, testDB, prodDB))

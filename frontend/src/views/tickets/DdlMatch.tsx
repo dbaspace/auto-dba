@@ -21,6 +21,8 @@ type Candidate = {
   at: string
   summary_only?: boolean
   content_matched?: number
+  target_count?: number
+  prior_batch?: boolean
   available?: number
   total?: number
   parts: { sql: string; used: boolean; ord: number }[] | null
@@ -195,6 +197,16 @@ export function matchHint(result: Pick<Result, 'comparison' | 'reference_incompl
   return ''
 }
 
+export function batchAvailability(t: Pick<Candidate, 'available' | 'total' | 'parts' | 'target_count' | 'prior_batch' | 'summary_only'>) {
+  const n = t.available ?? t.parts?.filter(p => !p.used).length ?? 0
+  const total = t.total ?? t.parts?.length ?? 0
+  const count = t.target_count
+  if (!count) return n < total ? '仅剩 ' + n + '/' + total + '，请核对待发 SQL' : n + '/' + total
+  const label = count === 1 ? '可发' : n < total ? '共同可发' : '均可发'
+  const progress = label + ' ' + n + '/' + total + ' 条' + (n < total ? '，请核对待发 SQL' : '')
+  return (t.prior_batch && !t.summary_only ? '此前已关联 · ' : '') + '本次 ' + count + ' 库' + progress
+}
+
 export function historyRows(items: Candidate[], excluded: Candidate[], query: string, author = 'all') {
   const names = [...new Set([...items, ...excluded].map((t) => t.user).filter(Boolean))].sort()
   const authors = [
@@ -217,26 +229,35 @@ export function historyRows(items: Candidate[], excluded: Candidate[], query: st
   return { visible, unavailable, released, matching, authors }
 }
 
+type MatchTarget = {
+  database_id: string
+  instance_id: string
+  db_name: string
+  need_rollback: string
+  domain: string
+  biz_service_id: string
+}
+
+// A service or SQL edit can preserve a local selection, but never its
+// preview. A change of production targets invalidates the selection too.
+export function publicationScopes(prod: boolean, target: MatchTarget, source: string, epoch: ReturnType<typeof getAuthEpoch>, sql: string) {
+  const { biz_service_id: service, ...database } = target
+  const scope = JSON.stringify([prod, database, source, epoch])
+  const serviceScope = JSON.stringify([scope, service])
+  return { scope, serviceScope, inputScope: JSON.stringify([serviceScope, sql]) }
+}
+
 export function useDdlMatch(
   prod: boolean,
-  target: {
-    database_id: string
-    instance_id: string
-    db_name: string
-    need_rollback: string
-    domain: string
-    biz_service_id: string
-  },
+  target: MatchTarget,
   serviceBlock: string,
   sql: string,
   source: string,
   fill: (value: string) => void,
   applyPrefix: (name: string) => void,
 ) {
-  const { biz_service_id: service, ...database } = target
   const epoch = getAuthEpoch()
-  const scope = JSON.stringify([prod, database, source, epoch])
-  const serviceScope = JSON.stringify([scope, service])
+  const { scope, serviceScope, inputScope } = publicationScopes(prod, target, source, epoch, sql)
   const verified = useRef<string>()
   const [ids, setIds] = useState<string[]>([])
   const [tab, setTab] = useState('available')
@@ -248,7 +269,7 @@ export function useDdlMatch(
   const query = search.trim().toLowerCase()
   const lookup = /^t[0-9a-f]{12}$/.test(query) ? query : ''
   const selection = publicationSelection(ids)
-  const key = JSON.stringify([serviceScope, sql, ids, lookup, revision])
+  const key = JSON.stringify([inputScope, ids, lookup, revision])
   const latestKey = useRef(key)
   useEffect(() => {
     latestKey.current = serviceBlock ? '' : key
@@ -302,10 +323,10 @@ export function useDdlMatch(
           }
           verified.current = serviceScope
         }
-        setResult({ ...data, scope: serviceScope, key })
+        setResult({ ...data, scope: inputScope, key })
       } catch {
         if (!ctrl.signal.aborted && getAuthEpoch() === epoch)
-          setResult({ scope: serviceScope, key, items: [], message: '测试工单加载失败，请重新选择数据库', valid: false })
+          setResult({ scope: inputScope, key, items: [], message: '测试工单加载失败，请重新选择数据库', valid: false })
       }
     }, 250)
     return () => {
@@ -314,12 +335,12 @@ export function useDdlMatch(
     }
   }, [key, ready])
   const pending = !ready || result?.key !== key
-  const items = result?.scope === serviceScope ? (result.items || []).filter(t => !pending || t.mine) : []
+  const items = result?.scope === inputScope ? (result.items || []).filter(t => !pending || t.mine) : []
   const warning = pending ? null : scanWarning(result)
   const selected = items.filter((t) => ids.includes(t.id))
   const summaryOnly = selected.some((t) => t.summary_only)
   const text = publicationSQL(items, ids)
-  const excluded = !pending && result?.scope === serviceScope ? statusRows(result) : []
+  const excluded = !pending && result?.scope === inputScope ? statusRows(result) : []
   const hint = !pending && result ? matchHint(result) : ''
   const { visible, unavailable, released, matching, authors } = historyRows(items, excluded, query, author)
   useEffect(() => {
@@ -342,7 +363,7 @@ export function useDdlMatch(
     if (!available) return '暂无记录'
     if (excluded.length) return '暂无可关联工单，请查看不可关联或已发布工单'
     return result?.comparison || result?.message?.includes('必须选择')
-      ? '暂无可引用的测试单。请核对生产 SQL、测试执行结果和所选库的发布进度。分批发布时请只选择本次待发的库。'
+      ? '暂无可引用的测试单。请核对库名与分库前缀、服务、生产 SQL 和测试执行结果。分批发布时请只选择本次待发的库。'
       : result?.message || '暂无可关联工单'
   }
   const apply = () => {
@@ -453,7 +474,7 @@ export function useDdlMatch(
           )}
           {available && (
             <div>
-              关联度按单张测试工单计算，覆盖率按生产 SQL 计算。同前缀分库需核对业务归属，关联不会扩大生产执行范围。
+              同一测试单可分批引用，可发布和已发布仅针对本次所选库。关联度按测试单计算，覆盖率按生产 SQL 计算。分库匹配请核对业务归属。
             </div>
           )}
           {!pending && result?.analysis && <div>已选工单合计 · <MatchSummary a={result.analysis} /></div>}
@@ -537,11 +558,7 @@ export function useDdlMatch(
             {
               title: '可发布',
               hidden: !available,
-              render: (_, t) => {
-                const n = t.available ?? t.parts?.filter(p => !p.used).length ?? 0
-                const total = t.total ?? t.parts?.length ?? 0
-                return n < total ? '仅剩 ' + n + '/' + total + '，请核对待发 SQL' : n + '/' + total
-              },
+              render: (_, t) => batchAvailability(t),
             },
           ]}
         />

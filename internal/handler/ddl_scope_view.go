@@ -110,13 +110,14 @@ func (r *releaseRow) addBoardEvent(e store.DDLEvent) {
 		audit.ActorID, audit.RequestID, audit.Digest = "", "", ""
 		e.ForceStatus = &audit
 	}
-	if e.Publication != nil && (e.Publication.ReleaseScope != nil || e.Publication.ServiceBasis != nil) {
+	if e.Publication != nil && (e.Publication.ReleaseScope != nil || e.Publication.ServiceBasis != nil || e.Publication.MixedBasis != "") {
 		if e.Publication.ReleaseScope != nil {
 			r.scopeEvents = append(r.scopeEvents, e)
 		}
 		pub := *e.Publication
 		pub.ReleaseScope = nil
 		pub.ServiceBasis = nil
+		pub.MixedBasis = ""
 		e.Publication = &pub
 	}
 	if e.Publication != nil && e.Publication.SourceTenantID != "" {
