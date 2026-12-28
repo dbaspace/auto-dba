@@ -104,6 +104,11 @@ func (d *DB) SaveDDLEvent(e DDLEvent) error {
 				return err
 			}
 		}
+		if e.Kind == "intent" {
+			if err := guardOrdinaryIntent(tx, e); err != nil {
+				return err
+			}
+		}
 		if e.Kind == "link" || e.Kind == "unlink" {
 			if err := d.guardHistoryOwnership(tx, e.TenantID, e.TestID, e.ProdID, nil); err != nil {
 				return err

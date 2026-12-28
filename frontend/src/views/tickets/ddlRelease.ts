@@ -1,4 +1,5 @@
 export type TicketRef = {
+  check_intent?: boolean
   can_edit_service?: boolean
   service_ids?: string[]
   ambiguous?: boolean
@@ -97,6 +98,7 @@ export type Release = {
   basis?: string
   can_create?: boolean
   intent?: string
+  intent_status?: string
   release_version?: string
   method?: string
   review?: boolean
@@ -136,7 +138,7 @@ export const labels: Record<string, string> = {
 
 export function statusOf(row: Release) {
   if (row.tracking && (row.removed || row.tracking_closed)) return row.tracking
-  if (row.override || row.auto_status) return row.override || row.auto_status!
+  if (row.override || row.intent_status || row.auto_status) return row.override || row.intent_status || row.auto_status!
   const testStatus = row.test_tickets?.[0]?.status
   if (row.kind === 'other' && testStatus) return labels[testStatus] || testStatus
   if (row.review) return '待核实'

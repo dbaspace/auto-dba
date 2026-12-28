@@ -34,15 +34,19 @@ func (d *DB) DDLCaseOwnership(ctx context.Context, t ReleaseDDL, production []st
 func caseOwnership(ctx context.Context, tx *sql.Tx, t ReleaseDDL, production []string) (DDLOwnership, error) {
 	var trace string
 	var actual ReleaseDDL
-	err := tx.QueryRowContext(ctx, `SELECT COALESCE(t.execute_result,''),t.created_at,COALESCE(t.instance_id,''),COALESCE(t.db_name,''),COALESCE(t.database_id,''),COALESCE(t.need_rollback,'')
+	err := tx.QueryRowContext(ctx, `SELECT COALESCE(t.execute_result,''),t.created_at,COALESCE(t.instance_id,''),COALESCE(t.db_name,''),COALESCE(t.database_id,''),COALESCE(t.need_rollback,''),CASE WHEN COALESCE(t.current_version_no,0)=0 THEN COALESCE(t.sql_content,'') ELSE '' END
  FROM tbl_issues t JOIN tbl_tenants o ON o.id=t.tenant_id AND o.status=$4
  WHERE t.tenant_id=$1 AND t.id=$2 AND t.issue_type='ddl' AND t.status='executed' AND COALESCE(t.current_version_no,0)=$3 FOR SHARE OF t,o`,
-		t.TenantID, t.ID, t.CurrentVersionNo, TenantStatusActive).Scan(&trace, &actual.CreatedAt, &actual.InstanceID, &actual.DBName, &actual.DatabaseID, &actual.NeedRollback)
+		t.TenantID, t.ID, t.CurrentVersionNo, TenantStatusActive).Scan(&trace, &actual.CreatedAt, &actual.InstanceID, &actual.DBName, &actual.DatabaseID, &actual.NeedRollback, &actual.SQLContent)
 	if err != nil {
 		return DDLOwnership{}, err
 	}
 	actual.ID, actual.TenantID, actual.CurrentVersionNo = t.ID, t.TenantID, t.CurrentVersionNo
+	submitted := actual.CreatedAt
 	original, err := loadOriginalTargets(ctx, tx, actual, trace)
+	if errors.Is(err, ErrServiceTarget) {
+		return DDLOwnership{Problem: "实际测试目标缺失、执行未全部成功或原目标与执行明细不符"}, nil
+	}
 	if err != nil {
 		return DDLOwnership{}, err
 	}
@@ -61,6 +65,9 @@ func caseOwnership(ctx context.Context, tx *sql.Tx, t ReleaseDDL, production []s
 		original = append(original, editTarget{ID: id})
 	}
 	o, err := readDDLOwnership(ctx, tx, actual, original, true)
+	if errors.Is(err, ErrServiceTarget) {
+		return DDLOwnership{Problem: "原登记库不存在、已重建或实例与库名已变化，请核实登记库 ID"}, nil
+	}
 	if err != nil {
 		return o, err
 	}
@@ -89,8 +96,13 @@ func caseOwnership(ctx context.Context, tx *sql.Tx, t ReleaseDDL, production []s
 			}
 		}
 	}
-	if t.CurrentVersionNo < 1 || len(tests) == 0 {
-		o.Problem = "原执行版本或实际测试目标无法核实"
+	switch {
+	case len(tests) == 0:
+		o.Problem = "未找到可核实的实际测试目标"
+	case t.CurrentVersionNo < 0:
+		o.Problem = "原执行版本号无效"
+	case t.CurrentVersionNo == 0 && o.Problem == "":
+		o.LegacyProof, o.Problem = legacyIntentProof(actual.SQLContent, submitted, trace, tests)
 	}
 	for _, d := range o.Targets {
 		if d.InstanceOwner != d.Owner && d.InstanceOwner != t.TenantID || d.Engine == "" || d.Env == "" {
@@ -146,7 +158,16 @@ func (d *DB) SaveDDLHandling(ctx context.Context, a TicketReviewActor, t Release
 	if v == nil || e.TestID == "" || t.ID != e.TestID || t.TenantID != e.TenantID || v.Original != e.TenantID || a.TenantID != v.Working || a.UserID != v.ActorID || a.Username != e.Actor || v.RequestID == "" || v.Digest == "" || e.Basis == "" || strings.TrimSpace(e.Reason) == "" {
 		return ErrForceStatusDenied
 	}
+	if t.CurrentVersionNo < 1 && v.Action != HistoricalIntent {
+		return ErrForceStatusDenied
+	}
 	switch v.Action {
+	case HistoricalIntent:
+		if e.Kind != "intent" || a.TenantID != t.TenantID || a.Impersonating || v.Evidence == "" ||
+			!v.Ownership.TransferredTest(t.TenantID, t.CurrentVersionNo) || e.Previous != v.PreviousIntent ||
+			!slices.Contains(HistoricalIntentValues(v.PreviousIntent), e.Value) {
+			return ErrForceStatusDenied
+		}
 	case "remove", "restore":
 		if e.Kind != "intent" || a.TenantID != t.TenantID || v.Ownership.Recipient != "" || v.Action == "remove" && e.Value != "已废弃" || v.Action == "restore" && e.Value != v.PreviousIntent {
 			return ErrForceStatusDenied
@@ -159,7 +180,11 @@ func (d *DB) SaveDDLHandling(ctx context.Context, a TicketReviewActor, t Release
 		return ErrForceStatusDenied
 	}
 	return d.withTx(func(tx *sql.Tx) error {
-		if err := d.lockPublicationTenants(ctx, tx, t.TenantID, a.TenantID); err != nil {
+		tenants := []string{t.TenantID, a.TenantID}
+		if v.Action == HistoricalIntent {
+			tenants = append(tenants, v.Ownership.Recipient)
+		}
+		if err := d.lockPublicationTenants(ctx, tx, tenants...); err != nil {
 			return err
 		}
 		if !historyAdminTx(ctx, tx, a) {
@@ -191,6 +216,11 @@ func (d *DB) SaveDDLHandling(ctx context.Context, a TicketReviewActor, t Release
 		}
 		if !current.SameRegistrations(v.Ownership) || len(current.Targets) == 0 {
 			return ErrReleaseChanged
+		}
+		if v.Action == HistoricalIntent {
+			if err := guardRemoved(ctx, tx, t.TenantID, []string{t.ID}); err != nil {
+				return err
+			}
 		}
 		var latest int64
 		var used bool
@@ -227,7 +257,7 @@ func (d *DB) LiveDDLHandling(ctx context.Context, active map[string]*DDLHandling
 	out := map[string]bool{}
 	var records []map[string]string
 	for id, v := range active {
-		if v == nil || (v.Action != "verify" && v.Action != "close") {
+		if v == nil || (v.Action != "verify" && v.Action != "close" && v.Action != HistoricalIntent) {
 			continue
 		}
 		for _, target := range v.Ownership.Targets {

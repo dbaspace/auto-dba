@@ -553,7 +553,9 @@ function ReleaseBoard() {
                     ? '按同名库及生产工单目标估算'
                     : '按同名库估算'}
             </div>
-            {detail.tracking && <Alert type="info" message={detail.tracking + ' · 原判断 ' + detail.auto_status} />}
+            {(detail.tracking || detail.intent_status) && (
+              <Alert type="info" message={[detail.tracking, detail.intent_status && '历史发布意图 · ' + detail.intent, '原判断 ' + detail.auto_status].filter(Boolean).join(' · ')} />
+            )}
             {detail.history_hint && <Alert type="info" message={detail.history_hint} description={detail.history_matches?.map((s) => <div key={s}>{s}</div>)} />}
             <CaseActions mode="transfer" row={detail} view={handling} reload={load} />
             {detail.override && (

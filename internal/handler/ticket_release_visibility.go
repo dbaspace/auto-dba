@@ -188,13 +188,20 @@ func (h *TicketHandler) visibleReleaseBoard(c *gin.Context, tid string) *release
 		}
 
 		r.Writable = !r.Removed && !r.Closed && !r.Referenced && local && !audit && (r.Kind == "test" || r.Kind == "prod")
-		r.CanCreate = !r.Removed && !r.Closed && local && (r.Writable || changeAdmin) && r.Kind == "test" && r.Override == "" && (changeAdmin || r.TestSubmitter == user)
+		r.CanCreate = !r.Removed && !r.Closed && local && (r.Writable || changeAdmin) && r.Kind == "test" && r.Override == "" && r.IntentStatus == "" && (changeAdmin || r.TestSubmitter == user)
 		for _, refs := range [][]prodTicket{r.TestTickets, r.ProdTickets} {
 			for j := range refs {
 				if !allowed[refs[j].TicketID] {
 					refs[j].Restricted = true
 					r.Restricted = true
 				}
+			}
+		}
+		if localAdmin && r.Writable && !r.Restricted {
+			for j, ref := range r.TestTickets {
+				// Tenant-filtered inventories can omit transferred registrations.
+				// Resolve the actual owner only when the intent dialog opens.
+				r.TestTickets[j].CheckIntent = ref.TargetID == ""
 			}
 		}
 		r.Inspect = mayHandle && len(r.ProdTickets) == 0 && r.singleExecutedTest()

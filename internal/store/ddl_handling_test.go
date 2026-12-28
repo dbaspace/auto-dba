@@ -61,6 +61,7 @@ func TestOfflineDDLOwnership(t *testing.T) {
 type handlingRecorder struct {
 	forceRecorder
 	production bool
+	legacy     bool
 }
 
 func (m *handlingRecorder) Connect(context.Context) (driver.Conn, error) { return m, nil }
@@ -74,11 +75,26 @@ func (m *handlingRecorder) QueryContext(ctx context.Context, q string, args []dr
 			return row("digest")
 		}
 		return &scopeRows{}, nil
+	case strings.Contains(q, "FOR SHARE OF t,i"):
+		if args[0].Value != "test" || args[1].Value != "A" {
+			return nil, errors.New("unexpected issue")
+		}
+		if m.mode == "moved" {
+			return row("B")
+		}
+		return row("A")
 	case strings.Contains(q, "t.execute_result"):
 		if m.mode == "version" {
 			return &scopeRows{}, nil
 		}
-		return row(`{"ended_at":"2026-10-27T06:11:12Z"}`, "2026-10-26T01:00:00Z", "inst", "db_report", "db", "")
+		if m.legacy {
+			trace := intentTrace
+			if m.mode == "trace" {
+				trace = strings.Replace(trace, "06:11", "07:11", 1)
+			}
+			return row(trace, "2026-10-26T01:00:00Z", "inst", "db_report", "db", "", intentSQL)
+		}
+		return row(`{"ended_at":"2026-10-27T06:11:12Z"}`, "2026-10-26T01:00:00Z", "inst", "db_report", "db", "", "")
 	case strings.Contains(q, "FROM tbl_db_revisions") && !strings.Contains(q, "concat_ws"):
 		return &ticketRows{width: 3}, nil
 	case strings.Contains(q, "SELECT d.id,d.instance_id,d.db_name,i.db_type"):

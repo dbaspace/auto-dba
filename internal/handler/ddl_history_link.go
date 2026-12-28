@@ -371,6 +371,10 @@ func historyReplay(events []store.DDLEvent, a store.TicketReviewActor, id string
 
 func (h *TicketHandler) DDLHistoryLink(c *gin.Context) {
 	c.Header("Cache-Control", "private, no-store")
+	if c.Request.Method == http.MethodGet && c.Query("kind") == "intent" {
+		h.previewDDLIntent(c)
+		return
+	}
 	if !historyAdmin(c, h.Store) {
 		c.JSON(403, gin.H{"message": "无历史工单修复权限"})
 		return
@@ -379,7 +383,7 @@ func (h *TicketHandler) DDLHistoryLink(c *gin.Context) {
 	defer cancel()
 	a := middleware.ReviewActor(c)
 	if c.Query("kind") == "handling" {
-		h.handleDDLCase(ctx, c, a)
+		h.handleDDLCase(ctx, c, a, nil)
 		return
 	}
 	tid, id := a.TenantID, c.Param("id")

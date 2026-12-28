@@ -226,6 +226,9 @@ func (r releaseRow) status() string {
 	if r.Override != "" {
 		return r.Override
 	}
+	if r.IntentStatus != "" {
+		return r.IntentStatus
+	}
 	return r.Auto
 }
 

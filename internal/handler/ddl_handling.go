@@ -114,8 +114,14 @@ func (b *releaseBoard) caseActions(r releaseRow, working string, o store.DDLOwne
 	if o.Problem != "" {
 		return nil, o.Problem
 	}
-	if len(o.Targets) == 0 || r.members[0].CurrentVersionNo < 1 {
-		return nil, "无法核实原执行版本或登记库"
+	if len(o.Targets) == 0 {
+		return nil, "缺少可核实的实际测试目标"
+	}
+	if r.members[0].CurrentVersionNo < 1 {
+		if o.TransferredTest(r.TenantID, 0) {
+			return nil, "历史单无版本号，已核对逐库成功记录。仅原租户内置 admin 可维护发布意图，不能据此办理划转或移出"
+		}
+		return nil, "历史单无版本号，无法核实划转或移出依据"
 	}
 	if r.Removed {
 		if working != r.TenantID {
@@ -160,6 +166,7 @@ func (b *releaseBoard) caseActions(r releaseRow, working string, o store.DDLOwne
 }
 
 type caseRequest struct {
+	Intent       string `json:"intent,omitempty"`
 	Action       string `json:"action"`
 	Basis        string `json:"basis"`
 	Request      string `json:"request_id"`
@@ -175,7 +182,7 @@ func (q *caseRequest) valid() bool {
 	q.Reason = strings.TrimSpace(q.Reason)
 	q.Difference = strings.TrimSpace(q.Difference)
 	q.Handoff = strings.TrimSpace(q.Handoff)
-	return q.Confirmed && q.AllTargets && len(q.Basis) == 64 && len(q.Request) >= 12 && len(q.Request) <= 100 && q.Reason != "" && len(q.Reason) <= 1000 && len(q.Difference) <= 1000 && len(q.Handoff) <= 1000 && !strings.ContainsRune(q.Request+q.Reason+q.Handoff+q.Difference, 0) &&
+	return q.Action != store.HistoricalIntent && q.Confirmed && q.AllTargets && len(q.Basis) == 64 && len(q.Request) >= 12 && len(q.Request) <= 100 && q.Reason != "" && len(q.Reason) <= 1000 && len(q.Difference) <= 1000 && len(q.Handoff) <= 1000 && !strings.ContainsRune(q.Request+q.Reason+q.Handoff+q.Difference, 0) &&
 		(q.Action != "close" || q.EndConfirmed && q.Handoff != "" && q.Difference != "")
 }
 
@@ -183,6 +190,9 @@ func (r releaseRow) handlingEvent(a store.TicketReviewActor, q caseRequest, o st
 	v := &store.DDLHandling{Action: q.Action, ActorID: a.UserID, Working: a.TenantID, Original: r.TenantID, RequestID: q.Request, Digest: releaseHash([]any{q, a.UserID, a.TenantID, r.TenantID, r.TestTicketID}), PreviousIntent: r.Intent, Evidence: r.handlingKey(), Version: r.members[0].CurrentVersionNo, Ownership: o, Handoff: q.Handoff, Difference: q.Difference}
 	e := store.DDLEvent{TenantID: r.TenantID, TestID: r.TestTicketID, Actor: a.Username, Kind: "transfer_review", Handling: v, Reason: q.Reason, Previous: r.status(), Tickets: []string{r.TestTicketNo}, Basis: q.Basis}
 	switch q.Action {
+	case store.HistoricalIntent:
+		e.Kind, e.Value, e.Previous = "intent", q.Intent, r.Intent
+		v.Evidence = r.intentEvidence()
 	case "remove":
 		e.Kind = "intent"
 		e.Value = "已废弃"
@@ -200,8 +210,11 @@ func (r releaseRow) handlingEvent(a store.TicketReviewActor, q caseRequest, o st
 	return e
 }
 
-func (h *TicketHandler) handleDDLCase(ctx context.Context, c *gin.Context, a store.TicketReviewActor) {
+func (h *TicketHandler) handleDDLCase(ctx context.Context, c *gin.Context, a store.TicketReviewActor, intent *releaseEditRequest) {
 	tid, id := strings.TrimSpace(c.Query("tenant_id")), c.Param("id")
+	if intent != nil {
+		tid, id = a.TenantID, intent.Test
+	}
 	if !serviceSession(c) || !forceSession(c, true) || tid == "" || id == "" || tid != a.TenantID && !auditScope(h.Store, c) && !h.canViewPlatformWorkbench(c) {
 		c.JSON(403, gin.H{"message": "请使用有权查看该工单的内置 admin 工作会话"})
 		return
@@ -211,7 +224,9 @@ func (h *TicketHandler) handleDDLCase(ctx context.Context, c *gin.Context, a sto
 	}
 	write := c.Request.Method == http.MethodPost
 	var q caseRequest
-	if write && (c.ShouldBindJSON(&q) != nil || !q.valid()) {
+	if intent != nil {
+		q = caseRequest{Action: store.HistoricalIntent, Intent: intent.Value, Request: intent.RequestID, Basis: intent.Basis, Reason: strings.TrimSpace(intent.Reason)}
+	} else if write && (c.ShouldBindJSON(&q) != nil || !q.valid()) {
 		c.JSON(400, gin.H{"message": "请确认全部执行目标，补全原因及交接依据"})
 		return
 	}
@@ -287,6 +302,10 @@ func (h *TicketHandler) handleDDLCase(ctx context.Context, c *gin.Context, a sto
 				o.Problem = "引擎与原工单不一致，需核实登记信息"
 			}
 		}
+		if intent != nil {
+			h.finishDDLIntent(ctx, c, a, b, r, o, used[id], rev, q, write)
+			return
+		}
 		view.Actions, view.Notice = b.caseActions(r, a.TenantID, o, used[id])
 		current, err := h.Store.BoardRevision(ctx, tid)
 		if err != nil || current != rev {
@@ -308,6 +327,10 @@ func (h *TicketHandler) handleDDLCase(ctx context.Context, c *gin.Context, a sto
 			return
 		}
 		c.JSON(200, gin.H{"saved": true})
+		return
+	}
+	if intent != nil {
+		c.JSON(409, gin.H{"message": "仅支持单张独立的已执行测试单，请先核对工单归组和生产关联"})
 		return
 	}
 	c.JSON(404, gin.H{"message": "未找到可核实的历史测试单"})

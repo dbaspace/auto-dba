@@ -1,6 +1,7 @@
-import React, { useState } from 'react'
+import React, { useEffect, useState } from 'react'
 import { Checkbox, Button, Input, Modal, Select, Space, message } from 'antd'
-import api from '../../api/request'
+import api, { getAuthEpoch } from '../../api/request'
+import { intentChoices, notifyIntentChange, type IntentPolicy, type IntentPreview } from './ddlIntent'
 import HistoryLink from './HistoryLink'
 import { ProductionDB, Release } from './ddlRelease'
 import { CorrectionProps, CorrectionRow, ForceCorrection } from './DdlForceStatus'
@@ -14,6 +15,31 @@ const names = {
   unlink: '解除关联',
 }
 type Kind = keyof typeof names
+
+type ReleaseEdit = {
+  kind: Kind
+  test: string
+  prod: string
+  targets: string[]
+  value?: string
+  reason: string
+}
+
+export async function saveReleaseEdit(
+  edit: ReleaseEdit,
+  choices: ReturnType<typeof intentChoices>,
+  epoch: number,
+  onSaved: () => Promise<void>,
+) {
+  if (epoch !== getAuthEpoch() || !edit.reason.trim()) return
+  const { kind, test, reason, value } = edit
+  if (kind === 'intent' && (value === undefined || !choices.values.includes(value))) return
+  const proof = kind === 'intent' && choices.proof
+  await api.post('/tickets/ddl-release-events', proof ? { kind, test, value, reason, ...proof } : edit, { silent: true })
+  if (epoch !== getAuthEpoch()) return
+  if (proof) notifyIntentChange()
+  await onSaved()
+}
 
 export default function ReleaseActions({
   row,
@@ -29,29 +55,62 @@ export default function ReleaseActions({
   reload: () => Promise<void>
 }) {
   const [kind, choose] = useState<Kind>()
-  const [value, setValue] = useState('')
+  const [value, setValue] = useState<string | undefined>('')
   const [prod, setProd] = useState('')
   const [test, setTest] = useState(row.test_ticket_id)
   const [ids, setIds] = useState<string[]>([])
   const [reason, setReason] = useState('')
   const [saving, setSaving] = useState(false)
+  const [preview, setPreview] = useState<IntentPreview>()
+  const epoch = getAuthEpoch()
+  const needsCheck = (id: string) => row.test_tickets.find(t => t.ticket_id === id)?.check_intent
+  const checkedTest = kind === 'intent' && needsCheck(test) ? test : ''
+  const choices = intentChoices(row, checkedTest, epoch, preview)
+  useEffect(() => {
+    if (!checkedTest) return
+    const ctrl = new AbortController()
+    const accept = (policy: IntentPolicy) => {
+      if (ctrl.signal.aborted || epoch !== getAuthEpoch()) return
+      const request = policy.basis
+        ? Array.from(crypto.getRandomValues(new Uint8Array(16)), v => v.toString(16).padStart(2, '0')).join('')
+        : ''
+      setPreview({ row, test: checkedTest, epoch, policy, request })
+    }
+    api.get<IntentPolicy>('/tickets/' + encodeURIComponent(checkedTest) + '/ddl-history-link', {
+      params: { kind: 'intent' }, signal: ctrl.signal, silent: true,
+    }).then(({ data }) => accept(data || {}))
+      .catch(e => accept({ notice: e.response?.data?.message || '核实失败，请重新打开弹窗。' }))
+    return () => ctrl.abort()
+  }, [row, checkedTest, epoch])
   function open(k: Kind, candidate = '') {
-    setValue(k === 'intent' ? row.intent || '' : row.release_version || '')
+    setPreview(undefined)
+    const initialIntent = needsCheck(row.test_ticket_id) ? undefined : row.intent || ''
+    setValue(k === 'intent' ? initialIntent : row.release_version || '')
     setProd(candidate)
     setReason('')
     setIds(row.mapping || [])
     setTest(row.test_ticket_id)
     choose(k)
   }
+  const disabled = !reason.trim() || !kind || (['link', 'unlink', 'reverse_link'].includes(kind) && !prod.trim()) ||
+    (kind === 'intent' && (value === undefined || !choices.values.includes(value)))
   async function save() {
+    if (!kind || disabled || saving) return
     setSaving(true)
     try {
-      await api.post('/tickets/ddl-release-events', { kind, test, prod, targets: ids, reason, value }, { silent: true })
-      choose(undefined)
-      message.success('已保存，正在重新核对变更')
-      await reload()
+      await saveReleaseEdit({ kind, test, prod, targets: ids, reason, value }, choices, epoch, () => {
+        setPreview(undefined)
+        choose(undefined)
+        message.success('已保存，正在重新核对变更')
+        return reload()
+      })
     } catch (e: any) {
-      message.error(e.response?.data?.message || '保存失败')
+      if (epoch !== getAuthEpoch()) return
+      const notice = e.response?.data?.message || '保存失败'
+      if (checkedTest && [400, 403, 409].includes(e.response?.status)) {
+        setPreview({ row, test, epoch, policy: { notice }, request: '' })
+      }
+      message.error(notice)
     } finally {
       setSaving(false)
     }
@@ -86,12 +145,14 @@ export default function ReleaseActions({
         <Modal
           title={names[kind]}
           open
-          onCancel={() => choose(undefined)}
+          onCancel={() => {
+            if (saving) return
+            setPreview(undefined)
+            choose(undefined)
+          }}
           onOk={save}
           confirmLoading={saving}
-          okButtonProps={{
-            disabled: !reason.trim() || (['link', 'unlink', 'reverse_link'].includes(kind) && !prod.trim()),
-          }}
+          okButtonProps={{ disabled }}
         >
           <Space direction="vertical" style={{ width: '100%' }}>
             {kind === 'reverse_link' ? (
@@ -100,16 +161,23 @@ export default function ReleaseActions({
               <Select
                 value={test}
                 style={{ width: '100%' }}
-                onChange={setTest}
+                disabled={saving}
+                onChange={id => {
+                  setPreview(undefined)
+                  if (kind === 'intent' && (checkedTest || needsCheck(id))) setValue(undefined)
+                  setTest(id)
+                }}
                 options={row.test_tickets.map((t) => ({ value: t.ticket_id, label: t.ticket_no }))}
               />
             )}
             {kind === 'intent' ? (
               <Select
                 style={{ width: '100%' }}
+                disabled={saving || !choices.values.length}
+                placeholder="选择发布意图"
                 value={value}
                 onChange={setValue}
-                options={['', '仅测试', '暂缓', '已废弃', '已替代'].map((v) => ({
+                options={choices.values.map((v) => ({
                   value: v,
                   label: v || '恢复正常',
                 }))}
@@ -155,7 +223,7 @@ export default function ReleaseActions({
                 和生产工单。明确关联后将重新判定状态。
               </div>
             )}
-            <div>仅调整版本对照，不会执行 SQL 或改变发布门禁。</div>
+            <div role="status">{choices.notice}</div>
           </Space>
         </Modal>
       )}

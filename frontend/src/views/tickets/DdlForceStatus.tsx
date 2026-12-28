@@ -7,7 +7,7 @@ const restore = '恢复自动判定'
 const choices = ['已上线', '部分执行', '未上线', '待核实']
 
 export function ordinaryCorrection(row: Release) {
-  return !row.removed && !row.tracking_closed && !!row.writable && !row.force_status_protected && !row.restricted &&
+  return !row.removed && !row.tracking_closed && !row.intent_status && !!row.writable && !row.force_status_protected && !row.restricted &&
     (row.kind !== 'prod' || row.prod_tickets?.[0]?.status === 'executed')
 }
 

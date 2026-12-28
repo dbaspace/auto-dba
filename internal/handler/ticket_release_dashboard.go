@@ -507,7 +507,15 @@ func (h *TicketHandler) EditDDLRelease(c *gin.Context) {
 	group := h.envGroupOf(c)
 	inst, err := h.Store.GetInstance(t.InstanceID)
 	production := (req.Kind == "status_override" || req.Kind == "status_reset") && inst != nil && group(inst) == ticketenv.CodeProd
-	if err != nil || inst == nil || (!production && group(inst) != ticketenv.CodeTest) || resourceTenantID(h.Store, t.InstanceID, t.DBName) != tid {
+	if req.Kind == "intent" {
+		if err != nil || inst == nil {
+			c.JSON(400, gin.H{"message": "原测试实例不存在或无法读取"})
+			return
+		}
+		if h.checkDDLIntent(c, req, t, inst, group(inst)) {
+			return
+		}
+	} else if err != nil || inst == nil || (!production && group(inst) != ticketenv.CodeTest) || resourceTenantID(h.Store, t.InstanceID, t.DBName) != tid {
 		c.JSON(400, gin.H{"message": "测试目标归属不匹配"})
 		return
 	}

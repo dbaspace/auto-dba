@@ -1,4 +1,5 @@
 import { publicationSQL, summarize } from './ddlRelease'
+import { watchIntentChanges } from './ddlIntent'
 import { ScopeReport, type ScopePreview } from './DdlScope'
 import type { DomainSource } from '../../utils/instanceSource'
 import { useEffect, useRef, useState } from 'react'
@@ -265,6 +266,11 @@ export function useDdlMatch(
   const [search, setSearch] = useState('')
   const [open, setOpen] = useState(false)
   const [revision, setRevision] = useState(0)
+  useEffect(() => watchIntentChanges(() => {
+    if (!prod || epoch !== getAuthEpoch()) return
+    setResult(undefined)
+    setRevision(n => n + 1)
+  }), [prod, epoch])
   const [result, setResult] = useState<Result & { scope: string; key: string }>()
   const query = search.trim().toLowerCase()
   const lookup = /^t[0-9a-f]{12}$/.test(query) ? query : ''

@@ -107,6 +107,13 @@ func summarizeScope(s *store.PublicationScope, e store.DDLEvent, access scopeAcc
 func (r *releaseRow) addBoardEvent(e store.DDLEvent) {
 	if e.Handling != nil {
 		switch e.Handling.Action {
+		case store.HistoricalIntent:
+			if e.Previous == "" {
+				e.Previous = "正常"
+			}
+			if e.Value == "" {
+				e.Value = "恢复正常"
+			}
 		case "remove":
 			e.Kind = "wrong_database"
 			e.Value = "已移出版本管理"

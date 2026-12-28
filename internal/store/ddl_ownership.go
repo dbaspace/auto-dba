@@ -17,10 +17,12 @@ type DDLRegistration struct {
 	Production                                                                       bool
 }
 type DDLOwnership struct {
-	Targets   []DDLRegistration
-	Executed  string
-	Recipient string
-	Problem   string
+	// Set only for unversioned tickets with complete per-target execution evidence.
+	LegacyProof string `json:"legacy_proof,omitempty"`
+	Targets     []DDLRegistration
+	Executed    string
+	Recipient   string
+	Problem     string
 }
 
 func (o DDLOwnership) Summary(tenant, working string, admin bool) string {
@@ -174,7 +176,7 @@ func readDDLOwnership(ctx context.Context, tx *sql.Tx, t ReleaseDDL, targets []e
 // A label-only rename must not strand an isolated issue. Registration IDs,
 // actual execution targets, engine, environment and ownership must still match.
 func (o DDLOwnership) SameRegistrations(prior DDLOwnership) bool {
-	return o.Problem == "" && prior.Problem == "" && o.Recipient == prior.Recipient && o.Executed == prior.Executed &&
+	return o.Problem == "" && prior.Problem == "" && o.Recipient == prior.Recipient && o.Executed == prior.Executed && o.LegacyProof == prior.LegacyProof &&
 		slices.EqualFunc(o.Targets, prior.Targets, func(a, b DDLRegistration) bool {
 			a.OwnerName, a.InstanceTenant, a.InstanceName = "", "", ""
 			b.OwnerName, b.InstanceTenant, b.InstanceName = "", "", ""

@@ -33,6 +33,7 @@ type prodDB struct {
 }
 
 type releaseRow struct {
+	IntentStatus                           string   `json:"intent_status,omitempty"`
 	Inspect                                bool     `json:"inspect_handling,omitempty"`
 	Tracking                               string   `json:"tracking,omitempty"`
 	Closed                                 bool     `json:"tracking_closed,omitempty"`
@@ -130,6 +131,7 @@ type releaseRow struct {
 }
 
 type prodTicket struct {
+	CheckIntent    bool      `json:"check_intent,omitempty"`
 	ServiceIDs     *[]string `json:"service_ids,omitempty"`
 	CanEditService bool      `json:"can_edit_service,omitempty"`
 	Ambiguous      bool      `json:"ambiguous,omitempty"`
@@ -359,6 +361,11 @@ func (h *TicketHandler) queryReleaseBoard(ctx context.Context, tid, prodID, test
 	if err != nil {
 		return nil, err
 	}
+	intents := board.historicalIntents()
+	liveIntents, err := h.Store.LiveDDLHandling(ctx, intents)
+	if err != nil {
+		return nil, err
+	}
 	normal, isolated := separateRemoved(rows, active)
 	for _, g := range isolated {
 		delete(board.byID, g.tests[0].issue.ID)
@@ -575,6 +582,7 @@ func (h *TicketHandler) queryReleaseBoard(ctx context.Context, tid, prodID, test
 			item.leads = leads.find(item)
 		}
 		item.applyHandling(active[test.ID], live[test.ID])
+		item.applyHistoricalIntent(intents[test.ID], liveIntents[test.ID])
 		out = append(out, item)
 	}
 	if testID != "" {
