@@ -3,6 +3,14 @@ import { Alert, Button, Checkbox, Input, Modal, Select, Space } from 'antd'
 import api, { getAuthEpoch } from '../../api/request'
 import { coverage, labels, Release, statusOf } from './ddlRelease'
 
+export const correctionLimit = 20
+
+export function CorrectionLimitNotice({ count }: { count: number }) {
+  return count >= correctionLimit
+    ? <Alert type="info" showIcon message={`每次最多勾选 ${correctionLimit} 条，已达上限，请取消部分勾选后再选。`} />
+    : null
+}
+
 const restore = '恢复自动判定'
 const choices = ['已上线', '部分执行', '未上线', '待核实']
 
@@ -59,7 +67,7 @@ export type ForceResult = { no: string; status: '成功' | '冲突' | '失败' |
 
 export function canForce(rows: Release[], draft: Draft) {
   const { batch, value, reason, proof, confirmed } = draft
-  if (!rows.length || rows.length > 20 || !reason.trim() || !confirmed || (!batch && rows.length !== 1)) return false
+  if (!rows.length || rows.length > correctionLimit || !reason.trim() || !confirmed || (!batch && rows.length !== 1)) return false
   if (value === restore) return !batch && allowed(rows[0], true)
   return choices.includes(value) && rows.every(row => {
     const item = proof[row.test_ticket_id]
@@ -164,13 +172,14 @@ export function ForceCorrection({ rows, initial, batch = false, close, reload, m
           value={value || undefined} disabled={saving}
           options={choices.map(v => ({ value: v, disabled: selected.some(r => statusOf(r) === v) }))}
           onChange={v => { setValue(v); confirm(false) }} />}
+        {batch && <CorrectionLimitNotice count={selected.length} />}
         <div style={{ maxHeight: '44vh', overflowY: 'auto' }}>
           {rows.map(row => {
             const id = row.test_ticket_id
             const checked = ids.includes(id)
             const same = !reset && value === statusOf(row)
             return <div key={id} style={{ paddingBlock: 10, borderBottom: '1px solid #eee' }}>
-              {batch && <Checkbox disabled={saving || same} checked={checked} onChange={e => {
+              {batch && <Checkbox disabled={saving || same || (!checked && selected.length >= correctionLimit)} checked={checked} onChange={e => {
                 confirm(false)
                 select(e.target.checked ? [...ids, id] : ids.filter(key => key !== id))
               }}>{same ? '已是目标状态' : '已核对'}</Checkbox>}

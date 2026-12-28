@@ -34,6 +34,7 @@ type PublicationTarget struct {
 }
 
 type Publication struct {
+	TableRule        string            `json:"table_rule,omitempty"`
 	MixedBasis       string            `json:"mixed_basis,omitempty"`
 	ServiceBasis     *ServiceBasis     `json:"service_basis,omitempty"`
 	SourceTenantID   string            `json:"source_tenant_id,omitempty"`

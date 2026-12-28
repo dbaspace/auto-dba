@@ -175,7 +175,7 @@ func TestOfflineDDLMixedTraceEvidence(t *testing.T) {
 				}
 				visit(tc.tenant, src.ID, tc.result)
 				return nil
-			})
+			}, "postgres")
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -188,10 +188,10 @@ func TestOfflineDDLMixedTraceEvidence(t *testing.T) {
 		})
 	}
 	fail := func(context.Context, []string, func(string, string, string)) error { return context.Canceled }
-	if out, err := mixedTraces(t.Context(), "t", []store.ReleaseDDL{src}, basis, fail); !errors.Is(err, context.Canceled) || out != nil {
+	if out, err := mixedTraces(t.Context(), "t", []store.ReleaseDDL{src}, basis, fail, "postgres"); !errors.Is(err, context.Canceled) || out != nil {
 		t.Fatal(out, err)
 	}
-	if _, err := mixedTraces(t.Context(), "t", []store.ReleaseDDL{normal}, basis, fail); err != nil {
+	if _, err := mixedTraces(t.Context(), "t", []store.ReleaseDDL{normal}, basis, fail, "postgres"); err != nil {
 		t.Fatal("normal prefixes should not load traces")
 	}
 }
@@ -232,7 +232,7 @@ func TestOfflineDDLMixedSQL(t *testing.T) {
 	}
 	items := []publicationCandidate{{ID: "a", mixedBasis: "proof", proof: parts[:1], Total: 1}, {ID: "b", proof: second, Total: 1}}
 	it := &store.Issue{SQLContent: memberSQL, TenantID: "t"}
-	if _, err := bindPublication(it, items, parts, a, []string{"eu"}, "postgres", "dev", "", gin.H{}); err != nil || len(it.Publications) != 2 || !validMixedAnalysis(it.Publications, sources, parts, a) {
+	if _, err := bindPublication(it, items, parts, a, []string{"eu"}, "postgres", "dev", "", gin.H{}); err != nil || len(it.Publications) != 2 || !validMixedAnalysis(it.Publications, sources, parts, a, nil) {
 		t.Fatal(err)
 	}
 	a.Extra = []string{"unmatched"}
@@ -496,7 +496,7 @@ func TestOfflineDDLManyProductionBatches(t *testing.T) {
 						}
 					}
 					warn := publicationWarnings(nil, src.TicketNo, src.BizServiceID, issue.BizServiceID, m, src.DBName, issue.DBName)
-					if err := validatePublicationAnalysis(issue, []store.DDLEvent{link}, sources, config, warn); err != nil {
+					if err := validatePublicationAnalysis(issue, []store.DDLEvent{link}, sources, config, warn, "postgres"); err != nil {
 						t.Fatal("recheck", err)
 					}
 					for _, d := range dest {

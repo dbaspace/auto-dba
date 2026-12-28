@@ -4,7 +4,7 @@ import api, { getAuthEpoch } from '../../api/request'
 import { intentChoices, notifyIntentChange, type IntentPolicy, type IntentPreview } from './ddlIntent'
 import HistoryLink from './HistoryLink'
 import { ProductionDB, Release } from './ddlRelease'
-import { CorrectionProps, CorrectionRow, ForceCorrection } from './DdlForceStatus'
+import { correctionLimit, CorrectionLimitNotice, CorrectionProps, CorrectionRow, ForceCorrection } from './DdlForceStatus'
 
 const names = {
   intent: '设置发布意图',
@@ -295,7 +295,9 @@ function OrdinaryCorrection({ rows, initial, close, reload, mode, batch = false 
   const [note, setNote] = useState('')
   const [saving, setSaving] = useState(false)
   const reset = value === '恢复自动判定'
+  const valid = selected.length > 0 && selected.length <= correctionLimit && !!value && !!(reason || note.trim())
   async function save() {
+    if (!valid || saving) return
     setSaving(true)
     let saved = 0
     try {
@@ -338,15 +340,16 @@ function OrdinaryCorrection({ rows, initial, close, reload, mode, batch = false 
       confirmLoading={saving}
       onOk={save}
       okText={reset ? value : '确认修正'}
-      okButtonProps={{ disabled: !selected.length || !value || (!reason && !note.trim()) }}
+      okButtonProps={{ disabled: !valid || saving }}
     >
       <Space direction="vertical" style={{ width: '100%' }}>
         {!saving && mode}
+        {batch && <CorrectionLimitNotice count={selected.length} />}
         {rows.slice(page * 5, page * 5 + 5).map((row) => (
           <div key={row.test_ticket_id} style={{ borderBottom: '1px solid #ddd', paddingBottom: 8 }}>
             {batch && (
               <Checkbox
-                disabled={saving}
+                disabled={saving || (selected.length >= correctionLimit && !selected.includes(row.test_ticket_id))}
                 checked={selected.includes(row.test_ticket_id)}
                 onChange={(e) =>
                   setSelected((prev) =>

@@ -266,3 +266,49 @@ describe('分批引用同一测试工单', () => {
     }
   })
 })
+
+describe('会员库测试单关联', () => {
+  const no = 'Teb57cb457e18'
+  const lookup = no.toLowerCase()
+  it('管理员诊断只对精确搜索可见，不进入关联和批量回填', () => {
+    const result = { items: [], comparison: 'invalid' as const, local_diagnostic: { no, reason: '测试执行证据不足' } }
+    expect(statusRows(result)).toEqual([])
+    expect(statusRows(result, lookup.slice(0, 9))).toEqual([])
+    expect(statusRows(result, 't0123456789ab')).toEqual([])
+    const rows = statusRows(result, lookup)
+    expect(rows).toHaveLength(1)
+    expect(rows[0]).toMatchObject({ no, mine: false, parts: null, summary_only: true, user: '', db: '' })
+    expect(historyRows([], rows, lookup).matching).toEqual([])
+    expect(historyRows([], rows, lookup).unavailable).toEqual(rows)
+    expect(historyRows([], rows, lookup, 'mine').unavailable).toEqual([])
+    expect(statusRows({ items: [], excluded: rows }, lookup)).toEqual([])
+  })
+  it('生产解析诊断和分表提示兼容旧接口', () => {
+    const comparison_reason = '生产 SQL 第 2 条语句（第 4 行，第 1 列）无法识别数组类型'
+    expect(matchHint({ comparison: 'invalid', comparison_reason })).toBe(comparison_reason)
+    expect(matchHint({ comparison: 'invalid' })).toContain('语句边界')
+    expect(matchHint({ comparison: 'ready', suggestion: 'tbl_customer_order_' })).toContain('tbl_customer_order_')
+  })
+  it('差异确认同时绑定表名匹配规则和原确认值', async () => {
+    const modal = vi.spyOn(Modal, 'confirm').mockReturnValue({ destroy: vi.fn(), update: vi.fn() })
+    vi.stubGlobal('React', React)
+    try {
+      const analysis: Analysis = {
+        Matched: 1, Minimum: 50, Tests: 2, Production: 2, TestSQL: 4, ProdSQL: 16,
+        Extra: ['第 2 条等 8 条 · 首次建单时的顾客身份类型值'], Remaining: ['顾客身份类型值'],
+        Hints: ['生产有 8 条列注释未匹配'], Warnings: ['测试 2 张分表 → 生产 8 张分表'], Hits: {},
+      }
+      const result = confirmPublication({ analysis, confirmation: 'token', valid: true, message: '', items: [], table_rule: 'table-family-v1' }, [], [], false, vi.fn())
+      const options = modal.mock.calls[0][0]
+      const html = renderToStaticMarkup(React.createElement('div', null, options.content))
+      expect(html).toContain('50%')
+      expect(html).toContain('生产有 8 条列注释未匹配')
+      expect(html).toContain('首次建单时的顾客身份类型值')
+      options.onOk?.()
+      expect(await result).toMatchObject({ ddl_table_match: 'table-family-v1', ddl_confirmation: 'token' })
+    } finally {
+      modal.mockRestore()
+      vi.unstubAllGlobals()
+    }
+  })
+})

@@ -27,6 +27,8 @@ type publicationCandidate struct {
 	TargetCount    int  `json:"target_count,omitempty"`
 	PriorBatch     bool `json:"prior_batch,omitempty"`
 	mixedBasis     string
+	tableConfig    ddlmatch.Shards
+	KeepProduction bool            `json:"keep_production,omitempty"`
 	ID             string          `json:"id"`
 	No             string          `json:"no"`
 	User           string          `json:"user"`
@@ -216,7 +218,7 @@ func (h *TicketHandler) PreviewPublication(c *gin.Context) {
 	}
 	it := publicationPreviewIssue(c, req)
 	preview := gin.H{}
-	items, err := h.reviewPublication(c, it, req.TestTicketIDs, "", preview, nil, nil, referenceRequest{req.IncludeReferences, req.DDLTestRef})
+	items, err := h.reviewPublication(c, it, req.TestTicketIDs, "", preview, nil, nil, referenceRequest{include: req.IncludeReferences, token: req.DDLTestRef, tableRule: req.TableRule})
 	msg := ""
 	if err != nil {
 		msg = err.Error()
@@ -320,7 +322,8 @@ func (h *TicketHandler) reviewPublication(c *gin.Context, it *store.Issue, ids [
 	}
 	allowed, basis := resolvePublicationSources(tid, engine, targets, events, ddlShardDBPrefix(it.NeedRollback), dbs, logical)
 	stage("evidence")
-	times, fallback, err := h.publicationTimes(ctx, tid)
+	problems := map[string]string{}
+	times, fallback, err := h.publicationTimes(ctx, tid, engine, problems)
 	if err != nil {
 		return nil, err
 	}
@@ -372,7 +375,14 @@ func (h *TicketHandler) reviewPublication(c *gin.Context, it *store.Issue, ids [
 	if preview != nil {
 		lookup = strings.TrimSpace(c.Query("ticket_no"))
 	}
+	diagnose := preview != nil && discovery == nil && ref.token == "" &&
+		serviceTicketNo.MatchString(strings.Replace(strings.ToLower(lookup), "t", "T", 1)) && historyAdmin(c, h.Store)
 	reject := func(t store.ReleaseDDL, reason string, published bool) {
+		if diagnose {
+			if diagnostic := localRejection(reader, lookup, t, allowed, reason, published); diagnostic != nil {
+				preview["local_diagnostic"] = diagnostic
+			}
+		}
 		if preview != nil && (discovery != nil || t.Submitter == user) {
 			excluded = append(excluded, publicationCandidate{ID: t.ID, No: t.TicketNo, User: t.Submitter, DB: t.DBName, At: times[t.ID], Mine: t.Submitter == user, Basis: basis[t.DatabaseID], Reason: reason, Published: published})
 		}
@@ -430,7 +440,15 @@ func (h *TicketHandler) reviewPublication(c *gin.Context, it *store.Issue, ids [
 			return
 		}
 		if times[t.ID] == "" {
-			reject(t, "缺少可核验的执行明细，或版本与落地记录不一致", false)
+			reason := problems[t.ID]
+			if reason == "" && t.CurrentVersionNo > 0 {
+				// Neither the exact revision nor an eligible fallback row was found.
+				reason = "测试当前版本未能与落地记录对应，请核对版本、落地状态和原执行目标"
+			}
+			if reason == "" {
+				reason = "测试执行证据不足，请核对当前版本和原目标的逐条执行明细"
+			}
+			reject(t, reason, false)
 			return
 		}
 		if intents[t.ID] != "" {
@@ -500,11 +518,15 @@ func (h *TicketHandler) reviewPublication(c *gin.Context, it *store.Issue, ids [
 		return nil, err
 	}
 	uses := publicationUses(candidateEvents, states, targets, landed)
-	prodParts, parseErr := ddlmatch.Proof(it.SQLContent)
+	prodParts, parseErr := ddlmatch.ProofForEngine(engine, it.SQLContent)
 	cfg := ddlmatch.Config(it.NeedRollback)
+	var tableTargets ddlmatch.TableTargets
+	if ref.tableRule == ddlmatch.TableRule && ref.token == "" && discovery == nil && parseErr == nil {
+		tableTargets = ddlmatch.InspectTargets(prodParts, cfg)
+	}
 	var traces map[string]string
 	if !cfg.DB && (discovery != nil || it.BizServiceID != "") {
-		traces, err = mixedTraces(ctx, tid, tests, basis, h.Store.BoardExecution)
+		traces, err = mixedTraces(ctx, tid, tests, basis, h.Store.BoardExecution, engine)
 		if err != nil {
 			return nil, err
 		}
@@ -536,11 +558,12 @@ func (h *TicketHandler) reviewPublication(c *gin.Context, it *store.Issue, ids [
 			reject(t, "已有历史补关联或变更组处置记录，请先核对原关联与发布进度", false)
 			continue
 		}
-		parts, e := ddlmatch.Proof(t.SQLContent)
+		parts, e := ddlmatch.ProofForEngine(engine, t.SQLContent)
 		if e != nil {
 			reject(t, e.Error(), false)
 			continue
 		}
+		tableConfig, tableProblem := tableTargets.Source(parts, ddlmatch.Config(t.NeedRollback))
 		var mixed string
 		if basis[t.DatabaseID] == mixedShardBasis {
 			service := it.BizServiceID
@@ -548,6 +571,13 @@ func (h *TicketHandler) reviewPublication(c *gin.Context, it *store.Issue, ids [
 				service = t.EffectiveServices()
 			}
 			src := mixedTest(t)
+			// Mixed database matching requires a full per-table match even if the
+			// ordinary tenant policy accepts a lower score.
+			if tableConfig.ToBase() && !tableConfig.EquivalentBase() {
+				reject(t, "分库与基础库匹配要求各测试分表和生产单表逐条一致，请核对列注释、内容和顺序", false)
+				continue
+			}
+			src.equivalentBase = tableConfig.EquivalentBase()
 			src.traceAt = traces[t.ID]
 			mixed, e = src.proof(targets, it.NeedRollback, service, history[t.ID], func(id string) releaseSide { return previous[id] })
 			if e != nil {
@@ -587,7 +617,15 @@ func (h *TicketHandler) reviewPublication(c *gin.Context, it *store.Issue, ids [
 			reject(t, "全部语句已发布", true)
 			continue
 		}
-		if mixed != "" && (discovery == nil || strings.TrimSpace(it.SQLContent) != "") && (parseErr != nil || !mixedCandidate(parts, prodParts)) {
+		if tableConfig.Mapped() && available < len(parts) && ddlmatch.ReusesPublished(parts, tableConfig, prodParts, cfg) {
+			reject(t, errUsedStatement.Error(), true)
+			continue
+		}
+		if mixed != "" && tableConfig.EquivalentBase() && available != len(parts) {
+			reject(t, "测试分表已有语句被占用，无法逐表核对生产单表", false)
+			continue
+		}
+		if mixed != "" && !tableConfig.EquivalentBase() && (discovery == nil || strings.TrimSpace(it.SQLContent) != "") && (parseErr != nil || !mixedCandidate(parts, prodParts)) {
 			reject(t, errMixedSQL.Error(), false)
 			continue
 		}
@@ -596,6 +634,13 @@ func (h *TicketHandler) reviewPublication(c *gin.Context, it *store.Issue, ids [
 			ID: t.ID, No: t.TicketNo, User: t.Submitter, DB: t.DBName, At: times[t.ID],
 			Mine: t.Submitter == user, Basis: candidateBasis(basis[t.DatabaseID], mixed, t.DBName, it.DBName, fallback[t.ID], summaryOnly),
 			SummaryOnly: summaryOnly, Available: available, Total: len(parts), ticket: t, proof: parts,
+		}
+		item.tableConfig = tableConfig
+		item.KeepProduction = !summaryOnly && tableTargets.DifferentTables(parts)
+		if tableConfig.Mapped() {
+			item.Basis += " · " + tableConfig.TableHint(summaryOnly)
+		} else if tableProblem != "" && !summaryOnly {
+			item.Basis += " · " + tableProblem
 		}
 		if parseErr == nil && discovery == nil && (exactPublicationContent(t, parts, prodParts, cfg) || mixed != "" && samePublicationParts(parts, prodParts)) {
 			item.ContentMatched = len(parts)
@@ -618,6 +663,7 @@ func (h *TicketHandler) reviewPublication(c *gin.Context, it *store.Issue, ids [
 				preview["comparison"] = "empty"
 			case parseErr != nil:
 				preview["comparison"] = "invalid"
+				preview["comparison_reason"] = "生产 SQL " + parseErr.Error()
 			default:
 				preview["comparison"] = "ready"
 			}
@@ -632,9 +678,12 @@ func (h *TicketHandler) reviewPublication(c *gin.Context, it *store.Issue, ids [
 	configs := map[string]ddlmatch.Shards{}
 	score := ddlmatch.Scorer(prodParts, cfg)
 	for i, t := range items {
-		configs[t.ID] = ddlmatch.Config(t.ticket.NeedRollback)
+		configs[t.ID] = t.tableConfig
 		if parseErr == nil {
 			items[i].Score, items[i].Matched, items[i].Production = score(t.proof, configs[t.ID])
+			if diagnose && !t.Mine && items[i].Matched == 0 {
+				reject(t.ticket, "生产 SQL 与测试表名、分表规则或变更内容不匹配", false)
+			}
 		}
 	}
 	if discovery != nil {
@@ -682,9 +731,8 @@ func (h *TicketHandler) reviewPublication(c *gin.Context, it *store.Issue, ids [
 	}
 	analysis, err := ddlmatch.Analyze(sources, configs, prodParts, cfg)
 	analysis.Warnings = append(analysis.Warnings, warnings...)
-	analysis.Minimum = publicationMinimum(events)
-	if analysis.Matched*100 < analysis.Tests*analysis.Minimum {
-		err = fmt.Errorf("工单关联性低，关联度不足 %d%%，请核对所选测试工单", analysis.Minimum)
+	if policyErr := applyPublicationMinimum(&analysis, events); policyErr != nil {
+		err = policyErr
 	}
 	if preview != nil {
 		preview["analysis"] = analysis
@@ -718,6 +766,14 @@ func (h *TicketHandler) reviewPublication(c *gin.Context, it *store.Issue, ids [
 	return items, nil
 }
 
+func applyPublicationMinimum(a *ddlmatch.Analysis, events []store.DDLEvent) error {
+	a.Minimum = publicationMinimum(events)
+	if a.Matched*100 < a.Tests*a.Minimum {
+		return fmt.Errorf("工单关联性低，关联度不足 %d%%，请核对所选测试工单", a.Minimum)
+	}
+	return nil
+}
+
 // Preview and save must derive exactly the same batch from the matched
 // ordinals. Do not attach partial links if a later source fails validation.
 func bindPublication(it *store.Issue, items []publicationCandidate, prodParts []ddlmatch.Part, analysis ddlmatch.Analysis, keys []string, engine, user, confirmation string, preview gin.H) ([]releaseSide, error) {
@@ -729,12 +785,12 @@ func bindPublication(it *store.Issue, items []publicationCandidate, prodParts []
 		if len(hits[t.ID]) == 0 {
 			continue
 		}
-		if t.mixedBasis != "" && (len(analysis.Extra) != 0 || !mixedHitsValid(t.proof, prodParts, hits[t.ID])) {
+		if t.mixedBasis != "" && (len(analysis.Extra) != 0 || !validMappedHits(t.tableConfig, t.proof, prodParts, hits[t.ID])) {
 			return nil, errMixedSQL
 		}
 		selectedTests = append(selectedTests, releaseSide{issue: t.ticket, engine: strings.ToLower(strings.TrimSpace(engine))})
 		link := &store.Publication{
-			MixedBasis: t.mixedBasis, ServiceBasis: t.ticket.Correction, TestVersion: t.ticket.CurrentVersionNo, Total: t.Total, TestHash: changeKey(releaseSide{issue: t.ticket}),
+			TableRule: t.tableConfig.Rule(), MixedBasis: t.mixedBasis, ServiceBasis: t.ticket.Correction, TestVersion: t.ticket.CurrentVersionNo, Total: t.Total, TestHash: changeKey(releaseSide{issue: t.ticket}),
 			SummaryOnly: t.SummaryOnly,
 		}
 		for _, part := range t.proof {
@@ -756,6 +812,12 @@ func bindPublication(it *store.Issue, items []publicationCandidate, prodParts []
 		var versions []string
 		for _, e := range links {
 			versions = append(versions, e.TestID, e.Publication.TestHash)
+			if e.Publication.TableRule != "" {
+				versions = append(versions, e.Publication.TableRule)
+				if preview != nil {
+					preview["table_rule"] = ddlmatch.TableRule
+				}
+			}
 			if e.Publication.MixedBasis != "" {
 				versions = append(versions, e.Publication.MixedBasis)
 			}
@@ -835,7 +897,7 @@ func (h *TicketHandler) checkPublicationContext(ctx context.Context, it *store.I
 	allowed, basis := resolvePublicationSources(it.TenantID, engine, targets, events, ddlShardDBPrefix(it.NeedRollback), dbs, logical)
 	env := h.tenantEnvGroup(it.TenantID)
 	frozen := map[string]bool{}
-	times, _, err := h.publicationTimes(ctx, it.TenantID)
+	times, _, err := h.publicationTimes(ctx, it.TenantID, engine, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -908,19 +970,19 @@ func (h *TicketHandler) checkPublicationContext(ctx context.Context, it *store.I
 			src := mixedSource{tenant: t.TenantID, id: t.ID, database: t.DatabaseID, name: t.DBName,
 				raw: t.NeedRollback, service: effective, hash: e.Publication.TestHash, version: t.CurrentVersionNo}
 			if strings.HasPrefix(e.Publication.MixedBasis, mixedTraceBasis) {
-				src.traceAt = legacyDDLTime(t.InstanceID, t.DBName, t.SQLContent, t.ExecuteResult)
+				src.traceAt, _ = legacyEvidence(engine, t.InstanceID, t.DBName, t.SQLContent, t.ExecuteResult)
 			}
 			if t.Status != store.StatusExecuted || !src.verify(e, basis[t.DatabaseID], it, targets, history[t.ID], priorShard) {
 				return nil, store.ErrChangeConflict
 			}
 		}
-		if basis[t.DatabaseID] == historyShardBasis && e.Publication.Rule != "logical-v2" {
+		if (basis[t.DatabaseID] == historyShardBasis || e.Publication.TableRule != "") && e.Publication.Rule != "logical-v2" {
 			// Older links have no signed-off analysis for an inferred shard match.
 			return nil, store.ErrChangeConflict
 		}
 		if e.Publication.Rule == "logical-v2" {
 			warnings = publicationWarnings(warnings, t.TicketNo, effective, it.BizServiceID, basis[t.DatabaseID], t.DBName, it.DBName)
-			parts, err := ddlmatch.Proof(t.SQLContent)
+			parts, err := ddlmatch.ProofForEngine(engine, t.SQLContent)
 			if err != nil {
 				return nil, err
 			}
@@ -941,22 +1003,37 @@ func (h *TicketHandler) checkPublicationContext(ctx context.Context, it *store.I
 			return nil, store.ErrChangeConflict
 		}
 	}
-	if err := validatePublicationAnalysis(it, links, sources, configs, warnings); err != nil {
+	if err := validatePublicationAnalysis(it, links, sources, configs, warnings, engine); err != nil {
 		return nil, err
 	}
 	return frozen, nil
 }
 
-func validatePublicationAnalysis(it *store.Issue, links []store.DDLEvent, sources []ddlmatch.Source, configs map[string]ddlmatch.Shards, warnings []string) error {
+func validatePublicationAnalysis(it *store.Issue, links []store.DDLEvent, sources []ddlmatch.Source, configs map[string]ddlmatch.Shards, warnings []string, engine string) error {
 	if len(sources) == 0 {
 		return nil
 	}
-	prodParts, err := ddlmatch.Proof(it.SQLContent)
+	prodParts, err := ddlmatch.ProofForEngine(engine, it.SQLContent)
 	if err != nil {
 		return err
 	}
-	for _, source := range sources {
-		if ddlmatch.ReusesPublished(source.Parts, configs[source.ID], prodParts, ddlmatch.Config(it.NeedRollback)) {
+	if len(links) != len(sources) {
+		return store.ErrChangeConflict
+	}
+	dst := ddlmatch.Config(it.NeedRollback)
+	tables := ddlmatch.InspectTargets(prodParts, dst)
+	for i, source := range sources {
+		if links[i].Publication == nil || links[i].TestID != source.ID {
+			return store.ErrChangeConflict
+		}
+		if rule := links[i].Publication.TableRule; rule != "" {
+			cfg, _ := tables.Source(source.Parts, configs[source.ID])
+			if cfg.Rule() != rule || links[i].Publication.Rule != "logical-v2" {
+				return store.ErrChangeConflict
+			}
+			configs[source.ID] = cfg
+		}
+		if ddlmatch.ReusesPublished(source.Parts, configs[source.ID], prodParts, dst) {
 			return errUsedStatement
 		}
 	}
@@ -964,7 +1041,7 @@ func validatePublicationAnalysis(it *store.Issue, links []store.DDLEvent, source
 	if err != nil {
 		return err
 	}
-	if !validMixedAnalysis(links, sources, prodParts, a) {
+	if !validMixedAnalysis(links, sources, prodParts, a, configs) {
 		return store.ErrChangeConflict
 	}
 	snap := links[0].Publication
@@ -1081,15 +1158,15 @@ func canRepublish(status string) bool {
 
 // Recover missing revision evidence only from a complete statement trace.
 // Never substitute another ticket's revision or write synthetic history.
-func (h *TicketHandler) publicationTimes(ctx context.Context, tid string) (map[string]string, map[string]bool, error) {
+func (h *TicketHandler) publicationTimes(ctx context.Context, tid, engine string, problems map[string]string) (map[string]string, map[string]bool, error) {
 	times, err := h.Store.MatchExecutionTimes(ctx, tid)
 	if err != nil {
 		return nil, nil, err
 	}
 	fallback := map[string]bool{}
-	rows, err := h.Store.QueryContext(ctx, `SELECT t.id,t.instance_id,t.db_name,t.sql_content,t.execute_result
+	rows, err := h.Store.QueryContext(ctx, `SELECT t.id,t.instance_id,t.db_name,t.sql_content,COALESCE(t.execute_result,'')
  FROM tbl_issues t LEFT JOIN tbl_issue_sql_versions v ON v.issue_id=t.id AND v.version_no=t.current_version_no
- WHERE t.tenant_id=? AND t.issue_type='ddl' AND t.status='executed' AND COALESCE(t.execute_result,'')<>''
+ WHERE t.tenant_id=? AND t.issue_type='ddl' AND t.status='executed'
  AND t.instance_id IS NOT NULL AND t.db_name IS NOT NULL AND t.sql_content IS NOT NULL
  AND (COALESCE(t.current_version_no,0)=0 OR ((v.issue_id IS NULL OR (v.sql_content=t.sql_content AND v.land_status='done' AND v.logical_sha<>'')) AND NOT EXISTS (
  SELECT 1 FROM tbl_db_revisions r WHERE r.issue_id=t.id AND r.version_no=t.current_version_no AND r.instance_id=t.instance_id AND r.db_name=t.db_name)))`, tid)
@@ -1102,7 +1179,14 @@ func (h *TicketHandler) publicationTimes(ctx context.Context, tid string) (map[s
 		if err := rows.Scan(&id, &inst, &db, &raw, &result); err != nil {
 			return nil, nil, err
 		}
-		if at := legacyDDLTime(inst, db, raw, result); at != "" && times[id] == "" {
+		if times[id] != "" {
+			continue
+		}
+		at, reason := legacyEvidence(engine, inst, db, raw, result)
+		if reason != "" && problems != nil {
+			problems[id] = reason
+		}
+		if at != "" {
 			times[id] = at
 			fallback[id] = true
 		}
@@ -1111,29 +1195,46 @@ func (h *TicketHandler) publicationTimes(ctx context.Context, tid string) (map[s
 }
 
 func legacyDDLTime(inst, db, raw, result string) string {
-	r := ticketexec.Parse(result)
-	if r == nil || !r.Success || r.Skipped || r.RolledBack || r.Compacted || r.FailCount != 0 || r.EndedAt == "" {
-		return ""
-	}
-	parts, err := ddlmatch.Proof(raw)
+	at, _ := legacyEvidence("", inst, db, raw, result)
+	return at
+}
+
+func legacyEvidence(engine, inst, db, raw, result string) (string, string) {
+	parts, err := ddlmatch.ProofForEngine(engine, raw)
 	if err != nil {
-		return ""
+		return "", "测试原文无法比对，" + err.Error()
+	}
+	r := ticketexec.Parse(result)
+	if r != nil && r.Compacted {
+		return "", "测试执行明细已压缩，无法逐条核验"
+	}
+	if r == nil || !r.Success || r.Skipped || r.RolledBack || r.FailCount != 0 || r.EndedAt == "" {
+		return "", "测试执行证据不足，请核对成功状态、回滚、跳过和完成时间"
 	}
 	n := 0
 	for _, rec := range r.Records {
 		if rec.InstanceID != inst || rec.DB != db {
 			continue
 		}
-		p, e := ddlmatch.Proof(rec.SQL)
-		if rec.Status != "success" || e != nil || len(p) != 1 || n >= len(parts) || p[0].Key != parts[n].Key {
-			return ""
+		if rec.Status != "success" {
+			return "", "测试明细存在未成功的语句"
+		}
+		p, e := ddlmatch.ProofForEngine(engine, rec.SQL)
+		if e != nil || len(p) != 1 {
+			return "", fmt.Sprintf("测试目标第 %d 条执行明细无法逐条解析", n+1)
+		}
+		if n >= len(parts) || p[0].Key != parts[n].Key {
+			return "", fmt.Sprintf("测试目标第 %d 条执行明细与原文内容、顺序或次数不一致", n+1)
 		}
 		n++
 	}
-	if n != len(parts) {
-		return ""
+	if n == 0 && len(r.Records) > 0 {
+		return "", "执行明细与测试原实例或原库不匹配"
 	}
-	return r.EndedAt
+	if n != len(parts) {
+		return "", fmt.Sprintf("测试原目标执行明细不足，仅能核验 %d/%d 条", n, len(parts))
+	}
+	return r.EndedAt, ""
 }
 
 func publicationBasis(method string, fallback bool) string {
@@ -1172,4 +1273,42 @@ func publicationWarnings(w []string, no, test, prod, basis, testDB, prodDB strin
 		w = append(w, fmt.Sprintf("%s 按数字后缀匹配，请确认测试库 %s 与生产库 %s 属于同一业务。关联不会扩大生产执行范围。", no, testDB, prodDB))
 	}
 	return w
+}
+
+// Project a single read-only reason. The caller checks the built-in account
+// and review role. Never return the full candidate or a free-form store error.
+type publicationRejection struct {
+	No     string `json:"no"`
+	Reason string `json:"reason"`
+}
+
+func localRejection(r publicationReader, lookup string, t store.ReleaseDDL, allowed map[string]store.Database, reason string, published bool) *publicationRejection {
+	d, ok := allowed[t.DatabaseID]
+	if !ok || !r.canRead(t) || t.Submitter == r.user || !strings.EqualFold(lookup, t.TicketNo) || !serviceTicketNo.MatchString(t.TicketNo) || t.InstanceID != d.InstanceID || t.DBName != d.DBName {
+		return nil
+	}
+	safe := "该测试工单暂不可关联，请核对执行记录、服务和所选目标"
+	switch {
+	case published:
+		safe = "当前目标已有发布记录，请核对发布范围"
+	case strings.HasPrefix(reason, "测试原文"), strings.HasPrefix(reason, "第 "):
+		safe = "测试原文无法安全比对"
+	case strings.HasPrefix(reason, "测试当前版本"):
+		safe = "测试版本未能与落地记录对应，请核对版本和落地状态"
+	case strings.HasPrefix(reason, "测试执行明细已压缩"):
+		safe = "测试执行明细已压缩，无法逐条核验"
+	case strings.HasPrefix(reason, "执行明细与测试原实例"):
+		safe = "测试执行目标不匹配"
+	case strings.HasPrefix(reason, "测试目标第"):
+		safe = "测试执行明细无法解析或与原文不一致"
+	case strings.HasPrefix(reason, "测试原目标执行明细不足"), strings.HasPrefix(reason, "测试执行证据不足"):
+		safe = "测试执行证据不足，无法逐条核验"
+	case reason == "测试执行失败", reason == "存在特殊发布意图", reason == "测试工单尚未成功执行", reason == "生产 SQL 与测试表名、分表规则或变更内容不匹配":
+		safe = reason
+	case strings.Contains(reason, "分表"):
+		safe = "分表规则或变更内容不一致，请核对表名、顺序和列注释"
+	case strings.Contains(reason, "服务"):
+		safe = "服务不匹配，请核对当前授权及有效绑定"
+	}
+	return &publicationRejection{No: t.TicketNo, Reason: safe}
 }

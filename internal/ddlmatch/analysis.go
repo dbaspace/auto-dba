@@ -11,10 +11,11 @@ import (
 )
 
 type Shards struct {
-	DB          bool   `json:"shard_db"`
-	Table       bool   `json:"shard_table"`
-	DBPrefix    string `json:"shard_db_prefix"`
-	TablePrefix string `json:"shard_table_prefix"`
+	mapping     *tableMapping // transient, never accepted from request JSON
+	DB          bool          `json:"shard_db"`
+	Table       bool          `json:"shard_table"`
+	DBPrefix    string        `json:"shard_db_prefix"`
+	TablePrefix string        `json:"shard_table_prefix"`
 }
 
 func Config(raw string) Shards { var s Shards; _ = json.Unmarshal([]byte(raw), &s); return s }
@@ -128,6 +129,9 @@ func units(parts []Part, s Shards, a *Analysis) []unit {
 			if n := number(t[i], s.TablePrefix); s.Table && n != "" {
 				physical += t[i]
 				t[i] = s.TablePrefix + "{table}"
+				if s.ToBase() {
+					t[i] = s.mapping.base
+				}
 				if v, e := strconv.Atoi(n); e == nil {
 					nums[v] = true
 				}
@@ -201,10 +205,15 @@ func Analyze(src []Source, config map[string]Shards, prod []Part, s Shards) (Ana
 	last := map[string]int{}
 	changes := map[string][]string{}
 	unrelated := false
+	mapped := false
 	for _, x := range src {
 		cfg := sourceConfig(x.Parts, config[x.ID], s)
 		if cfg.Table && !config[x.ID].Table {
 			a.Warnings = append(a.Warnings, "历史测试单按本次确认的分表前缀 "+cfg.TablePrefix+" 归并，请核对")
+		}
+		if cfg.Mapped() {
+			mapped = true
+			a.Warnings = append(a.Warnings, cfg.TableHint(true))
 		}
 		group := units(x.Parts, cfg, nil)
 		a.Tests += len(group)
@@ -232,6 +241,14 @@ func Analyze(src []Source, config map[string]Shards, prod []Part, s Shards) (Ana
 			avail[u.key] = q[1:]
 			taken[j] = true
 			a.Matched++
+			if cfg.Mapped() {
+				first := dest[j].parts[0]
+				action := "加列"
+				if strings.HasPrefix(first.Key, "COMMENT\x00") {
+					action = "列注释"
+				}
+				a.Hints = append(a.Hints, fmt.Sprintf("生产 %d 条%s与测试一致（首条序号 %d）", len(dest[j].parts), action, first.Ord))
+			}
 			if u.table != "" && last[u.table] > j {
 				a.Warnings = append(a.Warnings, "同表变更顺序与测试不同，请核对依赖")
 			}
@@ -246,6 +263,9 @@ func Analyze(src []Source, config map[string]Shards, prod []Part, s Shards) (Ana
 		if !taken[j] {
 			p := u.parts[0]
 			a.Extra = append(a.Extra, fmt.Sprintf("第 %d 条等 %d 条 · %s", p.Ord, len(u.parts), p.SQL))
+			if mapped && strings.HasPrefix(p.Key, "COMMENT\x00") {
+				a.Hints = append(a.Hints, fmt.Sprintf("生产有 %d 条列注释未匹配，请核对注释内容及目标列", len(u.parts)))
+			}
 			for _, st := range Parse(p.SQL) {
 				k := st.Table + "." + st.Object
 				if len(changes[k]) > 1 {
@@ -321,7 +341,7 @@ func ReusesPublished(test []Part, src Shards, prod []Part, dst Shards) bool {
 	}
 	for _, u := range units(prod, dst, nil) {
 		remaining[u.key]--
-		if remaining[u.key] < 0 && consumed[u.key] {
+		if (remaining[u.key] < 0 || cfg.Mapped()) && consumed[u.key] {
 			return true
 		}
 	}

@@ -56,6 +56,7 @@ func localPublications(events []store.DDLEvent, tenant string) map[string][]stor
 }
 
 type mixedSource struct {
+	equivalentBase                                 bool
 	tenant, id, database, name, raw, service, hash string
 	version                                        int
 	traceAt                                        string
@@ -111,7 +112,7 @@ func (s mixedSource) priorShard(family mixedFamily, history []store.DDLEvent, lo
 // A missing prefix or a full representative name cannot prove a shard range.
 // Fetch statement evidence only for these candidates, in the existing ID batches.
 func mixedTraces(ctx context.Context, tenant string, tests []store.ReleaseDDL, basis map[string]string,
-	read func(context.Context, []string, func(string, string, string)) error) (map[string]string, error) {
+	read func(context.Context, []string, func(string, string, string)) error, engine string) (map[string]string, error) {
 	var ids []string
 	byID := make(map[string]*store.ReleaseDDL)
 	for i := range tests {
@@ -131,7 +132,7 @@ func mixedTraces(ctx context.Context, tenant string, tests []store.ReleaseDDL, b
 	traces := make(map[string]string, len(ids))
 	err := read(ctx, ids, func(tid, id, result string) {
 		if t := byID[id]; tid == tenant && t != nil {
-			traces[id] = legacyDDLTime(t.InstanceID, t.DBName, t.SQLContent, result)
+			traces[id], _ = legacyEvidence(engine, t.InstanceID, t.DBName, t.SQLContent, result)
 		}
 	})
 	if err != nil {
@@ -208,7 +209,7 @@ func (s mixedSource) proof(targets []store.Database, prodRaw, service string, hi
 		return "", errors.New("测试与生产服务不一致，无法确认分库归属")
 	}
 	a, b := ddlmatch.Config(s.raw), ddlmatch.Config(prodRaw)
-	if a.Table != b.Table || a.Table && a.TablePrefix != b.TablePrefix {
+	if (a.Table != b.Table || a.Table && a.TablePrefix != b.TablePrefix) && !(s.equivalentBase && a.Table && !b.Table) {
 		return "", errors.New("测试与生产分表规则不一致")
 	}
 	var family mixedFamily
@@ -300,19 +301,29 @@ func (s mixedSource) verify(e store.DDLEvent, method string, it *store.Issue, ta
 		p.ReleaseScope.ProdHash != store.ChangeFingerprint(it.SQLContent, it.InstanceID, it.DBName, it.NeedRollback, it.BizServiceID, it.CurrentVersionNo) {
 		return false
 	}
+	// The frozen tag alone cannot authorize execution. validMixedAnalysis also
+	// reconstructs the full mapping and checks every pair of ordinals.
+	s.equivalentBase = p.TableRule == ddlmatch.BaseRule
 	proof, err := s.proof(targets, it.NeedRollback, it.BizServiceID, history, lookup)
 	return err == nil && proof == p.MixedBasis
 }
 
-func validMixedAnalysis(links []store.DDLEvent, sources []ddlmatch.Source, prod []ddlmatch.Part, a ddlmatch.Analysis) bool {
+func validMappedHits(cfg ddlmatch.Shards, test, prod []ddlmatch.Part, hits []ddlmatch.Hit) bool {
+	if cfg.ToBase() {
+		return cfg.CompleteBaseHits(test, prod, hits)
+	}
+	return mixedHitsValid(test, prod, hits)
+}
+
+func validMixedAnalysis(links []store.DDLEvent, sources []ddlmatch.Source, prod []ddlmatch.Part, a ddlmatch.Analysis, configs map[string]ddlmatch.Shards) bool {
 	for i, e := range links {
 		p := e.Publication
-		if p.MixedBasis == "" {
+		if p.MixedBasis == "" && p.TableRule == "" {
 			continue
 		}
 		hits := a.Hits[e.TestID]
-		if i >= len(sources) || sources[i].ID != e.TestID || p.Total != len(sources[i].Parts) || len(a.Extra) > 0 ||
-			!mixedHitsValid(sources[i].Parts, prod, hits) || len(hits) != len(p.Ordinals) || len(hits) != len(p.Production) {
+		if i >= len(sources) || sources[i].ID != e.TestID || p.Total != len(sources[i].Parts) ||
+			p.MixedBasis != "" && (len(a.Extra) > 0 || !validMappedHits(configs[e.TestID], sources[i].Parts, prod, hits)) || len(hits) != len(p.Ordinals) || len(hits) != len(p.Production) {
 			return false
 		}
 		for j, h := range hits {

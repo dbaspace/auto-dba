@@ -293,7 +293,14 @@ func (b *releaseBoard) paginate(c *gin.Context) {
 	status, completeness := q.Get("status"), q.Get("completeness")
 	b.Tenants = map[string]string{}
 	envs, services := map[string]bool{}, map[string]bool{}
+	// Older clients and the production ticket picker keep their original page size.
 	b.Limit = 20
+	if sizes := q["page_size"]; len(sizes) == 1 && q.Get("source") == "" && q.Get("candidate") == "" {
+		switch sizes[0] {
+		case "10", "30", "50", "100", "200":
+			b.Limit, _ = strconv.Atoi(sizes[0])
+		}
+	}
 	b.Scanned = 0
 	ticket := strings.TrimSpace(q.Get("ticket"))
 	exact := false

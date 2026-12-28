@@ -23,8 +23,9 @@ var errReferenceUnavailable = errors.New("匹配查询暂未完成，请稍后�
 var errReference = errors.New("测试工单已不匹配或不可用，请重新选择")
 
 type referenceRequest struct {
-	include bool
-	token   string
+	tableRule string
+	include   bool
+	token     string
 }
 type referenceInput struct {
 	frozenService             *store.ServiceBasis

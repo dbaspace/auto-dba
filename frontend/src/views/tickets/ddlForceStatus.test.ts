@@ -62,6 +62,16 @@ describe('历史状态权限和核查弹窗', () => {
     expect(renderToStaticMarkup(React.createElement(CorrectionRow, { row: saved }))).toContain('当前 已上线 · 系统判定 待提交生产单')
   })
 
+  it('大页可以选择第 200 条，单次仍限 20 条，保留每条记录的权限检查', () => {
+    const rows = Array.from({ length: 200 }, (_, i) => row(String(i + 1), i % 2 === 0))
+    const items = reviewableRows(rows, true)
+    expect(items).toHaveLength(200)
+    expect(items[199].test_ticket_id).toBe('200')
+    expect(canForce(items.slice(-20), draft)).toBe(true)
+    expect(canForce(items.slice(-21), draft)).toBe(false)
+    expect(reviewableRows([{ ...items[199], restricted: true }], true)).toEqual([])
+  })
+
   it('逐条校验依据和范围，禁止混入异租户、普通修正、空原因及重复结论', () => {
     for (const rows of [[], [first, ordinary], [saved], [first, { ...second, tenant_id: 'B' }], Array(21).fill(first)]) {
       expect(canForce(rows, draft)).toBe(false)

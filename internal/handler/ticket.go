@@ -66,6 +66,7 @@ type ticketCheckReq struct {
 }
 
 type ticketSubmitReq struct {
+	TableRule         string            `json:"ddl_table_match"`
 	ReleaseScope      *scopeChoice      `json:"ddl_scope"`
 	Confirmation      string            `json:"ddl_confirmation"`
 	DDLTestRef        string            `json:"ddl_test_ref"`
@@ -1167,7 +1168,7 @@ func (h *TicketHandler) Submit(c *gin.Context) {
 			c.JSON(400, gin.H{"message": "提交方式已更新，请刷新页面后重新提交"})
 			return
 		}
-		if _, err := h.reviewPublication(c, issue, req.TestTicketIDs, req.Confirmation, nil, nil, req.ReleaseScope, referenceRequest{token: req.DDLTestRef}); err != nil {
+		if _, err := h.reviewPublication(c, issue, req.TestTicketIDs, req.Confirmation, nil, nil, req.ReleaseScope, referenceRequest{token: req.DDLTestRef, tableRule: req.TableRule}); err != nil {
 			if errors.Is(err, errScopeChanged) {
 				c.JSON(http.StatusConflict, gin.H{"message": err.Error(), "scope_changed": true})
 				return

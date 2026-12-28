@@ -5,8 +5,9 @@ import { EyeOutlined } from '@ant-design/icons'
 import type { TableProps } from 'antd'
 import React, { useMemo, useState } from 'react'
 import { useLocation, useNavigate } from 'react-router-dom'
-import { Alert, Button, Drawer, Input, Modal, Popover, Select, Space, Table, Tag, Typography, message } from 'antd'
+import { Alert, Button, Drawer, Input, Modal, Pagination, Popover, Select, Space, Table, Tag, Typography, message } from 'antd'
 import { DdlPageCache } from './ddlPageCache'
+import { ddlPageSizeKey, ddlPageSizes, ddlStatusOptions, readDdlPageSize, saveDdlPageSize } from './ddlListDisplay'
 import api, { getAuthEpoch } from '../../api/request'
 
 import ReleaseVersions from './ReleaseVersions'
@@ -126,10 +127,10 @@ export default function DdlReleaseCheck() {
   const location = useLocation()
   const user = useAppSelector((s) => s.auth.user)
   const identity = [getAuthEpoch(), user.id, user.username, user.role, user.tenant_id, user.current_tenant]
-  return <ReleaseBoard key={JSON.stringify([...identity, location.search])} />
+  return <ReleaseBoard key={JSON.stringify([...identity, location.search])} preferenceKey={ddlPageSizeKey(user)} />
 }
 
-function ReleaseBoard() {
+function ReleaseBoard({ preferenceKey }: { preferenceKey?: string }) {
   const location = useLocation()
   const navigate = useNavigate()
   const ddlAllowed = pathAllowed('/ops/ddl', collectPaths(useAppSelector((s) => s.auth.menus)))
@@ -143,6 +144,18 @@ function ReleaseBoard() {
   const [editing, edit] = useState<{ row: Release; initial: string }>()
   const [selected, select] = useState('')
   const [page, setPage] = useState(1)
+  const [pageSize, setPageSize] = useState(() => readDdlPageSize(preferenceKey))
+  const legacyPaging = result?.limit === 20
+  function changePage(nextPage: number, size: number) {
+    select('')
+    if (!legacyPaging && size !== pageSize && ddlPageSizes.includes(size)) {
+      saveDdlPageSize(preferenceKey, size)
+      setPageSize(size)
+      setPage(1)
+      return
+    }
+    setPage(nextPage)
+  }
   const request = React.useRef(0)
   const controller = React.useRef<AbortController>()
   const cache = React.useRef(new DdlPageCache<Response>())
@@ -158,7 +171,7 @@ function ReleaseBoard() {
     const { signal } = controller.current
     if (force) cache.current.clear()
     const epoch = getAuthEpoch()
-    const key = JSON.stringify([epoch, query, page])
+    const key = JSON.stringify([epoch, query, page, pageSize])
     const prior = cache.current.get(key)
     const id = ++request.current
     setBusy(true)
@@ -166,13 +179,13 @@ function ReleaseBoard() {
       const res = await api.get('/tickets/ddl-release-check', {
         silent: true,
         signal,
-        params: { ...query, page, refresh: force ? 1 : undefined },
+        params: { ...query, page, page_size: pageSize, refresh: force ? 1 : undefined },
         headers: prior ? { 'If-None-Match': prior.etag } : {},
         validateStatus: (status) => status === 200 || (status === 304 && !!prior),
       })
       if (id !== request.current || epoch !== getAuthEpoch()) return
       const data: Response = res.status === 304 ? prior!.data : res.data
-      if (res.status === 200) cache.current.put(key, res.headers.etag, data)
+      if (res.status === 200) cache.current.put(key, res.headers.etag, data, data.data?.length || 0)
       setResult(data)
       if (data.page && data.page !== page) setPage(data.page)
       const deepLink = new URLSearchParams(location.search).get('ticket')
@@ -182,7 +195,7 @@ function ReleaseBoard() {
       }
       setError(false)
     } catch {
-      if (id === request.current) {
+      if (id === request.current && epoch === getAuthEpoch()) {
         cache.current.clear()
         setResult(undefined)
         setError(true)
@@ -201,7 +214,7 @@ function ReleaseBoard() {
   React.useEffect(() => {
     setBatch(undefined)
     edit(undefined)
-  }, [active, query, page])
+  }, [active, query, page, pageSize])
   React.useEffect(() => {
     if (active.split('?')[0] !== '/ops/ddl-release') return
     setBusy(true)
@@ -213,7 +226,7 @@ function ReleaseBoard() {
       controller.current?.abort()
       request.current++
     }
-  }, [active, query, page])
+  }, [active, query, page, pageSize])
   const rows = useMemo(
     () =>
       (result?.data || []).map((row) => ({
@@ -329,7 +342,7 @@ function ReleaseBoard() {
     },
   ]
   const pending = error || busy ? [] : reviewableRows(shown, !!canCorrect)
-  const counts = new Map(Object.entries(result?.counts || {}))
+  const counts = result?.counts || {}
   const extraCount = [
     query.tenant,
     query.env,
@@ -474,26 +487,33 @@ function ReleaseBoard() {
       )}
       {error && <Alert type="error" showIcon message={result ? '刷新失败，当前显示上次结果' : '加载失败，请重试'} />}
       <div className="ddl-counts">
-        {' '}
         {pending.length > 0 && (
-          <Button onClick={() => setBatch(pending)}>本页核查 · {pending.length}</Button>
+          <div className="ddl-review">
+            <Button onClick={() => setBatch(pending)}>本页核查 · {pending.length}</Button>
+          </div>
         )}
-        {[['', result?.scanned || 0] as const, ...counts].map(([state, n]) => (
-          <Button
-            key={state}
-            type={query.status === state ? 'primary' : 'default'}
-            onClick={() => change('status', state)}
-          >
-            {state || '全部状态'} · {n}
-          </Button>
-        ))}
-        {query.status && !counts.has(query.status) && (
-          <Button onClick={() => change('status')}>{query.status} · 0 ×</Button>
-        )}
+        <div className="ddl-status-list" role="group" aria-label="变更状态">
+          {ddlStatusOptions(counts, query.status).map(state => {
+            const selected = query.status === state
+            const count = state ? counts[state] || 0 : result?.scanned || 0
+            const clear = !!state && selected && !count
+            return (
+              <button
+                key={state}
+                type="button"
+                className="ddl-status"
+                aria-pressed={selected}
+                aria-label={clear ? '清除筛选 ' + state + ' 0' : undefined}
+                onClick={() => change('status', clear ? '' : state)}
+              >
+                {state || '全部状态'}
+                <span className="ddl-status-count">{count}</span>
+                {clear && <span aria-hidden>×</span>}
+              </button>
+            )
+          })}
+        </div>
       </div>
-      <Typography.Text type="secondary">
-        同一变更合并展示。无匹配生产库时，提交测试工单即完整。已确认发布范围的变更按计划库统计语句进度和上线状态，全部覆盖仅反映实际执行记录。
-      </Typography.Text>
       {field && (
         <Modal open title={field.title} onCancel={() => setField(undefined)} width={720} footer={null}>
           <Typography.Paragraph className="ddl-full-field" copyable={{ text: field.value }}>
@@ -512,17 +532,21 @@ function ReleaseBoard() {
           locale={{ emptyText: error ? '数据不可用' : exact
             ? <ServiceSummary key={JSON.stringify([getAuthEpoch(), exact])} no={exact} reload={load} />
             : '当前范围没有匹配的工单' }}
-          pagination={{
-            current: result?.page || page,
-            total: result?.total || 0,
-            showTotal: (n) => n + ' 条变更',
-            pageSize: 20,
-            showSizeChanger: false,
-            onChange: setPage,
-          }}
+          pagination={false}
           columns={columns}
         />
       </div>
+      <Pagination
+        className="ddl-pagination"
+        current={page}
+        total={result?.total || 0}
+        showTotal={n => '共 ' + n + ' 条变更'}
+        pageSize={legacyPaging ? 20 : pageSize}
+        pageSizeOptions={ddlPageSizes}
+        showSizeChanger={{ 'aria-label': '每页条数', showSearch: false, disabled: legacyPaging }}
+        hideOnSinglePage={false}
+        onChange={changePage}
+      />
       {editing && result && !error && (
         <StatusCorrection report={setReport} rows={[editing.row]} initial={editing.initial} close={() => edit(undefined)} reload={load} />
       )}

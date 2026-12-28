@@ -118,6 +118,11 @@ func TestBoardPageRevalidation(t *testing.T) {
 	if tag == "" || send(tag, "").Code != 304 || send(tag, "?refresh=1").Code != 200 {
 		t.Fatal("invalid revalidation")
 	}
+	page.Limit = 10
+	if send(tag, "").Code != 200 {
+		t.Fatal("reused a page with a different page size")
+	}
+	page.Limit = 0
 	page.Data[0].SQLSnippet = ""
 	page.Data[0].Restricted = true
 	if send(tag, "").Code != 200 {
@@ -159,5 +164,70 @@ func TestBoardCompletenessPages(t *testing.T) {
 	}
 	if p = filter(""); p.Total != 33 || p.Counts["待提交生产单"] != 24 || p.Counts["测试已完成"] != 4 {
 		t.Fatal(p.Total, p.Counts, p.CompletenessCounts)
+	}
+}
+
+func TestOfflineDDLBoardListPages(t *testing.T) {
+	board := &releaseBoard{}
+	for i := range 710 {
+		status, completeness := "已上线", "完整"
+		if i < 74 {
+			status, completeness = "待提交生产单", "不完整"
+		} else if i == 74 {
+			status, completeness = "执行失败", "不完整"
+		}
+		no := fmt.Sprintf("T%012d", i)
+		board.Data = append(board.Data, releaseRow{
+			Auto: status, Completeness: completeness, TestTicketID: no,
+			TestTickets: []prodTicket{{TicketNo: no, Submitter: "test"}},
+		})
+	}
+	load := func(query string) *releaseBoard {
+		c, _ := gin.CreateTestContext(httptest.NewRecorder())
+		c.Request = httptest.NewRequest("GET", "/?"+query, nil)
+		p := board.forViewer()
+		p.paginate(c)
+		return p
+	}
+	for _, tc := range []struct{ size, pages, last int }{
+		{10, 8, 4}, {30, 3, 14}, {50, 2, 24}, {100, 1, 74}, {200, 1, 74},
+	} {
+		filter := fmt.Sprintf("page_size=%d&status=待提交生产单&completeness=不完整", tc.size)
+		seen := 0
+		for page := 1; page <= tc.pages; page++ {
+			p := load(fmt.Sprintf("%s&page=%d", filter, page))
+			if p.Page != page || p.Limit != tc.size || p.Total != 74 || p.Scanned != 75 ||
+				p.Counts["执行失败"] != 1 || p.Counts["待提交生产单"] != 74 ||
+				p.CompletenessCounts["不完整"] != 74 || len(p.Data) != min(tc.size, 74-seen) {
+				t.Fatalf("size=%d page=%d: %d/%d, rows=%d, %v %v", tc.size, page, p.Page, p.Total, len(p.Data), p.Counts, p.CompletenessCounts)
+			}
+			for _, row := range p.Data {
+				if row.TestTicketID != board.Data[seen].TestTicketID {
+					t.Fatalf("size=%d unexpected row %d: %s", tc.size, seen, row.TestTicketID)
+				}
+				seen++
+			}
+		}
+		if p := load(filter + "&page=99"); seen != 74 || p.Page != tc.pages || len(p.Data) != tc.last {
+			t.Fatalf("%d: seen=%d last=%d/%d", tc.size, seen, p.Page, len(p.Data))
+		}
+	}
+	for _, query := range []string{
+		"", "page_size=", "page_size=0", "page_size=-10", "page_size=25", "page_size=201",
+		"page_size=999999999999999999999999", "page_size=x", "page_size=010", "page_size=10&page_size=30",
+		"candidate=test&page_size=200", "source=ticket&page_size=10",
+	} {
+		if p := load(query); p.Limit != 20 || len(p.Data) != 20 || p.Total != 710 {
+			t.Fatalf("unexpected fallback for %q: limit=%d rows=%d", query, p.Limit, len(p.Data))
+		}
+	}
+	if p := load("page_size=200&page=2"); len(p.Data) != 200 || p.Data[199].TestTicketID != board.Data[399].TestTicketID {
+		t.Fatal("missing last row of large page")
+	}
+	if p := load("page_size=30&ticket=T000000000709"); p.Total != 1 || p.Data[0].TestTicketID != board.Data[709].TestTicketID {
+		t.Fatal("ticket search must precede pagination")
+	}
+	if p := load("page_size=10&page=2&status=待核实"); p.Page != 1 || p.Total != 0 || len(p.Data) != 0 || p.Scanned != 710 {
+		t.Fatal("incorrect empty page")
 	}
 }

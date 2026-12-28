@@ -6,7 +6,10 @@ import { useEffect, useRef, useState } from 'react'
 import { Alert, Button, Input, Modal, Select, Space, Table, Tabs, message } from 'antd'
 import api, { getAuthEpoch } from '../../api/request'
 
+const tableRule = 'table-family-v1'
+
 type Candidate = {
+  keep_production?: boolean
   reference?: boolean
   score: number
   matched: number
@@ -106,6 +109,9 @@ export function publicationSelection(ids: string[]) {
 
 type Result = {
   comparison?: 'empty' | 'invalid' | 'ready'
+  comparison_reason?: string
+  local_diagnostic?: { no: string; reason: string }
+  table_rule?: string
   reference_incomplete?: boolean
   matched_statuses?: { no: string; state: 'pending' | 'published' | 'mixed'; total: number }[]
   referenced?: boolean
@@ -120,7 +126,7 @@ type Result = {
   message: string
 }
 
-type Approval = { ddl_scope?: { basis: string; confirmed: boolean }; ddl_confirmation?: string }
+type Approval = { ddl_table_match?: string; ddl_scope?: { basis: string; confirmed: boolean }; ddl_confirmation?: string }
 
 export async function confirmPublication(result: Result, addresses: DomainSource[], selected: DomainSource[], single: boolean, onReturn: () => void): Promise<Approval | false> {
   const scope = result.release_scope
@@ -129,6 +135,7 @@ export async function confirmPublication(result: Result, addresses: DomainSource
   const approval = (): Approval => ({
     ddl_scope: scope ? { basis: scope.basis, confirmed: scope.required } : undefined,
     ddl_confirmation: result.confirmation,
+    ...(result.table_rule === tableRule ? { ddl_table_match: tableRule } : {}),
   })
   if (!restricted && !difference) return approval()
   return new Promise<Approval | false>((resolve) => {
@@ -172,9 +179,16 @@ export function scanWarning(result?: Result) {
 }
 
 // Old servers may include other users' unfiltered exclusions. Only the
-// dedicated status projection has passed the full-input disclosure check.
-export function statusRows(result: Pick<Result, 'items' | 'excluded' | 'matched_statuses' | 'comparison'>) {
+// dedicated status and exact-number projections have passed disclosure checks.
+export function statusRows(result: Pick<Result, 'items' | 'excluded' | 'matched_statuses' | 'comparison' | 'local_diagnostic'>, lookup = '') {
   const rows = (result.excluded || []).filter(t => t.mine)
+  const diagnostic = result.local_diagnostic
+  if (diagnostic && /^t[0-9a-f]{12}$/.test(lookup) && diagnostic.no.toLowerCase() === lookup &&
+    ![...rows, ...(result.items || [])].some(t => t.no === diagnostic.no) &&
+    !result.matched_statuses?.some(t => t.no === diagnostic.no)) {
+    rows.push({ id: 'diagnostic:' + diagnostic.no, no: diagnostic.no, db: '', user: '', at: '', parts: null,
+      mine: false, summary_only: true, score: 0, matched: 0, production: 0, basis: '管理员核查', reason: diagnostic.reason })
+  }
   if (result.comparison !== 'ready') return rows
   const seen = new Set([...(result.items || []), ...rows].map(t => t.no))
   for (const { no, state, total } of result.matched_statuses || []) {
@@ -191,10 +205,11 @@ export function statusRows(result: Pick<Result, 'items' | 'excluded' | 'matched_
   return rows
 }
 
-export function matchHint(result: Pick<Result, 'comparison' | 'reference_incomplete'>) {
-  if (result.comparison === 'invalid') return '无法比对生产 SQL，请检查语句边界、引号和注释'
+export function matchHint(result: Pick<Result, 'comparison' | 'reference_incomplete' | 'comparison_reason' | 'suggestion'>) {
+  if (result.comparison === 'invalid') return result.comparison_reason || '无法比对生产 SQL，请检查语句边界、引号和注释'
   if (result.comparison === 'empty') return '请填写生产 SQL 以匹配其他人提交的测试工单'
   if (result.reference_incomplete) return '跨租户匹配暂未完成，本租户结果仍可用，请稍后重试'
+  if (result.suggestion) return '当前按表名逐条匹配。若这些表属于同一组分表，请返回表单确认分表前缀 ' + result.suggestion
   return ''
 }
 
@@ -306,7 +321,7 @@ export function useDdlMatch(
       try {
         const { data } = await api.post<Result>(
           '/tickets/ddl-match',
-          { ...target, ...selection, include_ddl_test_references: !source, sql_content: sql.trim() },
+          { ...target, ...selection, ddl_table_match: tableRule, include_ddl_test_references: !source, sql_content: sql.trim() },
           { signal: ctrl.signal, silent: true, params: lookup ? { ticket_no: lookup } : undefined },
         )
         if (ctrl.signal.aborted || getAuthEpoch() !== epoch) return
@@ -345,13 +360,14 @@ export function useDdlMatch(
   const warning = pending ? null : scanWarning(result)
   const selected = items.filter((t) => ids.includes(t.id))
   const summaryOnly = selected.some((t) => t.summary_only)
+  const keepProduction = !!sql.trim() && selected.some(t => t.keep_production)
   const text = publicationSQL(items, ids)
-  const excluded = !pending && result?.scope === inputScope ? statusRows(result) : []
+  const excluded = !pending && result?.scope === inputScope ? statusRows(result, lookup) : []
   const hint = !pending && result ? matchHint(result) : ''
   const { visible, unavailable, released, matching, authors } = historyRows(items, excluded, query, author)
   useEffect(() => {
     if (!lookup || pending || !result) return
-    const found = statusRows(result).find((t) => t.no.toLowerCase() === lookup)
+    const found = statusRows(result, lookup).find((t) => t.no.toLowerCase() === lookup)
     setTab(found ? (found.published ? 'published' : 'blocked') : 'available')
   }, [lookup, pending, result])
   const available = tab === 'available'
@@ -424,7 +440,7 @@ export function useDdlMatch(
         footer={
           <Space>
             <Button
-              disabled={summaryOnly || !text || pending || selected.length !== ids.length}
+              disabled={summaryOnly || keepProduction || !text || pending || selected.length !== ids.length}
               onClick={() =>
                 sql.trim() ? Modal.confirm({ title: '用所选测试 SQL 覆盖编辑器内容？', onOk: apply }) : apply()
               }
@@ -475,6 +491,7 @@ export function useDdlMatch(
           </Space>
           <div>{sql.trim() ? '本租户可组合多张测试单。跨租户仅可单选完整匹配的摘要，批量选择只包含本租户工单。' : '填写生产 SQL 后可查看其他人提交的匹配测试单。'}</div>
           {hint && (items.length > 0 || excluded.length > 0) && <Alert type="info" message={hint} />}
+          {keepProduction && !summaryOnly && <Alert type="info" message="测试与生产的表清单不同。请保留生产 SQL，完成选择后核对差异。" />}
           {summaryOnly && (
             <Alert type="info" message="所选工单包含仅可查看摘要的记录，可正常关联和比对。为避免遗漏，整组不自动填入 SQL。" />
           )}
