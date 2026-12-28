@@ -498,6 +498,13 @@ func (h *TicketHandler) reviewPublication(c *gin.Context, it *store.Issue, ids [
 	uses := publicationUses(candidateEvents, states, targets, landed)
 	prodParts, parseErr := ddlmatch.Proof(it.SQLContent)
 	cfg := ddlmatch.Config(it.NeedRollback)
+	var traces map[string]string
+	if !cfg.DB && (discovery != nil || it.BizServiceID != "") {
+		traces, err = mixedTraces(ctx, tid, tests, basis, h.Store.BoardExecution)
+		if err != nil {
+			return nil, err
+		}
+	}
 	var statuses []publicationStatus
 	var checked, allowedStatus bool
 	var items []publicationCandidate
@@ -536,7 +543,9 @@ func (h *TicketHandler) reviewPublication(c *gin.Context, it *store.Issue, ids [
 			if discovery != nil {
 				service = t.EffectiveServices()
 			}
-			mixed, e = mixedTest(t).proof(targets, it.NeedRollback, service, history[t.ID], func(id string) releaseSide { return previous[id] })
+			src := mixedTest(t)
+			src.traceAt = traces[t.ID]
+			mixed, e = src.proof(targets, it.NeedRollback, service, history[t.ID], func(id string) releaseSide { return previous[id] })
 			if e != nil {
 				reject(t, e.Error(), false)
 				continue
@@ -581,7 +590,7 @@ func (h *TicketHandler) reviewPublication(c *gin.Context, it *store.Issue, ids [
 		item := publicationCandidate{
 			TargetCount: len(targets), PriorBatch: !summaryOnly && len(history[t.ID]) > 0, mixedBasis: mixed,
 			ID: t.ID, No: t.TicketNo, User: t.Submitter, DB: t.DBName, At: times[t.ID],
-			Mine: t.Submitter == user, Basis: publicationBasis(basis[t.DatabaseID], fallback[t.ID]),
+			Mine: t.Submitter == user, Basis: candidateBasis(basis[t.DatabaseID], mixed, t.DBName, it.DBName, fallback[t.ID], summaryOnly),
 			SummaryOnly: summaryOnly, Available: available, Total: len(parts), ticket: t, proof: parts,
 		}
 		if parseErr == nil && discovery == nil && (exactPublicationContent(t, parts, prodParts, cfg) || mixed != "" && samePublicationParts(parts, prodParts)) {
@@ -894,6 +903,9 @@ func (h *TicketHandler) checkPublicationContext(ctx context.Context, it *store.I
 		if basis[t.DatabaseID] == mixedShardBasis || e.Publication.MixedBasis != "" {
 			src := mixedSource{tenant: t.TenantID, id: t.ID, database: t.DatabaseID, name: t.DBName,
 				raw: t.NeedRollback, service: effective, hash: e.Publication.TestHash, version: t.CurrentVersionNo}
+			if strings.HasPrefix(e.Publication.MixedBasis, mixedTraceBasis) {
+				src.traceAt = legacyDDLTime(t.InstanceID, t.DBName, t.SQLContent, t.ExecuteResult)
+			}
 			if t.Status != store.StatusExecuted || !src.verify(e, basis[t.DatabaseID], it, targets, history[t.ID], priorShard) {
 				return nil, store.ErrChangeConflict
 			}

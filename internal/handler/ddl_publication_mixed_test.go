@@ -1,7 +1,9 @@
 package handler
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -15,7 +17,13 @@ import (
 )
 
 const memberPrefix = `{"shard_db":true,"shard_db_prefix":"db_member_"}`
+const memberNumericPrefix = `{"shard_db":true,"shard_db_prefix":"db_member_0"}`
+const memberMissingPrefix = `{"shard_db":true}`
+const memberFullPrefix = `{"shard_db":true,"shard_db_prefix":"db_member_000"}`
 const memberSQL = "ALTER TABLE public.member ADD COLUMN flag boolean; COMMENT ON COLUMN public.member.flag IS 'member';"
+const memberTrace = `{"success":true,"ended_at":"2026-12-16T03:46:00Z","records":[
+{"instance_id":"test","db":"db_member_000","sql":"ALTER TABLE public.member ADD COLUMN flag boolean;","status":"success"},
+{"instance_id":"test","db":"db_member_000","sql":"COMMENT ON COLUMN public.member.flag IS 'member';","status":"success"}]}`
 
 func memberTest(name, raw, service string) store.ReleaseDDL {
 	return store.ReleaseDDL{ID: "ff091f19-32bf-49ab-a2c1-44b802f79101", TicketNo: "T46ce81ccbe98", TenantID: "t", InstanceID: "test", DatabaseID: "source",
@@ -30,6 +38,21 @@ func TestOfflineDDLMixedEligibility(t *testing.T) {
 		{"db_member_00", "db_member", "", "", "s", "s", true},
 		{"db_member", "db_member_01", "", memberPrefix, "s", "s", true},
 		{"db_member_00", "db_member", memberPrefix, "", "", "", true},
+		{"db_member_000", "db_member", memberNumericPrefix, "", "member-system", "member-system", true},
+		{"db_member_001", "db_member", `{"shard_db":true,"shard_db_prefix":"db_member_00"}`, `{"shard_db":false,"shard_db_prefix":"db_member_"}`, "", "", true},
+		{"db_member_000", "db_member", memberNumericPrefix, `{"shard_db":true}`, "s", "s", false},
+		{"db_member_000", "db_member", memberNumericPrefix, `{"shard_db":"false"}`, "s", "s", false},
+		{"db_member_000", "db_member", memberNumericPrefix, `{"shard_table":true,"shard_table_prefix":"member_"}`, "s", "s", false},
+		{"db_member_000", "db_member_other", memberNumericPrefix, "", "s", "s", false},
+		{"db_member_000", "DB_MEMBER", memberNumericPrefix, "", "s", "s", false},
+		{"db_member_000", "db_member", memberFullPrefix, "", "s", "s", false},
+		{"db_member_000", "db_member", memberMissingPrefix, "", "s", "s", false},
+		{"db_member_000", "db_member", memberNumericPrefix, "", "s", "other", false},
+		{"db_member_100", "db_member", memberNumericPrefix, "", "s", "s", false},
+		{"db_member_000", "db_member", `{"shard_db":true,"shard_db_prefix":"db_mem"}`, "", "s", "s", false},
+		{"db_member_2026", "db_member", `{"shard_db":true,"shard_db_prefix":"db_member_2"}`, "", "s", "s", false},
+		{"db_member000", "db_member", `{"shard_db":true,"shard_db_prefix":"db_member0"}`, "", "s", "s", false},
+		{"db_member2_007", "db_member2", `{"shard_db":true,"shard_db_prefix":"db_member2_0"}`, "", "s", "s", true},
 		{"db_member_00", "db_member", memberPrefix, "", "s", "other", false},
 		{"db_member_00", "db_member", "", "", "", "", false},
 		{"db_member_00", "db_members", "", "", "s", "s", false},
@@ -72,6 +95,104 @@ func TestOfflineDDLMixedEligibility(t *testing.T) {
 	targets[1].DBName = "db_member_other"
 	if _, ok := publicationSourceBasis(src, targets, nil, nil, ""); ok {
 		t.Fatal("partial target match")
+	}
+}
+
+func TestOfflineDDLMixedPrefixEvidence(t *testing.T) {
+	targets := []store.Database{{ID: "eu", DBName: "db_member"}}
+	for _, prefix := range []string{"db_member", "db_member_", "db_member_0", "db_member_00"} {
+		s := mixedTest(memberTest("db_member_000", strings.Replace(memberPrefix, "db_member_", prefix, 1), "s"))
+		got, err := s.proof(targets, "", "s", nil, nil)
+		if err != nil {
+			t.Fatal(prefix, err)
+		}
+		if prefix == "db_member" || prefix == "db_member_" {
+			if got != releaseHash([]string{"mixed-db-v1", s.tenant, s.id, s.database, s.hash, "db_member", "s", "s", "test-prefix"}) {
+				t.Fatal("old evidence changed", prefix)
+			}
+		} else if !strings.HasPrefix(got, mixedNumericBasis) {
+			t.Fatal("missing versioned numeric evidence", prefix)
+		} else if candidateBasis(mixedShardBasis, got, s.name, targets[0].DBName, false, false) != "测试分库 db_member_000 → 生产单库 db_member" {
+			t.Fatal("missing database comparison")
+		}
+		if candidateBasis(mixedShardBasis, got, s.name, targets[0].DBName, false, true) != mixedShardBasis {
+			t.Fatal("unexpected comparison in summary")
+		}
+	}
+	bad := mixedTest(memberTest("db_member_000", strings.Replace(memberNumericPrefix, "_0", "_1", 1), "s"))
+	bad.traceAt = "complete"
+	if _, err := bad.proof(targets, "", "s", nil, nil); err == nil || !strings.Contains(err.Error(), "db_member_1") || !strings.Contains(err.Error(), bad.name) {
+		t.Fatal("conflicting prefix must be explained, never overridden", err)
+	}
+}
+
+func TestOfflineDDLMixedExactProductionTargets(t *testing.T) {
+	it := &store.Issue{TenantID: "t", InstanceID: "eu", DatabaseID: "eu-base", DBName: "db_member",
+		NeedRollback: `{"shard_db":false,"shard_db_prefix":"db_member_","data_source_ids":["eu","us"]}`}
+	lookup := func(id string) (*store.Instance, error) { return &store.Instance{ID: id, DBType: "postgres"}, nil }
+	dbs := []store.Database{
+		{ID: "eu-base", InstanceID: "eu", DBName: "db_member"},
+		{ID: "eu-shard", InstanceID: "eu", DBName: "db_member_000"},
+		{ID: "us-shard", InstanceID: "us", DBName: "db_member_001"},
+		{ID: "other-base", InstanceID: "other", DBName: "db_member"},
+	}
+	if targets, _, err := registeredPublicationTargets(it, dbs, lookup); err == nil || len(targets) > 0 {
+		t.Fatal("missing US base must block the entire batch", targets, err)
+	}
+	dbs = append(dbs, store.Database{ID: "us-base", InstanceID: "us", DBName: "db_member"})
+	targets, _, err := registeredPublicationTargets(it, dbs, lookup)
+	if err != nil || len(targets) != 2 || targets[0].ID != "eu-base" || targets[1].ID != "us-base" {
+		t.Fatal(targets, err)
+	}
+}
+
+func TestOfflineDDLMixedTraceEvidence(t *testing.T) {
+	src := memberTest("db_member_000", memberMissingPrefix, "s")
+	basis := map[string]string{src.DatabaseID: mixedShardBasis}
+	normal := memberTest(src.DBName, memberNumericPrefix, "s")
+	normal.ID = "numeric"
+	offTenant := src
+	offTenant.TenantID, offTenant.ID = "other", "foreign"
+	targets := []store.Database{{ID: "eu", DBName: "db_member"}}
+	for _, tc := range []struct {
+		name, tenant, result, service string
+		ok                            bool
+	}{
+		{"complete", "t", memberTrace, "s", true},
+		{"wrong tenant", "other", memberTrace, "s", false},
+		{"wrong instance", "t", strings.Replace(memberTrace, "test", "other", 1), "s", false},
+		{"wrong DB", "t", strings.Replace(memberTrace, "_000", "_001", 1), "s", false},
+		{"wrong SQL", "t", strings.Replace(memberTrace, "boolean", "int", 1), "s", false},
+		{"failed", "t", strings.Replace(memberTrace, `"status":"success"`, `"status":"failed"`, 1), "s", false},
+		{"compacted", "t", strings.Replace(memberTrace, "{", `{"compacted":true,`, 1), "s", false},
+		{"missing service", "t", memberTrace, "", false},
+		{"wrong service", "t", memberTrace, "other", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			traces, err := mixedTraces(t.Context(), "t", []store.ReleaseDDL{normal, src, offTenant}, basis, func(ctx context.Context, ids []string, visit func(string, string, string)) error {
+				if !slices.Equal(ids, []string{src.ID}) || ctx != t.Context() {
+					t.Fatal("unexpected trace access", ids)
+				}
+				visit(tc.tenant, src.ID, tc.result)
+				return nil
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			s := mixedTest(src)
+			s.traceAt = traces[src.ID]
+			proof, err := s.proof(targets, "", tc.service, nil, nil)
+			if (err == nil) != tc.ok || strings.HasPrefix(proof, mixedTraceBasis) != tc.ok {
+				t.Fatal(err, proof)
+			}
+		})
+	}
+	fail := func(context.Context, []string, func(string, string, string)) error { return context.Canceled }
+	if out, err := mixedTraces(t.Context(), "t", []store.ReleaseDDL{src}, basis, fail); !errors.Is(err, context.Canceled) || out != nil {
+		t.Fatal(out, err)
+	}
+	if _, err := mixedTraces(t.Context(), "t", []store.ReleaseDDL{normal}, basis, fail); err != nil {
+		t.Fatal("normal prefixes should not load traces")
 	}
 }
 
@@ -180,6 +301,10 @@ func TestOfflineDDLManyProductionBatches(t *testing.T) {
 		delayed                  bool
 	}{
 		{"CN then four", "db_member_00", memberPrefix, "member-system", [][]string{{"CN"}, {"EU", "US", "SEA", "POBEICE"}}, false},
+		{"numeric CN then four", "db_member_000", memberNumericPrefix, "member-system", [][]string{{"CN"}, {"EU", "US", "SEA", "POBEICE"}}, true},
+		{"numeric four then CN", "db_member_001", memberNumericPrefix, "member-system", [][]string{{"EU", "US", "SEA", "POBEICE"}, {"CN"}}, false},
+		{"missing prefix verified trace", "db_member_000", memberMissingPrefix, "member-system", [][]string{{"EU"}, {"US", "SEA", "POBEICE"}}, true},
+		{"full name verified trace", "db_member_000", memberFullPrefix, "member-system", [][]string{{"EU"}, {"US", "SEA", "POBEICE"}}, false},
 		{"four then CN", "db_member_00", "", "member-system", [][]string{{"EU", "US", "SEA", "POBEICE"}, {"CN"}}, false},
 		{"five individual with earlier pending", "db_member_00", "", "member-system", [][]string{{"CN"}, {"EU"}, {"US"}, {"SEA"}, {"POBEICE"}}, true},
 		{"service optional prior shard", "db_member_00", "", "", [][]string{{"CN"}, {"EU"}, {"US"}}, false},
@@ -191,6 +316,10 @@ func TestOfflineDDLManyProductionBatches(t *testing.T) {
 			test := releaseSide{issue: memberTest(tc.testName, tc.raw, tc.svc), group: ticketenv.CodeTest, engine: "postgres", sha: "test"}
 			test.fingerprint = changeKey(test)
 			src := test.issue
+			source := mixedTest(src)
+			if tc.raw == memberMissingPrefix || tc.raw == memberFullPrefix {
+				source.traceAt = legacyDDLTime(src.InstanceID, src.DBName, src.SQLContent, memberTrace)
+			}
 			dbs := []store.Database{{ID: src.DatabaseID, TenantID: src.TenantID, DBName: src.DBName, InstanceID: src.InstanceID}}
 			var inventory []releaseTarget
 			add := func(id, db string) {
@@ -208,6 +337,9 @@ func TestOfflineDDLManyProductionBatches(t *testing.T) {
 			}
 			for _, id := range []string{"EU", "US", "SEA", "POBEICE", "EU2"} {
 				add(id, "db_member")
+			}
+			if source.traceAt != "" {
+				add("CN", "db_member_0001")
 			}
 			var events []store.DDLEvent
 			states := map[string]string{}
@@ -272,7 +404,7 @@ func TestOfflineDDLManyProductionBatches(t *testing.T) {
 				}
 				candidate := publicationCandidate{ID: src.ID, No: src.TicketNo, DB: src.DBName, ticket: src, Total: 2, Available: 2, proof: parts}
 				if method == mixedShardBasis {
-					candidate.mixedBasis, err = mixedTest(src).proof(targets, it.NeedRollback, it.BizServiceID, events, lookup)
+					candidate.mixedBasis, err = source.proof(targets, it.NeedRollback, it.BizServiceID, events, lookup)
 					if err != nil || !mixedCandidate(parts, sql) {
 						t.Fatal(id, err)
 					}
@@ -312,6 +444,9 @@ func TestOfflineDDLManyProductionBatches(t *testing.T) {
 					t.Fatal("scope drift", id, err)
 				}
 				e, p := saveScopeFixture(t, it, id)
+				if source.traceAt != "" && len(e.Publication.ReleaseScope.Matched) != expected {
+					t.Fatal("trace expanded beyond confirmed batches", e.Publication.ReleaseScope)
+				}
 				e.Seq = int64(batch + 1)
 				p.engine = "postgres"
 				p.issue.BizServiceID = tc.svc
@@ -348,8 +483,11 @@ func TestOfflineDDLManyProductionBatches(t *testing.T) {
 						t.Fatal("wrong frozen targets")
 					}
 					if m == mixedShardBasis {
-						if !mixedTest(src).verify(link, m, issue, dest, events, lookup) {
+						if !source.verify(link, m, issue, dest, events, lookup) {
 							t.Fatal("proof", issue.ID)
+						}
+						if source.traceAt != "" && mixedTest(src).verify(link, m, issue, dest, events, lookup) {
+							t.Fatal("execution allowed without statement evidence")
 						}
 						stale := src
 						stale.CurrentVersionNo++

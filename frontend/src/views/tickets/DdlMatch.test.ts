@@ -123,6 +123,19 @@ describe('生产 DDL 关联历史测试工单', () => {
     expect(historyRows([], [blocked, released], index.no.toLowerCase()).released).toEqual([released])
   })
 
+  it('测试分库可以再次用于四个非分库目标，前缀冲突仍留在不可关联列表', () => {
+    const test = { ...index, no: 'T9616f55e1c7a', db: 'db_member_000', basis: '测试分库 db_member_000 → 生产单库 db_member',
+      production: 2, available: 2, total: 2, prior_batch: true, target_count: 4 }
+    const conflict = { ...test, id: 'c', no: 'Tc11111111111', reason: '测试分库前缀 db_member_1 无法匹配 db_member_000' }
+    const rows = historyRows([test], statusRows({ items: [test], excluded: [conflict], comparison: 'ready' }), 'db_member')
+    expect(rows.matching).toEqual([test])
+    expect(rows.unavailable).toEqual([conflict])
+    expect(rows.released).toEqual([])
+    expect(batchAvailability(test)).toBe('此前已关联 · 本次 4 库均可发 2/2 条')
+    expect(publicationSQL(rows.visible, [test.id])).toBe(publicationSQL([index], [index.id]))
+    expect(statusRows({ items: [], excluded: [{ ...conflict, mine: false }], comparison: 'ready' })).toEqual([])
+  })
+
   it('跨提交人按关联度、匹配数、本人和执行时间排序，筛选不会改变回填执行顺序', () => {
     const mine = { ...table, score: 0, matched: 0 }
     const other = { ...index, mine: false, user: 'alice' }

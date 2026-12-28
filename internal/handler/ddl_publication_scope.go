@@ -161,7 +161,7 @@ func (b *boardIndex) computeScopes(it *store.Issue, user string, previous map[st
 		if !ok {
 			return nil, result, errScopeChanged
 		}
-		matched, problem := b.releaseTargets(test, append(prods, current), pub.MixedBasis != "")
+		matched, problem := b.releaseTargets(test, append(prods, current), &event)
 		if problem != "" {
 			return nil, result, errors.New(problem)
 		}

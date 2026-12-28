@@ -1,7 +1,10 @@
 package handler
 
 import (
+	"context"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"slices"
 	"strings"
 
@@ -13,7 +16,11 @@ import (
 	"auto-dba/internal/ticketenv"
 )
 
-const mixedShardBasis = "分库与基础库匹配"
+const (
+	mixedShardBasis   = "分库与基础库匹配"
+	mixedNumericBasis = "mixed-db-v2:numeric:"
+	mixedTraceBasis   = "mixed-db-v2:trace:"
+)
 
 // This family is only a candidate for comparing test evidence. Never use
 // the inferred name to enumerate production databases or rewrite SQL.
@@ -51,11 +58,21 @@ func localPublications(events []store.DDLEvent, tenant string) map[string][]stor
 type mixedSource struct {
 	tenant, id, database, name, raw, service, hash string
 	version                                        int
+	traceAt                                        string
 }
 
 func mixedTest(t store.ReleaseDDL) mixedSource {
 	return mixedSource{tenant: t.TenantID, id: t.ID, database: t.DatabaseID, name: t.DBName, raw: t.NeedRollback,
 		service: t.EffectiveServices(), hash: changeKey(releaseSide{issue: t}), version: t.CurrentVersionNo}
+}
+
+// Keep the internal proof and the physical DB comparison out of summary labels.
+func candidateBasis(method, proof, testDB, prodDB string, fallback, summaryOnly bool) string {
+	trace := strings.HasPrefix(proof, mixedTraceBasis)
+	if !summaryOnly && (trace || strings.HasPrefix(proof, mixedNumericBasis)) {
+		return publicationBasis(fmt.Sprintf("测试分库 %s → 生产单库 %s", testDB, prodDB), fallback || trace)
+	}
+	return publicationBasis(method, fallback)
 }
 
 // Only credit an actual sharded production submission for this version.
@@ -91,6 +108,97 @@ func (s mixedSource) priorShard(family mixedFamily, history []store.DDLEvent, lo
 	return ""
 }
 
+// A missing prefix or a full representative name cannot prove a shard range.
+// Fetch statement evidence only for these candidates, in the existing ID batches.
+func mixedTraces(ctx context.Context, tenant string, tests []store.ReleaseDDL, basis map[string]string,
+	read func(context.Context, []string, func(string, string, string)) error) (map[string]string, error) {
+	var ids []string
+	byID := make(map[string]*store.ReleaseDDL)
+	for i := range tests {
+		t := &tests[i]
+		if basis[t.DatabaseID] != mixedShardBasis || t.TenantID != tenant || t.CurrentVersionNo < 1 || t.EffectiveServices() == "" {
+			continue
+		}
+		cfg := ddlmatch.Config(t.NeedRollback)
+		if prefix := strings.TrimSpace(cfg.DBPrefix); cfg.DB && (prefix == "" || prefix == t.DBName) {
+			ids = append(ids, t.ID)
+			byID[t.ID] = t
+		}
+	}
+	if len(ids) == 0 {
+		return nil, nil
+	}
+	traces := make(map[string]string, len(ids))
+	err := read(ctx, ids, func(tid, id, result string) {
+		if t := byID[id]; tid == tenant && t != nil {
+			traces[id] = legacyDDLTime(t.InstanceID, t.DBName, t.SQLContent, result)
+		}
+	})
+	if err != nil {
+		return nil, err
+	}
+	return traces, nil
+}
+
+// This fallback is directional. A test prefix may include the first digits
+// of the shard number, but never determines the production target set.
+func (s mixedSource) singleDBProof(f mixedFamily, prodRaw, prefix, testSvc, prodSvc string) (string, error) {
+	var test ddlmatch.Shards
+	if f.ambiguous || f.shard != s.name || !strings.HasPrefix(s.name, f.base+"_") ||
+		json.Unmarshal([]byte(s.raw), &test) != nil || !test.DB {
+		return "", errors.New("测试工单分库前缀与所选目标不一致")
+	}
+	if strings.TrimSpace(prodRaw) != "" {
+		var prod *ddlmatch.Shards
+		if json.Unmarshal([]byte(prodRaw), &prod) != nil || prod == nil || prod.DB {
+			return "", errors.New("测试工单分库前缀与所选目标不一致")
+		}
+	}
+	kind := mixedNumericBasis
+	switch {
+	case prefix == "" || prefix == s.name:
+		if s.version < 1 || s.traceAt == "" || testSvc == "" || testSvc != prodSvc {
+			return "", fmt.Errorf("测试库 %s 的分库前缀 %q 无法确认到生产库 %s 的关联，请核对当前版本逐条成功记录及两端服务", s.name, prefix, f.base)
+		}
+		kind = mixedTraceBasis
+	case !strings.HasPrefix(prefix, f.base+"_") || !cdc.MatchNumericShardName(s.name, prefix):
+		return "", fmt.Errorf("测试分库前缀 %q 无法匹配测试库 %s 与生产单库 %s，请核对分片编号和库名", prefix, s.name, f.base)
+	}
+	return kind + releaseHash([]any{kind, s.tenant, s.id, s.database, s.name, s.version, s.hash, prefix, f.base, testSvc, prodSvc, s.traceAt}), nil
+}
+
+// A trace proves one physical test DB, never a prefix to expand. For this
+// case only, use the current selection and the actual earlier batch IDs.
+// computeScopes separately replays and validates the frozen registrations.
+func traceScopeTargets(test releaseSide, history []store.DDLEvent, current *store.DDLEvent) []string {
+	var ids []string
+	verified := false
+	hash := test.fingerprint
+	if current != nil {
+		if !strings.HasPrefix(current.Publication.MixedBasis, mixedTraceBasis) {
+			return nil
+		}
+		hash = current.Publication.TestHash
+		ids = append(ids, current.Targets...)
+		verified = true
+	}
+	for _, e := range history {
+		p := e.Publication
+		if e.Kind != store.PublicationKind || p == nil || p.SourceTenantID != "" || e.TenantID != test.issue.TenantID ||
+			e.TestID != test.issue.ID || p.TestHash != hash || p.TestVersion != test.issue.CurrentVersionNo {
+			continue
+		}
+		ids = append(ids, e.Targets...)
+		if strings.HasPrefix(p.MixedBasis, mixedTraceBasis) && p.ReleaseScope != nil && p.ReleaseScope.Rule == scopeRule && p.ReleaseScope.Basis != "" {
+			verified = true
+		}
+	}
+	if !verified {
+		return nil
+	}
+	return ids
+}
+
 // Caller already checked the tenant, engine, grants, effective service
 // policy and explicit mappings. Bind the additional evidence into both
 // confirmations and re-evaluate it before every execution.
@@ -121,7 +229,7 @@ func (s mixedSource) proof(targets []store.Database, prodRaw, service string, hi
 	if a.DB {
 		testPrefix := ddlShardDBPrefix(s.raw)
 		if strings.TrimSuffix(testPrefix, "_") != family.base || !cdc.MatchNumericShardName(family.shard, testPrefix) {
-			return "", errors.New("测试工单分库前缀与所选目标不一致")
+			return s.singleDBProof(family, prodRaw, testPrefix, testSvc, prodSvc)
 		}
 		evidence = "test-prefix"
 	} else if family.ambiguous || testSvc == "" || prodSvc == "" {

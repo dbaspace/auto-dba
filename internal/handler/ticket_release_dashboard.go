@@ -137,13 +137,16 @@ func (b *boardIndex) scope(t releaseSide, prods []releaseSide) ([]prodDB, string
 
 // Preserve registration and environment identity for submission previews.
 func (b *boardIndex) scopeTargets(t releaseSide, prods []releaseSide) ([]releaseTarget, string) {
-	return b.releaseTargets(t, prods, false)
+	return b.releaseTargets(t, prods, nil)
 }
 
 // Legacy estimates retain their original prefix behavior. In mixed groups
 // only count numeric shards, never similarly named ancillary databases.
-func (b *boardIndex) releaseTargets(t releaseSide, prods []releaseSide, mixed bool) ([]releaseTarget, string) {
-	mixed = mixed || slices.ContainsFunc(b.history[t.issue.ID], func(e store.DDLEvent) bool {
+func (b *boardIndex) releaseTargets(t releaseSide, prods []releaseSide, current *store.DDLEvent) ([]releaseTarget, string) {
+	if current != nil && current.Publication == nil {
+		return nil, errScopeChanged.Error()
+	}
+	mixed := (current != nil && current.Publication.MixedBasis != "") || slices.ContainsFunc(b.history[t.issue.ID], func(e store.DDLEvent) bool {
 		return e.Kind == store.PublicationKind && e.Publication != nil && e.Publication.MixedBasis != ""
 	})
 	matches := func(db releaseTarget, s releaseSide) bool {
@@ -162,11 +165,14 @@ func (b *boardIndex) releaseTargets(t releaseSide, prods []releaseSide, mixed bo
 		}
 		mapping = ids
 	}
+	if prefix, shard := boardPrefix(t); len(mapping) == 0 && shard && (prefix == "" || prefix == t.issue.DBName) {
+		mapping = traceScopeTargets(t, b.history[t.issue.ID], current)
+		if len(mapping) == 0 && prefix == "" {
+			return nil, "分库规则不完整，请核对分库前缀"
+		}
+	}
 	for _, id := range mapping {
 		selected[id] = true
-	}
-	if prefix, shard := boardPrefix(t); len(selected) == 0 && shard && prefix == "" {
-		return nil, "分库规则不完整，请核对分库前缀"
 	}
 	var out []releaseTarget
 	seen := map[string]string{}
