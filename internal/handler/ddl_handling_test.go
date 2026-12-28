@@ -207,7 +207,7 @@ func TestOfflineDDLTrackingAndRecovery(t *testing.T) {
 	}
 	o.Recipient = ""
 	o.Targets[0].Owner = "A"
- o.Targets[0].InstanceOwner="A"
+	o.Targets[0].InstanceOwner = "A"
 	if actions, _ := b.caseActions(r, "B", o, false); len(actions) > 0 {
 		t.Fatal("switch alone")
 	}
@@ -268,5 +268,75 @@ func TestOfflineDDLRemovedCounts(t *testing.T) {
 	b.Data[0] = r
 	if page(true, "A", "").Counts[awaitingProdTicket] != 8 {
 		t.Fatal("after")
+	}
+}
+
+func TestOfflineDDLDiscardCompatibility(t *testing.T) {
+	for _, tc := range []struct {
+		name                 string
+		intents              []string
+		review, landed       bool
+		status, completeness string
+		eligible             bool
+	}{
+		{"normal", nil, false, false, awaitingProdTicket, "不完整", true},
+		{"discarded", []string{"已废弃"}, false, false, "已废弃", "完整", false},
+		{"reset", []string{"已废弃", ""}, false, false, awaitingProdTicket, "不完整", true},
+		{"review", []string{"已废弃"}, true, false, "待核实", "完整", false},
+		{"production proof", []string{"已废弃"}, false, true, "已上线", "完整", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, r := historyFixture()
+			for _, intent := range tc.intents {
+				r.Intent = intent
+				r.addBoardEvent(store.DDLEvent{TestID: r.TestTicketID, TenantID: r.TenantID, Kind: "intent", Value: intent})
+			}
+			r.Review = tc.review
+			if tc.landed {
+				r.ProdTickets = []prodTicket{{TicketID: "P", Status: store.StatusExecuted}}
+				r.ProdDone = 1
+			}
+			r.resolveStatus(boardGroup{})
+			r.resolveCompleteness()
+			if r.Removed || r.ProdScope != 1 || (r.ProdDone == 1) != tc.landed || r.status() != tc.status || r.Completeness != tc.completeness || r.historyEligible() != tc.eligible {
+				t.Fatal(r)
+			}
+		})
+	}
+}
+
+func TestOfflineDDLTransferCounts(t *testing.T) {
+	for _, review := range []bool{true, false} {
+		b, _ := forceFixture(review)
+		r := b.Data[0]
+		r.members[0].CurrentVersionNo = 1
+		o := store.DDLOwnership{Recipient: "B", Targets: []store.DDLRegistration{{ID: "prod", Owner: "B", AuditID: "confirmed", Production: true}}}
+		actor := store.TicketReviewActor{Username: "admin", UserID: "id", TenantID: "B"}
+		var history []store.DDLEvent
+		for _, action := range []string{"verify", "close", "undo"} {
+			history = append(history, r.handlingEvent(actor, caseRequest{Action: action, Handoff: "已交接", Difference: "已核对"}, o))
+			idx := newBoardIndex([]releaseSide{{issue: r.members[0], group: ticketenv.CodeTest}}, nil, history)
+			current := r
+			current.applyHandling(idx.currentHandling()[r.TestTicketID], true)
+			view := releaseBoard{Data: []releaseRow{current}}
+			c, _ := gin.CreateTestContext(httptest.NewRecorder())
+			c.Request = httptest.NewRequest("GET", "/", nil)
+			view.paginate(c)
+			if view.Total != 1 || len(view.Data) != 1 || view.Data[0].TenantID != r.TenantID || view.Data[0].ProdDone != r.ProdDone || view.Data[0].ProdScope != r.ProdScope || view.CompletenessCounts[r.Completeness] != 1 {
+				t.Fatal(action, view)
+			}
+			if (view.Counts[r.Auto] == 0) != (action == "close") || (view.Counts[transferredLabel] == 1) != (action == "close") {
+				t.Fatal(action, view.Counts)
+			}
+		}
+		r.forceBlocked = true
+		r.Reasons = []string{invalidProductionMapping}
+		if actions, _ := b.caseActions(r, "B", o, false); !slices.Contains(actions, "close") {
+			t.Fatal(actions)
+		}
+		r.Reasons = append(r.Reasons, "其他冲突")
+		if actions, _ := b.caseActions(r, "B", o, false); slices.Contains(actions, "close") {
+			t.Fatal(actions)
+		}
 	}
 }

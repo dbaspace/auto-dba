@@ -133,8 +133,8 @@ func (i productionIndex) find(r releaseRow) []string {
 
 func (b *releaseBoard) describeHistory(admin bool) {
 	visible := map[string]*releaseRow{}
- for j:=range b.Data{
- r:=&b.Data[j]
+	for j := range b.Data {
+		r := &b.Data[j]
 		if r.Restricted || r.Removed {
 			continue
 		}
@@ -146,14 +146,17 @@ func (b *releaseBoard) describeHistory(admin bool) {
 	}
 	for i := range b.Data {
 		r := &b.Data[i]
-		if r.Kind=="prod" && !r.Restricted {
- switch{
- case r.Referenced || b.blockedHistory[r.TestTicketID]:r.HistoryHint="已有发布来源或占用，请按原关联核对"
- case r.independent:r.HistoryHint="原单已选择独立提交，需在测试单详情核对后补关联"
- default:r.HistoryHint="当前未关联测试单，请核对提交时服务、执行目标和原提交记录"
- }
- }
- if !r.singleExecutedTest() || r.Removed {
+		if r.Kind == "prod" && !r.Restricted {
+			switch {
+			case r.Referenced || b.blockedHistory[r.TestTicketID]:
+				r.HistoryHint = "已有发布来源或占用，请按原关联核对"
+			case r.independent:
+				r.HistoryHint = "原单已选择独立提交，需在测试单详情核对后补关联"
+			default:
+				r.HistoryHint = "当前未关联测试单，请核对提交时服务、执行目标和原提交记录"
+			}
+		}
+		if !r.singleExecutedTest() || r.Removed {
 			continue
 		}
 		if len(r.ProdTickets) > 0 {
@@ -176,7 +179,9 @@ func (b *releaseBoard) describeHistory(admin bool) {
 				if p.Kind != "prod" || p.Referenced || b.blockedHistory[id] {
 					item.Notes = append(item.Notes, "已有其他发布来源")
 				}
-				if r.LogicalSHA!=p.LogicalSHA{item.Notes=append(item.Notes,"请核对分库规则")}else if r.sqlKey != p.sqlKey {
+				if r.LogicalSHA != p.LogicalSHA {
+					item.Notes = append(item.Notes, "请核对分库规则")
+				} else if r.sqlKey != p.sqlKey {
 					item.Notes = append(item.Notes, "逻辑摘要相同，原文需核对")
 				}
 				r.HistoryMatches = append(r.HistoryMatches, strings.Join(append([]string{t.TicketNo, boardTicketStatus(t.Status)}, item.Notes...), " · "))

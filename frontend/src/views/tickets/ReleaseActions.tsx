@@ -78,9 +78,10 @@ export default function ReleaseActions({
                 {names[k]}
               </Button>
             ))}
+          {handling}
         </Space>
       )}
-      {handling}
+      {!manage && handling}
       {kind && (
         <Modal
           title={names[kind]}

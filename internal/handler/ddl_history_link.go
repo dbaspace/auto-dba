@@ -13,7 +13,7 @@ import (
 	"auto-dba/internal/middleware"
 	"auto-dba/internal/store"
 	"auto-dba/internal/ticketexec"
- "auto-dba/internal/ticketver"
+	"auto-dba/internal/ticketver"
 	"github.com/gin-gonic/gin"
 )
 
@@ -146,7 +146,7 @@ func (q historyQuery) matches(t store.ReleaseDDL) bool {
 }
 
 type historyItem struct {
- rules string
+	rules                string
 	Current              string   `json:"current_service"`
 	Notes                []string `json:"notes,omitempty"`
 	Comparison           string   `json:"comparison,omitempty"`
@@ -173,7 +173,7 @@ func (b *releaseBoard) historyOwned(t store.ReleaseDDL, tid string) bool {
 	return tid != "" && t.TenantID == tid && b.instanceOwners[t.InstanceID] == tid && b.owners[key] == tid && b.registered[key] != "" && (t.DatabaseID == "" || t.DatabaseID == b.registered[key])
 }
 func historyTicket(t store.ReleaseDDL) historyItem {
-	return historyItem{rules:t.NeedRollback,Current: t.EffectiveServices(), ID: t.ID, No: t.TicketNo, Created: t.CreatedAt, Status: boardTicketStatus(t.Status), Submitter: t.Submitter, Service: t.BizServiceID, Version: t.CurrentVersionNo}
+	return historyItem{rules: t.NeedRollback, Current: t.EffectiveServices(), ID: t.ID, No: t.TicketNo, Created: t.CreatedAt, Status: boardTicketStatus(t.Status), Submitter: t.Submitter, Service: t.BizServiceID, Version: t.CurrentVersionNo}
 }
 
 func (b *releaseBoard) historyCandidate(test releaseRow, p store.ReleaseDDL) (historyItem, bool) {
@@ -334,7 +334,7 @@ func (h *TicketHandler) hydrateHistory(ctx context.Context, tid string, items []
 	}
 	if err := h.Store.BoardSQL(ctx, ids, func(tenant, id, raw string) {
 		if i, ok := index[id]; ok && tenant == tid {
- items[i].sha=ticketver.LogicalSHA(store.IssueTypeDDL,raw,items[i].rules)
+			items[i].sha = ticketver.LogicalSHA(store.IssueTypeDDL, raw, items[i].rules)
 			items[i].SQL = raw
 		}
 	}); err != nil {
@@ -370,8 +370,8 @@ func historyReplay(events []store.DDLEvent, a store.TicketReviewActor, id string
 }
 
 func (h *TicketHandler) DDLHistoryLink(c *gin.Context) {
-	c.Header("Cache-Control","private, no-store")
- if !historyAdmin(c, h.Store) {
+	c.Header("Cache-Control", "private, no-store")
+	if !historyAdmin(c, h.Store) {
 		c.JSON(403, gin.H{"message": "无历史工单修复权限"})
 		return
 	}
@@ -425,29 +425,37 @@ func (h *TicketHandler) DDLHistoryLink(c *gin.Context) {
 			return
 		}
 	}
-	source:=historyTicket(original)
- source.Targets=[]string{test.TestTickets[0].Env+" / "+original.InstanceID+" / "+original.DBName}
- if len(req.IDs) == 0 {
- q, err := readHistoryQuery(c)
+	source := historyTicket(original)
+	source.Targets = []string{test.TestTickets[0].Env + " / " + original.InstanceID + " / " + original.DBName}
+	if len(req.IDs) == 0 {
+		q, err := readHistoryQuery(c)
 		if err != nil {
 			c.JSON(400, gin.H{"message": "请检查日期或页码"})
 			return
 		}
 		items, total, msg := b.historyCandidates(test, q, nil)
-		if len(items)>0 {
- page:=append([]historyItem{source},items...)
- if h.hydrateHistory(ctx,tid,page)!=nil{fail();return}
- source,items=page[0],page[1:]
- for i,p:=range items{
- items[i].Comparison=compareHistorySQL(source.SQL,p.SQL)
- items[i].TextSame=sameDDLText(source.SQL,p.SQL)
- items[i].SQL=""
- }
- source.SQL=""
- current,err:=h.Store.BoardRevision(ctx,tid)
- if err!=nil||current!=revision{fail();return}
- }else{source=historyItem{}}
- c.JSON(200, gin.H{"items": items, "total": total, "message": msg, "tenant": test.Tenant,"test":source})
+		if len(items) > 0 {
+			page := append([]historyItem{source}, items...)
+			if h.hydrateHistory(ctx, tid, page) != nil {
+				fail()
+				return
+			}
+			source, items = page[0], page[1:]
+			for i, p := range items {
+				items[i].Comparison = compareHistorySQL(source.SQL, p.SQL)
+				items[i].TextSame = sameDDLText(source.SQL, p.SQL)
+				items[i].SQL = ""
+			}
+			source.SQL = ""
+			current, err := h.Store.BoardRevision(ctx, tid)
+			if err != nil || current != revision {
+				fail()
+				return
+			}
+		} else {
+			source = historyItem{}
+		}
+		c.JSON(200, gin.H{"items": items, "total": total, "message": msg, "tenant": test.Tenant, "test": source})
 		return
 	}
 	var items []historyItem
@@ -480,7 +488,7 @@ func (h *TicketHandler) DDLHistoryLink(c *gin.Context) {
 			return
 		}
 		if req.Kind == "unlink" {
-			items[i].Same = source.sha==p.sha && sameDDLText(source.SQL, p.SQL)
+			items[i].Same = source.sha == p.sha && sameDDLText(source.SQL, p.SQL)
 		}
 		items[i].Comparison = compareHistorySQL(source.SQL, p.SQL)
 		items[i].TextSame = sameDDLText(source.SQL, p.SQL)

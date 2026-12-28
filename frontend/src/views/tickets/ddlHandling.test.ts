@@ -1,6 +1,7 @@
 import React from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { describe, expect, it, vi } from 'vitest'
+import ReleaseActions from './ReleaseActions'
 import { CaseActions, type CaseView } from './DdlHandling'
 import { canPrepare, coverage, type Release, statusOf } from './ddlRelease'
 import { ordinaryCorrection, reviewableRows } from './DdlForceStatus'
@@ -34,6 +35,18 @@ describe('历史 DDL 处理', () => {
       expect(text).not.toContain('核实库划转')
     }
   })
+  it('移出与恢复不依赖普通管理权限，有权限时位于解除关联之后', () => {
+    for (const manage of [false, true]) {
+      const handling = React.createElement(CaseActions, {
+        mode: 'isolate', row, reload: vi.fn(), view: { ...view, actions: ['remove'] },
+      })
+      const html = renderToStaticMarkup(React.createElement(ReleaseActions, { row, manage, handling, reload: vi.fn(), targets: [] }))
+      expect(html.split('移出版本管理')).toHaveLength(2)
+      expect(html.includes('解除关联')).toBe(manage)
+      expect(html.indexOf('移出版本管理')).toBeGreaterThan(html.indexOf('解除关联'))
+    }
+  })
+
   it('关闭跟踪和错单移出均不增加覆盖，不参与本页核查或建单', () => {
     const closed = { ...row, tracking_closed: true, tracking: '已划转 · 原租户无需跟进' }
     const removed = { ...row, removed: true, tracking: '已移出版本管理' }
@@ -47,4 +60,3 @@ describe('历史 DDL 处理', () => {
     }
   })
 })
-

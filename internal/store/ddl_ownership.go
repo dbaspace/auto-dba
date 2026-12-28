@@ -57,6 +57,11 @@ func verifyAssignment(t ReleaseDDL, d DDLRegistration, events []assignment) stri
 			return ""
 		}
 		if !at.After(created) {
+			// Access to a database that was already assigned elsewhere at
+			// execution time is not evidence of a later transfer from A.
+			if e.To != t.TenantID {
+				return ""
+			}
 			continue
 		}
 		// The audit trail has no reliable "from" on older installations. Do not
@@ -168,11 +173,11 @@ func readDDLOwnership(ctx context.Context, tx *sql.Tx, t ReleaseDDL, targets []e
 
 // A label-only rename must not strand an isolated issue. Registration IDs,
 // actual execution targets, engine, environment and ownership must still match.
-func(o DDLOwnership)SameRegistrations(prior DDLOwnership)bool{
- return o.Problem=="" && prior.Problem=="" && o.Recipient==prior.Recipient && o.Executed==prior.Executed &&
- slices.EqualFunc(o.Targets,prior.Targets,func(a,b DDLRegistration)bool{
- a.OwnerName,a.InstanceTenant,a.InstanceName="","",""
- b.OwnerName,b.InstanceTenant,b.InstanceName="","",""
- return a==b
- })
+func (o DDLOwnership) SameRegistrations(prior DDLOwnership) bool {
+	return o.Problem == "" && prior.Problem == "" && o.Recipient == prior.Recipient && o.Executed == prior.Executed &&
+		slices.EqualFunc(o.Targets, prior.Targets, func(a, b DDLRegistration) bool {
+			a.OwnerName, a.InstanceTenant, a.InstanceName = "", "", ""
+			b.OwnerName, b.InstanceTenant, b.InstanceName = "", "", ""
+			return a == b
+		})
 }

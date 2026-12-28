@@ -62,10 +62,12 @@ func (b *releaseBoard) filterRemoved(tid, ticket string, admin bool) {
 }
 
 func (r releaseRow) singleExecutedTest() bool {
-	if r.Restricted || r.Kind!="test" || r.Referenced || len(r.TestTickets)!=1 || len(r.members)==0{return false}
- test,member:=r.TestTickets[0],r.members[0]
- return test.TicketID==r.TestTicketID && !test.Restricted && test.Status==store.StatusExecuted &&
- member.Status==store.StatusExecuted && member.ID==r.TestTicketID && member.TenantID==r.TenantID
+	if r.Restricted || r.Kind != "test" || r.Referenced || len(r.TestTickets) != 1 || len(r.members) == 0 {
+		return false
+	}
+	test, member := r.TestTickets[0], r.members[0]
+	return test.TicketID == r.TestTicketID && !test.Restricted && test.Status == store.StatusExecuted &&
+		member.Status == store.StatusExecuted && member.ID == r.TestTicketID && member.TenantID == r.TenantID
 }
 
 func (r releaseRow) handlingKey() string {
@@ -104,9 +106,9 @@ type caseView struct {
 }
 
 func (b *releaseBoard) caseActions(r releaseRow, working string, o store.DDLOwnership, used bool) ([]string, string) {
-	if !r.singleExecutedTest() || !r.serviceTenantActive || len(r.members)!=1 ||
- r.activeLink || r.Change != nil || r.StatementTotal>0 || len(r.ProdTickets)>0 || r.ProdDone>0 ||
- r.Override!="" || used || b.blockedHistory[r.TestTicketID] {
+	if !r.singleExecutedTest() || !r.serviceTenantActive || len(r.members) != 1 ||
+		r.activeLink || r.Change != nil || r.StatementTotal > 0 || len(r.ProdTickets) > 0 || r.ProdDone > 0 ||
+		r.Override != "" || used || b.blockedHistory[r.TestTicketID] {
 		return nil, "存在生产关联、发布占用、变更组或人工结论，请先核对"
 	}
 	if o.Problem != "" {
@@ -139,7 +141,7 @@ func (b *releaseBoard) caseActions(r releaseRow, working string, o store.DDLOwne
 			actions = append(actions, "undo")
 		}
 		// A verified explicit production mapping may now be absent from the original tenant.
-		mappedTransfer := slices.ContainsFunc(o.Targets, func(d store.DDLRegistration) bool { return d.Production && d.Owner == working && d.AuditID != "" }) && len(r.Reasons) == 1 && r.Reasons[0] == "生产库映射已失效，请重新选择目标"
+		mappedTransfer := slices.ContainsFunc(o.Targets, func(d store.DDLRegistration) bool { return d.Production && d.Owner == working && d.AuditID != "" }) && len(r.Reasons) == 1 && r.Reasons[0] == invalidProductionMapping
 		if len(r.leads) > 0 || r.forceBlocked && !mappedTransfer || r.Intent != "" {
 			return actions, "存在生产线索、范围冲突或特殊发布意图，只能核实划转"
 		}
@@ -148,7 +150,7 @@ func (b *releaseBoard) caseActions(r releaseRow, working string, o store.DDLOwne
 	if working != r.TenantID {
 		return nil, "当前没有核实到库划转，切换工作租户不会改变原工单归属"
 	}
-	if len(r.leads) > 0 || r.forceBlocked || !b.historyOwned(r.members[0], r.TenantID) || slices.ContainsFunc(o.Targets,func(d store.DDLRegistration)bool{return d.Owner!=r.TenantID || d.InstanceOwner!=r.TenantID}) {
+	if len(r.leads) > 0 || r.forceBlocked || !b.historyOwned(r.members[0], r.TenantID) || slices.ContainsFunc(o.Targets, func(d store.DDLRegistration) bool { return d.Owner != r.TenantID || d.InstanceOwner != r.TenantID }) {
 		return nil, "存在生产线索、目标冲突或归属变化，请先核实"
 	}
 	if !slices.Contains([]string{awaitingProdTicket, "待核实", testCompleted, "已废弃"}, r.Auto) {

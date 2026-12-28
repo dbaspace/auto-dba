@@ -188,7 +188,7 @@ func (h *TicketHandler) visibleReleaseBoard(c *gin.Context, tid string) *release
 		}
 
 		r.Writable = !r.Removed && !r.Closed && !r.Referenced && local && !audit && (r.Kind == "test" || r.Kind == "prod")
-		r.CanCreate = local && (r.Writable || changeAdmin) && r.Kind == "test" && r.Override == "" && (changeAdmin || r.TestSubmitter == user)
+		r.CanCreate = !r.Removed && !r.Closed && local && (r.Writable || changeAdmin) && r.Kind == "test" && r.Override == "" && (changeAdmin || r.TestSubmitter == user)
 		for _, refs := range [][]prodTicket{r.TestTickets, r.ProdTickets} {
 			for j := range refs {
 				if !allowed[refs[j].TicketID] {

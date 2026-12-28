@@ -1295,6 +1295,11 @@ func (h *AuthHandler) ListQueryAudits(c *gin.Context) {
 	if !requireAdminViewer(h.Store, c, "仅管理员可查看查询审计") {
 		return
 	}
+	from, to, err := queryAuditTimeRange(c.Query("date_from"), c.Query("date_to"))
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"message": err.Error()})
+		return
+	}
 	page, _ := strconv.Atoi(c.Query("page"))
 	pageSize, _ := strconv.Atoi(c.Query("page_size"))
 	f := store.QueryAuditFilter{
@@ -1302,6 +1307,8 @@ func (h *AuthHandler) ListQueryAudits(c *gin.Context) {
 		Kind:       c.Query("kind"),
 		Q:          c.Query("q"),
 		ClientType: c.Query("client_type"),
+		DateFrom:   from,
+		DateTo:     to,
 		Page:       page,
 		PageSize:   pageSize,
 	}

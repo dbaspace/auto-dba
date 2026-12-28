@@ -126,6 +126,9 @@ func (b *boardIndex) targetsFor(s releaseSide) []releaseTarget {
 	}
 	return b.targetBuckets[[2]string{s.issue.TenantID, s.engine}]
 }
+
+const invalidProductionMapping = "生产库映射已失效，请重新选择目标"
+
 func (b *boardIndex) scope(t releaseSide, prods []releaseSide) ([]prodDB, string) {
 	targets, problem := b.scopeTargets(t, prods)
 	var out []prodDB
@@ -209,7 +212,7 @@ func (b *boardIndex) releaseTargets(t releaseSide, prods []releaseSide, current 
 		out = append(out, db)
 	}
 	if found != len(selected) {
-		return out, "生产库映射已失效，请重新选择目标"
+		return out, invalidProductionMapping
 	}
 	return out, ""
 }
@@ -608,7 +611,10 @@ func (h *TicketHandler) EditDDLRelease(c *gin.Context) {
 		return
 	}
 	if err := h.Store.SaveDDLEvent(e); err != nil {
- if err==store.ErrReleaseChanged || err==store.ErrChangeConflict {c.JSON(409,gin.H{"message":"工单已移出或关联依据已变化，请刷新再核对"});return}
+		if err == store.ErrReleaseChanged || err == store.ErrChangeConflict {
+			c.JSON(409, gin.H{"message": "工单已移出或关联依据已变化，请刷新再核对"})
+			return
+		}
 		c.JSON(500, gin.H{"message": "保存失败"})
 		return
 	}

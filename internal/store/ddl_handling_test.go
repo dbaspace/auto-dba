@@ -40,6 +40,7 @@ func TestOfflineDDLOwnership(t *testing.T) {
 		{"missing", []DDLRegistration{moved}, nil, "", false},
 		{"unverified id", []DDLRegistration{moved}, []assignment{db}, "", true},
 		{"prior grant", []DDLRegistration{moved}, []assignment{early}, "", false},
+		{"prior grant renewed", []DDLRegistration{moved}, []assignment{early, db}, "", false},
 		{"repeated", []DDLRegistration{moved}, []assignment{other, db}, "", false},
 		{"partial", []DDLRegistration{moved, same}, []assignment{db}, "", false},
 	} {
@@ -83,6 +84,9 @@ func (m *handlingRecorder) QueryContext(ctx context.Context, q string, args []dr
 	case strings.Contains(q, "SELECT d.id,d.instance_id,d.db_name,i.db_type"):
 		if m.mode == "rebuilt" {
 			return &ticketRows{width: 10}, nil
+		}
+		if m.mode == "original" {
+			return row("db", "inst", "db_report", "postgres", "test", "A", "Tenant A", "A", "Tenant A", "test1")
 		}
 		owner := "B"
 		if m.mode == "moved" {
@@ -151,19 +155,21 @@ func TestOfflineDDLHandlingTransaction(t *testing.T) {
 	}
 }
 func TestOfflineDDLRemovedOldWriters(t *testing.T) {
-	for _, kind := range []string{"intent", "link", "unlink", "version", "map", "create","publication","reference","group"} {
+	for _, kind := range []string{"intent", "link", "unlink", "version", "map", "create", "publication", "reference", "group"} {
 		m := &handlingRecorder{}
 		m.mode = "removed"
 		conn := sql.OpenDB(m)
 		d := &DB{db: conn, driver: "postgres"}
 		var err error
-		if kind=="publication" || kind=="reference"{
- e:=DDLEvent{TestID:"test",TenantID:"A",Kind:PublicationKind,Publication:&Publication{}}
- if kind=="reference"{e.Publication=&Publication{SourceTenantID:"B",SourceStamp:"stamp",ReferencePolicy:"policy",ReleaseScope:&PublicationScope{},Confirmation:"confirmed"}}
- err=d.CreateIssue(&Issue{ID:"p",IssueType:IssueTypeDDL,TenantID:"A",MatchStamp:"stamp",Publications:[]DDLEvent{e}})
- }else if kind=="group"{
- err=d.withTx(func(tx *sql.Tx)error{return d.guardHistoryOwnership(tx,"A","","",[]string{"test"})})
- }else if kind == "create" {
+		if kind == "publication" || kind == "reference" {
+			e := DDLEvent{TestID: "test", TenantID: "A", Kind: PublicationKind, Publication: &Publication{}}
+			if kind == "reference" {
+				e.Publication = &Publication{SourceTenantID: "B", SourceStamp: "stamp", ReferencePolicy: "policy", ReleaseScope: &PublicationScope{}, Confirmation: "confirmed"}
+			}
+			err = d.CreateIssue(&Issue{ID: "p", IssueType: IssueTypeDDL, TenantID: "A", MatchStamp: "stamp", Publications: []DDLEvent{e}})
+		} else if kind == "group" {
+			err = d.withTx(func(tx *sql.Tx) error { return d.guardHistoryOwnership(tx, "A", "", "", []string{"test"}) })
+		} else if kind == "create" {
 			err = d.CreateIssue(&Issue{ID: "p", IssueType: IssueTypeDDL, TenantID: "A", ReleaseSource: "test"})
 		} else {
 			err = d.SaveDDLEvent(DDLEvent{Kind: kind, TenantID: "A", TestID: "test", ProdID: "prod"})
@@ -172,5 +178,34 @@ func TestOfflineDDLRemovedOldWriters(t *testing.T) {
 		if !errors.Is(err, ErrReleaseChanged) || m.writes != 0 || m.wroteIssue {
 			t.Fatal(kind, err)
 		}
+	}
+}
+
+func TestOfflineDDLIsolationTransaction(t *testing.T) {
+	for _, action := range []string{"remove", "restore"} {
+		t.Run(action, func(t *testing.T) {
+			m := &handlingRecorder{}
+			m.mode = "original"
+			conn := sql.OpenDB(m)
+			defer conn.Close()
+			db := &DB{db: conn, driver: "postgres"}
+			src := ReleaseDDL{TenantID: "A", ID: "test", CurrentVersionNo: 1}
+			actor := TicketReviewActor{Username: "admin", UserID: "id", TenantID: "A", Impersonating: true}
+			o, err := db.DDLCaseOwnership(t.Context(), src, nil)
+			if err != nil || o.Problem != "" || o.Recipient != "" {
+				t.Fatal(o, err)
+			}
+			value := "已废弃"
+			if action == "restore" {
+				value = ""
+			}
+			v := &DDLHandling{Action: action, ActorID: actor.UserID, Working: "A", Original: "A", Version: 1, Ownership: o, RequestID: "request", Digest: "digest"}
+			e := DDLEvent{TenantID: "A", TestID: "test", Kind: "intent", Actor: actor.Username, Reason: "确认全部目标", Value: value, Handling: v, Basis: "basis"}
+			m.committed = false
+			err = db.SaveDDLHandling(t.Context(), actor, src, nil, "stamp", 0, e)
+			if err != nil || !m.committed || m.writes != 1 || m.wroteIssue || !slices.Equal(m.tenants, []string{"publish/A"}) || !strings.Contains(m.event, `"Action":"`+action+`"`) {
+				t.Fatal(err, m)
+			}
+		})
 	}
 }

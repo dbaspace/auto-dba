@@ -287,7 +287,9 @@ func (h *TicketHandler) EditDDLChange(c *gin.Context) {
 		}
 		byNo := map[string]store.ReleaseDDL{}
 		for _, row := range board.Data {
- if row.Removed {continue}
+			if row.Removed {
+				continue
+			}
 			for _, m := range row.members {
 				byNo[m.TicketNo] = m
 			}
