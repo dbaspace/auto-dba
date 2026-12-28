@@ -105,6 +105,11 @@ func summarizeScope(s *store.PublicationScope, e store.DDLEvent, access scopeAcc
 }
 
 func (r *releaseRow) addBoardEvent(e store.DDLEvent) {
+	if e.ForceStatus != nil {
+		audit := *e.ForceStatus
+		audit.ActorID, audit.RequestID, audit.Digest = "", "", ""
+		e.ForceStatus = &audit
+	}
 	if e.Publication != nil && (e.Publication.ReleaseScope != nil || e.Publication.ServiceBasis != nil) {
 		if e.Publication.ReleaseScope != nil {
 			r.scopeEvents = append(r.scopeEvents, e)

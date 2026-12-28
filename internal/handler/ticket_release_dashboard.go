@@ -234,10 +234,11 @@ type boardGroup struct {
 	links  []store.DDLEvent
 	change *store.DDLChange
 	releaseGroup
-	method    string
-	ambiguous []string
-	review    bool
-	reasons   []string
+	method          string
+	ambiguous       []string
+	review          bool
+	pendingMismatch bool
+	reasons         []string
 }
 
 // 分租户、目标、服务集处理多单拼接。重复提交保留为独立记录，不按 SHA 吞掉。
@@ -293,6 +294,11 @@ func (b *boardIndex) groups(rows []releaseSide) []boardGroup {
 				continue
 			}
 			if !groupMatchesSQL(g.releaseGroup, p) {
+				// An in-flight candidate must not be treated as an offline release.
+				switch p.issue.Status {
+				case store.StatusPending, store.StatusApproved, store.StatusRunning, store.StatusScheduled, store.StatusPaused:
+					g.pendingMismatch = true
+				}
 				g.flag("测试与生产 SQL 或分库规则不一致，请对比工单")
 				continue
 			}
@@ -420,18 +426,36 @@ func (h *TicketHandler) canCorrectRelease(c *gin.Context) bool {
 	return err == nil && ok
 }
 
-func (h *TicketHandler) EditDDLRelease(c *gin.Context) {
-	var req struct {
-		Basis   string   `json:"basis"`
-		Test    string   `json:"test"`
-		Kind    string   `json:"kind"`
-		Prod    string   `json:"prod"`
-		Targets []string `json:"targets"`
-		Reason  string   `json:"reason"`
-		Value   string   `json:"value"`
+// Both legacy write kinds must pass this check, even with the correction URN.
+func prepareOrdinaryCorrection(row *releaseRow, req releaseEditRequest, e *store.DDLEvent) (int, string) {
+	if row == nil || (row.Kind != "test" && row.Kind != "prod") || row.Basis != req.Basis {
+		return 409, "变更依据已更新，请刷新后重新核实"
 	}
+	if row.statusProtected() {
+		return 403, "该历史状态仅允许内置 admin 在原租户强制修正或恢复"
+	}
+	if req.Kind == "status_reset" {
+		e.Value = row.autoBeforeReview
+	} else {
+		switch req.Value {
+		case "已上线", "部分执行", "未上线", "待核实":
+			e.Value = req.Value
+		default:
+			return 400, "无效的上线状态"
+		}
+	}
+	row.annotateEvent(e)
+	return 0, ""
+}
+
+func (h *TicketHandler) EditDDLRelease(c *gin.Context) {
+	var req releaseEditRequest
 	if c.ShouldBindJSON(&req) != nil || strings.TrimSpace(req.Reason) == "" || len(req.Reason) > 1000 || len(req.Targets) > 1000 {
 		c.JSON(400, gin.H{"message": "请填写操作原因并检查目标数量"})
+		return
+	}
+	if req.Kind == "force_status" || req.Kind == "force_status_reset" {
+		h.editForcedStatus(c, req)
 		return
 	}
 	if !h.canManageRelease(c) && !((req.Kind == "status_override" || req.Kind == "status_reset") && h.canCorrectRelease(c)) {
@@ -475,21 +499,9 @@ func (h *TicketHandler) EditDDLRelease(c *gin.Context) {
 				break
 			}
 		}
-		if row == nil || (row.Kind != "test" && row.Kind != "prod") || row.Basis != req.Basis {
-			c.JSON(409, gin.H{"message": "变更依据已更新，请刷新后重新核实"})
+		if code, msg := prepareOrdinaryCorrection(row, req, &e); code != 0 {
+			c.JSON(code, gin.H{"message": msg})
 			return
-		}
-		row.annotateEvent(&e)
-		if req.Kind == "status_reset" {
-			e.Value = row.autoBeforeReview
-		} else {
-			switch req.Value {
-			case "已上线", "部分执行", "未上线", "待核实":
-				e.Value = req.Value
-			default:
-				c.JSON(400, gin.H{"message": "无效的上线状态"})
-				return
-			}
 		}
 		if err := h.Store.SaveReleaseCorrection(e, row.seq); err != nil {
 			if err == store.ErrReleaseChanged {

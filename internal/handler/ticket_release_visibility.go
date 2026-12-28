@@ -258,6 +258,10 @@ func (h *TicketHandler) visibleReleaseBoard(c *gin.Context, tid string) *release
 		}
 	}
 	if source == "" && c.Query("candidate") == "" {
+		if err := h.applyForceRights(c.Request.Context(), board, tid, forceSession(c, allowHistory)); err != nil {
+			c.JSON(500, gin.H{"message": "核对历史工单发布范围失败"})
+			return nil
+		}
 		h.applyServiceRights(c, board.Data)
 	}
 	if err := h.showBoardScopes(c, board.Data, granted); err != nil {

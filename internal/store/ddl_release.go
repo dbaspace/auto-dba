@@ -53,6 +53,7 @@ type Publication struct {
 	TestHash             string
 }
 type DDLEvent struct {
+	ForceStatus     *ForcedStatus     `json:"force_status,omitempty"`
 	Edit            *ServiceEdit      `json:"service_edit,omitempty"`
 	HistoryVersions []int             `json:"history_versions,omitempty"`
 	HistoryActorID  string            `json:"history_actor_id,omitempty"`

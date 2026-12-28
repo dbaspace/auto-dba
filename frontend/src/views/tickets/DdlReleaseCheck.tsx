@@ -12,6 +12,7 @@ import api, { getAuthEpoch } from '../../api/request'
 import ReleaseVersions from './ReleaseVersions'
 import { useAppSelector } from '../../store'
 import { collectPaths, pathAllowed } from '../../constants/routes'
+import { ForceActions, ForceResult, ordinaryCorrection, reviewableRows } from './DdlForceStatus'
 import ReleaseActions, { StatusCorrection } from './ReleaseActions'
 import {
   canPrepare,
@@ -136,6 +137,7 @@ function ReleaseBoard() {
   const [result, setResult] = useState<Response>()
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState(false)
+  const [report, setReport] = useState<ForceResult[]>()
   const [batch, setBatch] = useState<Release[]>()
   const [editing, edit] = useState<{ row: Release; initial: string }>()
   const [selected, select] = useState('')
@@ -194,6 +196,11 @@ function ReleaseBoard() {
   }
   const active = useAppSelector((s) => s.tabs.activeKey)
   const openTicket = React.useRef(ticket)
+  React.useEffect(() => setReport(undefined), [active, query])
+  React.useEffect(() => {
+    setBatch(undefined)
+    edit(undefined)
+  }, [active, query, page])
   React.useEffect(() => {
     if (active.split('?')[0] !== '/ops/ddl-release') return
     setBusy(true)
@@ -222,7 +229,7 @@ function ReleaseBoard() {
   const exact = !busy && !error && result?.view === 'all' && !rows.length && active.split('?')[0] === '/ops/ddl-release'
     && /^T[0-9a-f]{12}$/i.test(query.ticket.trim()) ? query.ticket.trim() : ''
   const hint =
-    detail && result && !error && detail.state === '待核实' ? correctionHint(detail, result.correct, result.audit) : ''
+    detail && result && !error && (detail.state === '待核实' || detail.force_status_protected) ? correctionHint(detail, result.correct, result.audit) : ''
   const services = result?.global || !!result?.services?.length || !!query.service
   const change = (key: keyof typeof blank, value?: string, debounce = false) => {
     if (key === 'status' && query.status === (value || '')) return
@@ -310,7 +317,7 @@ function ReleaseBoard() {
           <Button size="small" type="link" onClick={() => select(r.test_ticket_id)}>
             详情
           </Button>
-          {canCorrect && r.writable && (r.kind !== 'prod' || r.prod_tickets?.[0]?.status === 'executed') && (
+          {canCorrect && ordinaryCorrection(r) && (
             <Button size="small" type="link" onClick={() => edit({ row: r, initial: '' })}>
               修正状态
             </Button>
@@ -319,13 +326,7 @@ function ReleaseBoard() {
       ),
     },
   ]
-  const pending = shown.filter(
-    (r) =>
-      r.writable &&
-      (r.kind !== 'prod' || r.prod_tickets?.[0]?.status === 'executed') &&
-      !r.override &&
-      ['待核实', '生产已执行', '历史已执行'].includes(r.state),
-  )
+  const pending = error || busy ? [] : reviewableRows(shown, !!canCorrect)
   const counts = new Map(Object.entries(result?.counts || {}))
   const extraCount = [
     query.tenant,
@@ -459,13 +460,20 @@ function ReleaseBoard() {
           刷新
         </Button>
       </div>
-      {batch && result?.correct && !error && (
-        <StatusCorrection rows={batch} initial="" close={() => setBatch(undefined)} reload={load} />
+      {report && (
+        <Modal open title={'状态修正 · 成功 ' + report.filter(r => r.status === '成功').length + ' / ' + report.length}
+          onCancel={() => setReport(undefined)} onOk={() => setReport(undefined)} okText="关闭"
+          cancelButtonProps={{ style: { display: 'none' } }}>
+          {report.map(r => <div key={r.no}>{r.no} · {r.status} {r.reason}</div>)}
+        </Modal>
+      )}
+      {batch && result && !error && (
+        <StatusCorrection report={setReport} batch rows={batch} initial="" close={() => setBatch(undefined)} reload={load} />
       )}
       {error && <Alert type="error" showIcon message={result ? '刷新失败，当前显示上次结果' : '加载失败，请重试'} />}
       <div className="ddl-counts">
         {' '}
-        {canCorrect && pending.length > 0 && (
+        {pending.length > 0 && (
           <Button onClick={() => setBatch(pending)}>本页核查 · {pending.length}</Button>
         )}
         {[['', result?.scanned || 0] as const, ...counts].map(([state, n]) => (
@@ -513,14 +521,14 @@ function ReleaseBoard() {
           columns={columns}
         />
       </div>
-      {editing && result?.correct && !error && (
-        <StatusCorrection rows={[editing.row]} initial={editing.initial} close={() => edit(undefined)} reload={load} />
+      {editing && result && !error && (
+        <StatusCorrection report={setReport} rows={[editing.row]} initial={editing.initial} close={() => edit(undefined)} reload={load} />
       )}
       <Drawer title="DDL 变更详情" width={760} open={!!detail} onClose={() => select('')}>
         {detail && (
           <div className="ddl-info">
             <div>
-              <Tag color={tone(detail.state)}>{detail.state}</Tag>
+              <Tag color={tone(detail.state)}>{detail.state}{detail.override ? ' · 人工' : ''}</Tag>
               {detail.engine} · {detail.test_db} · {detail.object}
             </div>
             {detail.completeness && (
@@ -567,9 +575,8 @@ function ReleaseBoard() {
               <Button loading={busy} onClick={load}>
                 刷新匹配结果
               </Button>
-              {canCorrect &&
-                detail.writable &&
-                (detail.kind !== 'prod' || detail.prod_tickets?.[0]?.status === 'executed') && (
+              {!busy && !error && <ForceActions row={detail} open={(initial) => edit({ row: detail, initial })} />}
+              {canCorrect && ordinaryCorrection(detail) && (
                   <>
                     <Button onClick={() => edit({ row: detail, initial: '' })}>修正状态</Button>
                     {detail.override ? (

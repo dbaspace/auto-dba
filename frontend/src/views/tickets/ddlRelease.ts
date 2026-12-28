@@ -27,6 +27,8 @@ export type Target = {
 }
 export type ProductionDB = { env?: string; id: string; instance: string; name: string; db: string; engine: string }
 export type ChangeEvent = {
+  force_status?: { version: number; auto: string; total: number; evidence?: string; completed?: string; batch?: boolean }
+  done?: number
   history_versions?: number[]
   prod_id?: string
   publication?: { analysis?: import('./DdlMatch').Analysis; confirmation?: string; Production: number[]; Ordinals: number[] }
@@ -54,6 +56,11 @@ export function completenessOptions(counts: Partial<Record<Completeness, number>
 }
 
 export type Release = {
+  force_status_protected?: boolean
+  can_force_status?: boolean
+  can_reset_force_status?: boolean
+  force_status_switch?: boolean
+  reset_auto_status?: string
   history_link?: boolean
   history_undo?: string[]
   history_switch?: boolean
@@ -149,6 +156,9 @@ export function targetProgress(targets: Target[]) {
 }
 
 export function correctionHint(row: Release, correct: boolean, audit: boolean) {
+  if (row.force_status_switch) return '请切换到「' + row.tenant + '」租户后核实历史状态。'
+  if (row.can_force_status || row.can_reset_force_status) return ''
+  if (row.force_status_protected) return '仅内置 admin 可在工单原租户修正符合条件的历史状态，请核对归属和发布占用。'
   if (audit && row.history_undo?.length) return '租户模式仅允许解除本人补上的关联，不能修正状态。'
   if (row.referenced) return '跨租户测试引用在提单时已确认，请核对本租户生产记录。'
   if (audit) return '审计模式仅可查看。请在工单所属租户的正常会话中核实。'

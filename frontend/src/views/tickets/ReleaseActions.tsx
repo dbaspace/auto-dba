@@ -2,7 +2,8 @@ import React, { useState } from 'react'
 import { Checkbox, Button, Input, Modal, Select, Space, message } from 'antd'
 import api from '../../api/request'
 import HistoryLink from './HistoryLink'
-import { coverage, labels, ProductionDB, Release, statusOf } from './ddlRelease'
+import { ProductionDB, Release } from './ddlRelease'
+import { CorrectionProps, CorrectionRow, ForceCorrection } from './DdlForceStatus'
 
 const names = {
   intent: '设置发布意图',
@@ -162,8 +163,8 @@ export default function ReleaseActions({
               {e.at} · {e.actor} ·{' '}
               {names[e.kind] ||
                 {
-                  status_override: '修正状态',
-                  status_reset: '恢复自动判定',
+                  status_override: e.force_status ? '强制修正状态' : '修正状态',
+                  status_reset: e.force_status ? '强制修正后恢复自动判定' : '恢复自动判定',
                   scope_snapshot: '发布范围快照',
                   create: '创建生产工单',
                   publish_statements: row.referenced ? '已引用跨租户测试单' : '关联测试语句',
@@ -175,6 +176,12 @@ export default function ReleaseActions({
               {e.targets?.map((id) => targets.find((t) => t.id === id)?.db || id).join('、')}{' '}
               {e.previous && e.previous + ' → '}
               {e.value} {e.reason}
+              {e.force_status && <span>
+                {e.force_status.batch && ' · 本页核查'} · 测试版本 {e.force_status.version} · 系统判定 {e.force_status.auto}
+                {' · 当时覆盖 '}{e.done || 0}/{e.force_status.total}
+                {e.force_status.evidence && ' · 依据 ' + e.force_status.evidence}
+                {e.force_status.completed && ' · 已完成范围 ' + e.force_status.completed}
+              </span>}
               {e.history_versions && <span> · 测试版本 {e.history_versions[0]} · 生产版本 {e.history_versions[1]}</span>}
               {e.tickets?.length ? (
                 <span>
@@ -190,18 +197,23 @@ export default function ReleaseActions({
   )
 }
 
-export function StatusCorrection({
-  rows,
-  close,
-  reload,
-  initial,
-}: {
-  rows: Release[]
-  close: () => void
-  reload: () => Promise<void>
-  initial: string
-}) {
-  const batch = rows.length > 1
+export function StatusCorrection(props: CorrectionProps) {
+  const forced = props.rows.filter(row => row.force_status_protected)
+  const ordinary = props.rows.filter(row => !row.force_status_protected)
+  const [force, setForce] = useState(forced.length > 0)
+  const mode = !!forced.length && !!ordinary.length && (
+    <Select aria-label="本页核查类型" style={{ width: '100%' }} value={force ? 'force' : 'ordinary'}
+      onChange={v => setForce(v === 'force')} options={[
+        { value: 'force', label: '强制修正 · ' + forced.length + ' 条（单独提交）' },
+        { value: 'ordinary', label: '普通修正 · ' + ordinary.length + ' 条（单独提交）' },
+      ]} />
+  )
+  return force
+    ? <ForceCorrection {...props} rows={forced} mode={mode} />
+    : <OrdinaryCorrection {...props} rows={ordinary} mode={mode} />
+}
+
+function OrdinaryCorrection({ rows, initial, close, reload, mode, batch = false }: CorrectionProps) {
   const [selected, setSelected] = useState<string[]>(batch ? [] : [rows[0].test_ticket_id])
   const [page, setPage] = useState(0)
   const [value, setValue] = useState(initial)
@@ -255,6 +267,7 @@ export function StatusCorrection({
       okButtonProps={{ disabled: !selected.length || !value || (!reason && !note.trim()) }}
     >
       <Space direction="vertical" style={{ width: '100%' }}>
+        {!saving && mode}
         {rows.slice(page * 5, page * 5 + 5).map((row) => (
           <div key={row.test_ticket_id} style={{ borderBottom: '1px solid #ddd', paddingBottom: 8 }}>
             {batch && (
@@ -270,29 +283,7 @@ export function StatusCorrection({
                 已核对
               </Checkbox>
             )}
-            <strong>
-              {row.test_db} ·{' '}
-              {row.test_tickets.length
-                ? '测试 ' + row.test_tickets.map((t) => t.ticket_no + ' ' + (labels[t.status || ''] || '')).join('、')
-                : '未关联测试'}
-            </strong>
-            <div>
-              生产{' '}
-              {row.prod_tickets?.map((t) => t.ticket_no + ' ' + (labels[t.status || ''] || '')).join('、') || '未关联'}{' '}
-              · 覆盖 {coverage(row)}
-            </div>
-            <div>
-              当前{statusOf(row)} · 系统判定{row.auto_status} · {row.reasons?.join('；')}
-            </div>
-            <details>
-              <summary>核查 SQL 和目标库</summary>
-              <pre style={{ whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}>{row.sql_snippet}</pre>
-              {row.databases?.map((db) => (
-                <div key={db.instance_id + db.db_name}>
-                  {db.env} / {db.instance_name} / {db.db_name} · {db.landed ? '成功' : db.blocked || '未确认'}
-                </div>
-              ))}
-            </details>
+            <CorrectionRow row={row} />
           </div>
         ))}
         {rows.length > 5 && (

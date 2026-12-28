@@ -175,6 +175,16 @@ func (r *releaseRow) resolveStatus(g boardGroup) {
 		}
 	}
 	r.evidenceKey = releaseHash([]any{evidence, targets, r.Mapping, evidenceStatus, r.Intent, r.Reasons})
+	// Keep the legacy event basis for older readers. For a forced decision,
+	// compare target identities without treating a display name as a new target.
+	r.forceEvidence = ""
+	if r.missingProduction() && len(r.members) == 1 {
+		for i := range targets {
+			targets[i].InstanceName = ""
+		}
+		t := r.members[0]
+		r.forceEvidence = releaseHash([]any{evidence, targets, r.Mapping, r.Auto, r.Reasons, t.TenantID, t.DatabaseID, t.CurrentVersionNo})
+	}
 	r.Reasons = slices.DeleteFunc(r.Reasons, func(reason string) bool { return reason == legacyNoProdReason })
 	var last *store.DDLEvent
 	for i := range r.Events {
@@ -187,17 +197,25 @@ func (r *releaseRow) resolveStatus(g boardGroup) {
 		}
 	}
 	r.Basis = releaseHash([]any{r.evidenceKey, r.seq})
-	if last == nil {
-		return
-	}
-	if last.Kind == "status_override" {
-		if last.Basis == r.evidenceKey {
+	if last != nil && last.Kind == "status_override" {
+		r.lastOverride, r.lastForced = true, last.ForceStatus != nil
+		valid := last.Basis == r.evidenceKey
+		if r.lastForced {
+			valid = !r.forceBlocked && r.forceEvidence != "" && last.ForceStatus.StableBasis == r.forceEvidence
+		}
+		if valid {
 			r.Override = last.Value
 		} else {
 			r.Review = true
 			r.Auto = "待核实"
 			r.Reasons = append(r.Reasons, "人工确认后工单、执行记录或目标已变化，请重新核实")
 		}
+	}
+	// Bind the preview to the original test even if a new version has identical SQL.
+	// Keep the persisted evidence key compatible with ordinary corrections.
+	if r.statusProtected() && len(r.members) > 0 {
+		t := r.members[0]
+		r.Basis = releaseHash([]any{r.Basis, t.TenantID, t.DatabaseID, t.CurrentVersionNo})
 	}
 }
 

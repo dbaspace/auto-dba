@@ -33,6 +33,14 @@ type prodDB struct {
 }
 
 type releaseRow struct {
+	ForceProtected                         bool   `json:"force_status_protected,omitempty"`
+	CanForceStatus                         bool   `json:"can_force_status,omitempty"`
+	CanResetForceStatus                    bool   `json:"can_reset_force_status,omitempty"`
+	ForceSwitch                            bool   `json:"force_status_switch,omitempty"`
+	ResetAuto                              string `json:"reset_auto_status,omitempty"`
+	lastOverride, lastForced, forceBlocked bool
+	forceEvidence                          string
+
 	Referenced             bool     `json:"referenced,omitempty"`
 	HistoryLink            bool     `json:"history_link,omitempty"`
 	HistoryUndo            []string `json:"history_undo,omitempty"`
@@ -448,6 +456,10 @@ func (h *TicketHandler) queryReleaseBoard(ctx context.Context, tid, prodID, test
 		}
 
 		item.Review = g.review || problem != ""
+		item.forceBlocked = problem != "" || g.pendingMismatch
+		for _, active := range board.links[test.ID] {
+			item.forceBlocked = item.forceBlocked || active
+		}
 		item.Reasons = append(item.Reasons, g.reasons...)
 		if problem != "" {
 			item.Reasons = append(item.Reasons, problem)
