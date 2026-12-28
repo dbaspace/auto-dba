@@ -171,6 +171,9 @@ func (b *boardIndex) computeScopes(it *store.Issue, user string, previous map[st
 		}
 		scopes = append(scopes, s)
 		result.Required = result.Required || s.Decision == scopeSubset
+		if pub.ServiceBasis != nil {
+			decisions = append(decisions, pub.ServiceBasis)
+		}
 		decisions = append(decisions, []any{event.TestID, pub.TestHash, pub.Ordinals, event.Targets, trail.last, b.mappings[mapKey(test)], b.logical[mapKey(test)], s})
 	}
 	result.Basis = scopeBasis(it, user, decisions)

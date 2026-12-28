@@ -702,6 +702,8 @@ func Init(e *gin.Engine, d Deps) {
 	t.POST("/ddl-publication-policy", d.Ticket.PublicationPolicy)
 	t.POST("/ddl-match", d.Ticket.PreviewPublication)
 	t.POST("/ddl-service", d.Ticket.DDLServiceRequirement)
+	t.GET("/ddl-service-maintenance", d.Ticket.DDLServiceMaintenance)
+	t.POST("/ddl-service-maintenance", d.Ticket.DDLServiceMaintenance)
 	t.POST("/check-sql", d.Ticket.CheckSQL)
 	t.GET("/stats", d.Ticket.Stats)
 	t.GET("/dashboard/stats", d.Ticket.DashboardStats)

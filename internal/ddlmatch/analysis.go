@@ -300,3 +300,30 @@ func Scorer(prod []Part, d Shards) func([]Part, Shards) (score, matched, product
 		return n * 100 / len(a), n, count
 	}
 }
+
+// ReusesPublished reports an extra occurrence of an already consumed test
+// statement. Repeated identical statements that are still available count first.
+func ReusesPublished(test []Part, src Shards, prod []Part, dst Shards) bool {
+	cfg := sourceConfig(test, src, dst)
+	remaining := map[string]int{}
+	consumed := map[string]bool{}
+	for _, u := range units(test, cfg, nil) {
+		remaining[u.key]++
+	}
+	for _, p := range test {
+		if !p.Used {
+			continue
+		}
+		p.Used = false
+		for _, u := range units([]Part{p}, cfg, nil) {
+			consumed[u.key] = true
+		}
+	}
+	for _, u := range units(prod, dst, nil) {
+		remaining[u.key]--
+		if remaining[u.key] < 0 && consumed[u.key] {
+			return true
+		}
+	}
+	return false
+}

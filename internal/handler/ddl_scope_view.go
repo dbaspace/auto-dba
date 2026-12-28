@@ -4,6 +4,7 @@ import (
 	"auto-dba/internal/middleware"
 	"auto-dba/internal/store"
 	"github.com/gin-gonic/gin"
+	"strings"
 )
 
 // Only this projection leaves the server. Never expose persisted registration
@@ -104,10 +105,13 @@ func summarizeScope(s *store.PublicationScope, e store.DDLEvent, access scopeAcc
 }
 
 func (r *releaseRow) addBoardEvent(e store.DDLEvent) {
-	if e.Publication != nil && e.Publication.ReleaseScope != nil {
-		r.scopeEvents = append(r.scopeEvents, e)
+	if e.Publication != nil && (e.Publication.ReleaseScope != nil || e.Publication.ServiceBasis != nil) {
+		if e.Publication.ReleaseScope != nil {
+			r.scopeEvents = append(r.scopeEvents, e)
+		}
 		pub := *e.Publication
 		pub.ReleaseScope = nil
+		pub.ServiceBasis = nil
 		e.Publication = &pub
 	}
 	if e.Publication != nil && e.Publication.SourceTenantID != "" {
@@ -123,6 +127,32 @@ func (r *releaseRow) addBoardEvent(e store.DDLEvent) {
 			r.historyOwners[e.ProdID] = e.HistoryActorID
 		}
 		e.HistoryActorID = ""
+	}
+	if e.Kind == store.ServiceEditKind && e.Edit != nil {
+		var before, after []string
+		for _, id := range strings.Split(e.Previous, ",") {
+			if name := e.Edit.Before[id]; name != "" {
+				before = append(before, name)
+			}
+		}
+		for _, id := range strings.Split(e.Value, ",") {
+			if name := e.Services[id]; name != "" {
+				after = append(after, name)
+			}
+		}
+		e.Previous = strings.Join(before, "、")
+		if e.Previous == "" {
+			e.Previous = "未绑定"
+		}
+		e.Value = strings.Join(after, "、")
+		for _, m := range r.members {
+			if m.ID == e.TestID {
+				e.Value += " · " + m.TicketNo
+			}
+		}
+		e.Edit = nil
+		e.Basis = ""
+		e.Services = nil
 	}
 	e.Source = ""
 	r.Events = append(r.Events, e)

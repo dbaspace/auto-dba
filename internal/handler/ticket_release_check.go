@@ -88,36 +88,40 @@ type releaseRow struct {
 	Tenant         string `json:"tenant"`
 	RequireService bool   `json:"require_service"`
 
-	LogicalSHA    string       `json:"logical_sha"`
-	Conclusion    string       `json:"conclusion"`
-	TestTicketNo  string       `json:"test_ticket_no"`
-	TestTicketID  string       `json:"test_ticket_id"`
-	TestTickets   []prodTicket `json:"test_tickets"`
-	ProdTicketNo  string       `json:"prod_ticket_no,omitempty"`
-	ProdTicketID  string       `json:"prod_ticket_id,omitempty"`
-	ProdTickets   []prodTicket `json:"prod_tickets,omitempty"`
-	TestSubmitter string       `json:"test_submitter,omitempty"`
-	TestCreatedAt string       `json:"test_created_at,omitempty"`
-	SQLSnippet    string       `json:"sql_snippet"`
-	ProdInstances []string     `json:"prod_instances"`
-	ProdScope     int          `json:"prod_scope"`
-	ProdDone      int          `json:"prod_done"`
-	Databases     []releaseDB  `json:"databases"`
-	HistoryNote   string       `json:"history_note,omitempty"`
-	ServiceNames  []string     `json:"service_names,omitempty"`
-	serviceIDs    []string     `json:"-"`
+	LogicalSHA          string       `json:"logical_sha"`
+	Conclusion          string       `json:"conclusion"`
+	TestTicketNo        string       `json:"test_ticket_no"`
+	TestTicketID        string       `json:"test_ticket_id"`
+	TestTickets         []prodTicket `json:"test_tickets"`
+	ProdTicketNo        string       `json:"prod_ticket_no,omitempty"`
+	ProdTicketID        string       `json:"prod_ticket_id,omitempty"`
+	ProdTickets         []prodTicket `json:"prod_tickets,omitempty"`
+	TestSubmitter       string       `json:"test_submitter,omitempty"`
+	TestCreatedAt       string       `json:"test_created_at,omitempty"`
+	SQLSnippet          string       `json:"sql_snippet"`
+	ProdInstances       []string     `json:"prod_instances"`
+	ProdScope           int          `json:"prod_scope"`
+	ProdDone            int          `json:"prod_done"`
+	Databases           []releaseDB  `json:"databases"`
+	HistoryNote         string       `json:"history_note,omitempty"`
+	ServiceNames        []string     `json:"service_names,omitempty"`
+	serviceTenantActive bool
+	serviceLabels       map[string]string
+	serviceIDs          []string `json:"-"`
 }
 
 type prodTicket struct {
-	Ambiguous  bool   `json:"ambiguous,omitempty"`
-	TargetID   string `json:"target_id,omitempty"`
-	Env        string `json:"env,omitempty"`
-	Submitter  string `json:"submitter,omitempty"`
-	Created    string `json:"created,omitempty"`
-	Restricted bool   `json:"restricted,omitempty"`
-	Status     string `json:"status,omitempty"`
-	TicketNo   string `json:"ticket_no"`
-	TicketID   string `json:"ticket_id"`
+	ServiceIDs     *[]string `json:"service_ids,omitempty"`
+	CanEditService bool      `json:"can_edit_service,omitempty"`
+	Ambiguous      bool      `json:"ambiguous,omitempty"`
+	TargetID       string    `json:"target_id,omitempty"`
+	Env            string    `json:"env,omitempty"`
+	Submitter      string    `json:"submitter,omitempty"`
+	Created        string    `json:"created,omitempty"`
+	Restricted     bool      `json:"restricted,omitempty"`
+	Status         string    `json:"status,omitempty"`
+	TicketNo       string    `json:"ticket_no"`
+	TicketID       string    `json:"ticket_id"`
 }
 
 type releaseDB struct {
@@ -284,6 +288,7 @@ func (h *TicketHandler) queryReleaseBoard(ctx context.Context, tid, prodID, test
 		return nil, err
 	}
 	events = append(events, simulate...)
+	corrections := store.ServiceCorrections(events)
 	for i := range rows {
 		side := &rows[i]
 		if inst := byID[side.issue.InstanceID]; inst != nil {
@@ -461,6 +466,20 @@ func (h *TicketHandler) queryReleaseBoard(ctx context.Context, tid, prodID, test
 			}
 		}
 		item.Mapping = board.mappings[mapKey(g.tests[0])]
+		item.serviceIDs = nil
+		item.serviceTenantActive = policies[test.TenantID].Status == store.TenantStatusActive
+		item.serviceLabels = map[string]string{}
+		for _, m := range members {
+			issue := m.issue
+			edit := corrections[issue.ID]
+			issue.ApplyCorrection(edit)
+			if issue.Correction != nil {
+				for id, label := range edit.Services {
+					item.serviceLabels[id] = label
+				}
+			}
+			item.serviceIDs = append(item.serviceIDs, issue.EffectiveServices())
+		}
 		for _, t := range members {
 			for _, event := range board.history[t.issue.ID] {
 				if t.issue.ID == test.ID {
@@ -578,7 +597,7 @@ func (h *TicketHandler) fillReleaseServiceNames(rows []releaseRow) {
 			ids = append(ids, strings.Split(raw, ",")...)
 		}
 	}
-	names, err := h.Store.BizServiceNames(ids)
+	names, err := h.Store.DDLServiceLabels(ids)
 	if err != nil {
 		return
 	}
@@ -597,14 +616,17 @@ func (h *TicketHandler) fillReleaseServiceNames(rows []releaseRow) {
 							name = old + "（历史）"
 						}
 					}
+					if old := rows[i].serviceLabels[id]; old != "" && !rows[i].Restricted {
+						name = old + "（历史）"
+					}
 					if name == "" {
 						name = "服务已删除"
 					}
 				}
-				if _, ok := seen[name]; ok {
+				if _, ok := seen[id]; ok {
 					continue
 				}
-				seen[name] = struct{}{}
+				seen[id] = struct{}{}
 				rows[i].ServiceNames = append(rows[i].ServiceNames, name)
 			}
 		}

@@ -1,4 +1,6 @@
 export type TicketRef = {
+  can_edit_service?: boolean
+  service_ids?: string[]
   ambiguous?: boolean
   target_id?: string
   env?: string

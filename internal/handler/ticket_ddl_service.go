@@ -101,7 +101,7 @@ func (h *TicketHandler) lookupDDLService(c *gin.Context, req ticketSubmitReq, vi
 			}
 			continue
 		}
-		set := ddlsvc.NormalizeServiceSet(item.ticket.BizServiceID)
+		set := ddlsvc.NormalizeServiceSet(item.ticket.EffectiveServices())
 		if out.Ticket != nil && set != out.Ticket.ServiceID {
 			// Matches across different services cannot identify the intended set.
 			return ddlServiceLookup{}

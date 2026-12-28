@@ -19,6 +19,7 @@ import (
 
 const referenceRule = "ddl-reference-v1"
 
+var errReferenceUnavailable = errors.New("匹配查询暂未完成，请稍后重试")
 var errReference = errors.New("测试工单已不匹配或不可用，请重新选择")
 
 type referenceRequest struct {
@@ -26,6 +27,7 @@ type referenceRequest struct {
 	token   string
 }
 type referenceInput struct {
+	frozenService             *store.ServiceBasis
 	it                        *store.Issue
 	targets, databases        []store.Database
 	logical                   []store.LogicalDatabase
@@ -269,6 +271,7 @@ func (h *TicketHandler) referenceMatches(ctx context.Context, in referenceInput,
 	policy := releaseHash([]any{referenceRule, r, src.ID, src.EnvID, src.IDC, source.DBName, in.engine, matched})
 	var matches []referenceMatch
 	err = h.Store.VisitReferenceTests(ctx, r.TestTenantID, source.ID, only, func(t store.ReleaseDDL, at, trace string) {
+		t.Correction = nil // Legacy rules always use the original service.
 		if in.lookup != "" && !strings.EqualFold(in.lookup, t.TicketNo) || t.DBName != source.DBName || t.InstanceID != source.InstanceID || serviceDiff(t.BizServiceID, in.it.BizServiceID) {
 			return
 		}
@@ -429,7 +432,7 @@ func referenceEvent(in referenceInput, m referenceMatch, confirmation string) (s
 	if err != nil {
 		return store.DDLEvent{}, err
 	}
-	p := &store.Publication{Rule: autoReferenceRule, ReferenceContent: productionContent(in), SourceTenantID: t.TenantID, SourceDatabaseID: t.DatabaseID, SourceStamp: m.stamp, ReferenceUser: in.uid, ReferencePolicy: m.policy,
+	p := &store.Publication{ServiceBasis: t.Correction, Rule: autoReferenceRule, ReferenceContent: productionContent(in), SourceTenantID: t.TenantID, SourceDatabaseID: t.DatabaseID, SourceStamp: m.stamp, ReferenceUser: in.uid, ReferencePolicy: m.policy,
 		TestHash: changeKey(releaseSide{issue: t}), TestVersion: t.CurrentVersionNo, Total: len(in.parts), SummaryOnly: true, Analysis: report, Confirmation: confirmation}
 	for i := range in.parts {
 		p.Ordinals = append(p.Ordinals, i+1)
@@ -449,7 +452,10 @@ func referenceConfigCheck() func() bool {
 
 func (h *TicketHandler) reviewReferences(c *gin.Context, in referenceInput, req referenceRequest, previous map[string]releaseSide, reader publicationReader, preview gin.H, choice *scopeChoice, confirmation string) error {
 	now := time.Now()
-	if !h.referenceLimit.allow(in.uid, now) || h.Store.CheckTicketSubmitAllowed(in.user) != nil {
+	if !h.referenceLimit.allow(in.uid, now) {
+		return errReferenceUnavailable
+	}
+	if h.Store.CheckTicketSubmitAllowed(in.user) != nil {
 		return errReference
 	}
 	aead, err := referenceCipher(h.Secret)
@@ -469,6 +475,9 @@ func (h *TicketHandler) reviewReferences(c *gin.Context, in referenceInput, req 
 	ctx, cancel := context.WithTimeout(c.Request.Context(), 15*time.Second)
 	defer cancel()
 	matches, err := h.autoReferences(ctx, in, selection, false)
+	if err != nil && (ctx.Err() != nil || !errors.Is(err, errReference)) {
+		return errReferenceUnavailable
+	}
 	if err != nil {
 		return errReference
 	}
@@ -493,6 +502,9 @@ func (h *TicketHandler) reviewReferences(c *gin.Context, in referenceInput, req 
 		return errReference
 	}
 	selected := matches[0]
+	if t := selected.test; t.Correction != nil && !h.Store.ValidServiceBasis(ctx, t.TenantID, t.ID, t.CurrentVersionNo, t.Correction) {
+		return errReference
+	}
 	s, result, err := referenceScope(in, selected, previous)
 	if err != nil {
 		return err
@@ -555,8 +567,15 @@ func validateStoredReference(ctx context.Context, in referenceInput, e store.DDL
 func (h *TicketHandler) resolveStoredReference(ctx context.Context, in referenceInput, e store.DDLEvent) (referenceMatch, error) {
 	p := e.Publication
 	if p.Rule == referenceRule {
+		if p.ServiceBasis != nil {
+			return referenceMatch{}, errReference
+		}
 		return h.legacyReference(ctx, in, e)
 	}
+	if p.ServiceBasis != nil && !h.Store.ValidServiceBasis(ctx, p.SourceTenantID, e.TestID, p.TestVersion, p.ServiceBasis) {
+		return referenceMatch{}, errReference
+	}
+	in.frozenService = p.ServiceBasis
 	var err error
 	in.logical, err = h.Store.LogicalDatabases(in.it.TenantID)
 	if err != nil {
@@ -577,7 +596,7 @@ func matchSummary(m referenceMatch, token string, count int) referenceSummary {
 		suffix = string(no[len(no)-4:])
 	}
 	user := ""
-	if ddlsvc.NormalizeServiceSet(m.test.BizServiceID) != "" {
+	if ddlsvc.NormalizeServiceSet(m.test.EffectiveServices()) != "" {
 		user = m.test.Submitter
 	}
 	return referenceSummary{token, "T…" + suffix, user, m.at, count}

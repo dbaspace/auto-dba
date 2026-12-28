@@ -74,3 +74,55 @@ export function ScopeReport({ scope, addresses, selected, preview = false }: {
     </div>
   )
 }
+
+type TicketMatch = {
+  id: string
+  tests: number
+  targets: number
+  reason?: string
+  changed?: boolean
+  remaining?: string
+  release_scopes?: ScopeSummary[]
+}
+
+function scopeCount(group: Bucket) {
+  return group.envs + ' 环境 / ' + group.count + ' 库'
+}
+
+export function TicketPublicationScope({ match }: { match: TicketMatch }) {
+  const { tests, targets, id, reason, changed, remaining, release_scopes: scopes } = match
+  const heading = id + ' · ' + tests + ' 张测试单 · ' + targets + ' 个计划库'
+  const warning = changed ? '工单版本或目标已变化，请重新核对关联版本' : ''
+  const description = [reason, remaining].filter(Boolean).join(' · ')
+  if (!scopes?.length) {
+    return <Alert type={changed || remaining ? 'warning' : 'info'} message={warning || heading} description={description} />
+  }
+  const one = tests === 1 && scopes.length === 1 ? scopes[0] : undefined
+  const external = id.includes('跨租户')
+  return (
+    <>
+      {(changed || remaining) && <Alert type="warning" message={warning || heading} description={description} />}
+      <details className="ticket-publication-scope">
+        <summary>
+          <span>{external ? '已引用跨租户测试单' : '关联测试单'} {tests} 张</span>
+          {changed && <strong>提交时范围，需重新核对</strong>}
+          {one ? <>
+            <span>提交时匹配 {one.envs} 环境 / {one.matched} 库</span>
+            {one.previous.count > 0 && <span>此前已纳入 {scopeCount(one.previous)}</span>}
+            <strong>本次提交 {scopeCount(one.selected)}</strong>
+            {one.excluded.count > 0 ? <span>已确认本次不发 {scopeCount(one.excluded)}</span>
+              : one.decision === 'all_selected' && <span>已全部纳入</span>}
+          </> : <>
+            <span>可核对 {scopes.length} 条范围记录</span>
+            {scopes.some((s) => s.excluded.count > 0) && <span>含本次不发范围</span>}
+          </>}
+          {external && !changed && !remaining && <span>{reason}</span>}
+          <span className="scope-expand">展开明细 ▾</span>
+          <span className="scope-collapse">收起明细 ▴</span>
+        </summary>
+        <div>{heading}{!external && !changed && !remaining && reason && ' · ' + reason}</div>
+        {scopes.map((scope, i) => <ScopeReport key={i} scope={scope} />)}
+      </details>
+    </>
+  )
+}

@@ -529,3 +529,41 @@
   white-space: pre-wrap;
   word-break: break-word;
 }
+
+.ticket-publication-scope {
+  margin-block: 10px;
+  overflow-wrap: anywhere;
+}
+.ticket-publication-scope > summary {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 16px;
+  cursor: pointer;
+  padding: 8px 14px;
+  border: 1px solid #91caff;
+  border-radius: 6px;
+  background: #e6f4ff;
+}
+.ticket-publication-scope > summary:focus-visible {
+  outline: 2px solid #1677ff;
+  outline-offset: 2px;
+}
+.ticket-publication-scope > summary::-webkit-details-marker,
+.ticket-publication-scope:not([open]) .scope-collapse,
+.ticket-publication-scope[open] .scope-expand {
+  display: none;
+}
+.ticket-publication-scope > summary > span,
+.ticket-publication-scope > summary > strong {
+  max-width: 100%;
+  text-wrap: balance;
+}
+.ticket-publication-scope .scope-expand,
+.ticket-publication-scope .scope-collapse {
+  color: #0958d9;
+  margin-inline-start: auto;
+}
+.ticket-publication-scope[open] > summary {
+  margin-block-end: 10px;
+}

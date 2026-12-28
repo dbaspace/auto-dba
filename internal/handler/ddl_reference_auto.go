@@ -334,8 +334,11 @@ func automaticMatches(ctx context.Context, reader referenceReader, in referenceI
 		if ambiguous || ctx.Err() != nil {
 			return
 		}
+		if executing {
+			t.Correction = in.frozenService
+		}
 		d, ok := sources[store.ReferenceKey{Tenant: t.TenantID, Database: t.DatabaseID}]
-		if !ok || t.ID == "" || t.Status != store.StatusExecuted || t.InstanceID != d.Instance || t.DBName != d.Name || serviceDiff(t.BizServiceID, in.it.BizServiceID) {
+		if !ok || t.ID == "" || t.Status != store.StatusExecuted || t.InstanceID != d.Instance || t.DBName != d.Name || serviceDiff(t.EffectiveServices(), in.it.BizServiceID) {
 			return
 		}
 		if ids := ddlDataSourceIDs(t.NeedRollback, t.InstanceID); len(ids) != 1 || ids[0] != t.InstanceID {
@@ -369,6 +372,9 @@ func automaticMatches(ctx context.Context, reader referenceReader, in referenceI
 			return
 		}
 		policy := releaseHash([]any{family.identity, d.Tenant, d.ID, d.Instance, d.Name, d.EnvID, d.Code, d.Logical, at})
+		if t.Correction != nil {
+			policy = releaseHash([]any{policy, t.Correction})
+		}
 		m := referenceMatch{test: t, at: at, policy: policy, matched: family.matched, analysis: analysis}
 		if choice.Evidence != "" && choice.Evidence != choiceEvidence(m) {
 			return

@@ -34,6 +34,7 @@ type PublicationTarget struct {
 }
 
 type Publication struct {
+	ServiceBasis     *ServiceBasis     `json:"service_basis,omitempty"`
 	SourceTenantID   string            `json:"source_tenant_id,omitempty"`
 	SourceDatabaseID string            `json:"source_database_id,omitempty"`
 	ReferencePolicy  string            `json:"reference_policy,omitempty"`
@@ -52,6 +53,7 @@ type Publication struct {
 	TestHash             string
 }
 type DDLEvent struct {
+	Edit            *ServiceEdit      `json:"service_edit,omitempty"`
 	HistoryVersions []int             `json:"history_versions,omitempty"`
 	HistoryActorID  string            `json:"history_actor_id,omitempty"`
 	Publication     *Publication      `json:"publication,omitempty"`
@@ -283,6 +285,14 @@ func (d *DB) BoardExecution(ctx context.Context, ids []string, visit func(tenant
 }
 func (d *DB) BoardRevisions(ctx context.Context, ids []string, visit func(tenant, id, instance, db, sha string)) error {
 	return d.visitReleaseDetails(ctx, ids, `SELECT tenant_id,issue_id,instance_id,db_name,logical_sha FROM tbl_db_revisions WHERE issue_id`, visit)
+}
+
+// A retry may have older revisions on the same issue. Only use evidence
+// from the production version that is currently under review.
+func (d *DB) PublicationRevisions(ctx context.Context, ids []string, visit func(tenant, id, instance, db, sha string)) error {
+	return d.visitReleaseDetails(ctx, ids, `SELECT r.tenant_id,r.issue_id,r.instance_id,r.db_name,r.logical_sha FROM tbl_db_revisions r
+ JOIN tbl_issues t ON t.id=r.issue_id AND t.tenant_id=r.tenant_id AND COALESCE(t.current_version_no,0)=r.version_no
+ WHERE t.issue_type='ddl' AND r.issue_id`, visit)
 }
 
 // BoardRevision checks the visible PostgreSQL row versions in one statement.

@@ -2,7 +2,7 @@ import React from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { afterAll, describe, expect, it, vi } from 'vitest'
 import { Modal } from 'antd'
-import { confirmPublication, historyRows, PublicationReport, scanWarning, type Analysis } from './DdlMatch'
+import { statusRows, matchHint, confirmPublication, historyRows, PublicationReport, scanWarning, type Analysis } from './DdlMatch'
 import { ScopeReport, type ScopeSummary } from './DdlScope'
 import { publicationSQL } from './ddlRelease'
 
@@ -168,5 +168,46 @@ describe('生产 DDL 关联历史测试工单', () => {
     const full = render({ ...a, Matched: 3, Tests: 3, TestSQL: 3, Extra: null })
     expect(full).toContain('生产 SQL 覆盖率 100%')
     expect(full).not.toContain('未匹配的生产 SQL')
+  })
+})
+
+describe('v1.12.256 发布状态分类', () => {
+  const no = 'T46ce81ccbe98'
+  const old = { no, id: 'secret', mine: false, user: 'admin', score: 0, matched: 0, production: 0, at: '', db: '', basis: '', parts: null }
+  it('原版排除项不可推断，未发、在途和已发分别只进入一类', () => {
+    const counts = (state?: 'pending' | 'published') => {
+      const items = state ? [] : [{ ...old, matched: 2, score: 100, production: 2 }]
+      const rows = statusRows({ items, comparison: 'ready', matched_statuses: state ? [{ no, total: 2, state }] : [] })
+      const result = historyRows(items, rows, no.toLowerCase())
+      return [result.visible.length, result.unavailable.length, result.released.length]
+    }
+    expect(counts()).toEqual([1, 0, 0])
+    expect(counts('pending')).toEqual([0, 1, 0])
+    expect(counts('published')).toEqual([0, 0, 1])
+    const missing = historyRows([], statusRows({ items: [], excluded: [] }), '')
+    expect([missing.visible.length, missing.unavailable.length, missing.released.length]).toEqual([0, 0, 0])
+  })
+
+  it('不放开旧排除数据，仅展示经服务端核验的只读记录', () => {
+    expect(statusRows({ items: [], excluded: [old] })).toEqual([])
+    for (const state of ['pending','published','mixed'] as const) {
+      const status = { no, total: 2, state }
+      const rows = statusRows({ items: [], comparison: 'ready', excluded: [old], matched_statuses: [status,status] })
+      const result = historyRows([],rows,'')
+      expect(rows).toHaveLength(1)
+      expect(result.matching).toEqual([])
+      expect(result.visible).toEqual([])
+      expect(result.released).toHaveLength(state === 'published' ? 1 : 0)
+      expect(result.unavailable).toHaveLength(state === 'published' ? 0 : 1)
+      expect(JSON.stringify(rows)).not.toContain('secret')
+      expect(historyRows([],rows,'','mine').released).toEqual([])
+      expect(statusRows({ items: [old], comparison: 'ready', matched_statuses: [status] })).toEqual([])
+    }
+  })
+  it('识别空输入、比对失败和未完成的查询', () => {
+    expect(matchHint({ comparison: 'empty' })).toContain('填写')
+    expect(matchHint({ comparison: 'invalid' })).toContain('无法比对')
+    expect(matchHint({ reference_incomplete: true })).toContain('暂未完成')
+    expect(matchHint({ comparison: 'ready' })).toBe('')
   })
 })

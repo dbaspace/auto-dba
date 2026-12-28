@@ -1,3 +1,4 @@
+import { DdlServiceEditor, editableNumbers, ServiceSummary } from './DdlServiceEditor'
 import { PublicationPolicy, PublicationReport } from './DdlMatch'
 import { ScopeReport } from './DdlScope'
 import { EyeOutlined } from '@ant-design/icons'
@@ -216,6 +217,10 @@ function ReleaseBoard() {
   )
   const canCorrect = result?.correct && !error && !busy
   const detail = rows.find((r) => r.test_ticket_id === selected)
+  const peers = [...(detail?.test_tickets || []), ...(detail?.prod_tickets || [])]
+  const editable = editableNumbers(peers)
+  const exact = !busy && !error && result?.view === 'all' && !rows.length && active.split('?')[0] === '/ops/ddl-release'
+    && /^T[0-9a-f]{12}$/i.test(query.ticket.trim()) ? query.ticket.trim() : ''
   const hint =
     detail && result && !error && detail.state === '待核实' ? correctionHint(detail, result.correct, result.audit) : ''
   const services = result?.global || !!result?.services?.length || !!query.service
@@ -494,7 +499,9 @@ function ReleaseBoard() {
           dataSource={shown}
           scroll={{ x: columns.reduce((sum, column) => sum + Number(column.width), 0) }}
           tableLayout="fixed"
-          locale={{ emptyText: error ? '数据不可用' : '当前范围没有匹配的工单' }}
+          locale={{ emptyText: error ? '数据不可用' : exact
+            ? <ServiceSummary key={JSON.stringify([getAuthEpoch(), exact])} no={exact} reload={load} />
+            : '当前范围没有匹配的工单' }}
           pagination={{
             current: result?.page || page,
             total: result?.total || 0,
@@ -586,7 +593,12 @@ function ReleaseBoard() {
               {!!detail.change.targets?.length && <div>本次发布覆盖　{detail.planned_done}/{detail.change.targets.length}</div>}
               {detail.test_tickets.map(t=><div key={t.ticket_id}>{t.ticket_no} · {detail.change?.dispositions?.[t.ticket_id] || '纳入发布'}</div>)}
             </div>}
-            <div>关联服务　{detail.service_names?.join('、') || '—'}</div>
+            <div>
+              关联服务　{detail.service_names?.join('、') || '—'}
+              {!busy && !error && <DdlServiceEditor
+                key={JSON.stringify([getAuthEpoch(), selected, editable])}
+                tickets={editable} peers={peers} reload={load} />}
+            </div>
             <div>
               {detail.kind === 'other' ? '来源工单' : '测试工单'}　
               {detail.referenced ? '已引用跨租户测试单（仅摘要）' : <Tickets full items={detail.test_tickets} />}

@@ -168,6 +168,7 @@ export default function ReleaseActions({
                   create: '创建生产工单',
                   publish_statements: row.referenced ? '已引用跨租户测试单' : '关联测试语句',
                   services: '提交时关联服务',
+                  service_edit: '维护关联服务',
                 }[e.kind] ||
                 e.kind}{' '}
               {Object.values(e.services || {}).join('、')}{' '}

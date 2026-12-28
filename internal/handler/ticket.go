@@ -1536,13 +1536,24 @@ func (h *TicketHandler) GetDetail(c *gin.Context) {
 			}
 		}
 	}
+	var originalServices []string
+	if it.IssueType == store.IssueTypeDDL && it.Status == store.StatusExecuted {
+		display := *it
+		originalServices, err = h.Store.PresentDDLServices(c.Request.Context(), &display)
+		if err != nil {
+			c.JSON(500, gin.H{"message": "无法读取工单关联服务"})
+			return
+		}
+		it = &display
+	}
 	c.JSON(http.StatusOK, gin.H{
-		"ddl_match":     match,
-		"data":          it,
-		"can_approve":   canApprove,
-		"can_transfer":  canTransfer,
-		"can_stop":      canStop,
-		"notify_audits": notifyAudits,
+		"ddl_original_services": originalServices,
+		"ddl_match":             match,
+		"data":                  it,
+		"can_approve":           canApprove,
+		"can_transfer":          canTransfer,
+		"can_stop":              canStop,
+		"notify_audits":         notifyAudits,
 	})
 }
 

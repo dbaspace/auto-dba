@@ -20,6 +20,7 @@ type Candidate = {
   db: string
   at: string
   summary_only?: boolean
+  content_matched?: number
   available?: number
   total?: number
   parts: { sql: string; used: boolean; ord: number }[] | null
@@ -101,6 +102,9 @@ export function publicationSelection(ids: string[]) {
 }
 
 type Result = {
+  comparison?: 'empty' | 'invalid' | 'ready'
+  reference_incomplete?: boolean
+  matched_statuses?: { no: string; state: 'pending' | 'published' | 'mixed'; total: number }[]
   referenced?: boolean
   references?: Reference[]
   release_scope?: ScopePreview
@@ -162,6 +166,33 @@ export function scanWarning(result?: Result) {
   if (!result?.message || result.valid || result.excluded !== undefined || result.items?.length) return null
   return <Alert type="warning" showIcon message={result.message}
     style={{ textAlign: 'left', whiteSpace: 'pre-line', overflowWrap: 'anywhere' }} />
+}
+
+// Old servers may include other users' unfiltered exclusions. Only the
+// dedicated status projection has passed the full-input disclosure check.
+export function statusRows(result: Pick<Result, 'items' | 'excluded' | 'matched_statuses' | 'comparison'>) {
+  const rows = (result.excluded || []).filter(t => t.mine)
+  if (result.comparison !== 'ready') return rows
+  const seen = new Set([...(result.items || []), ...rows].map(t => t.no))
+  for (const { no, state, total } of result.matched_statuses || []) {
+    if (!no || seen.has(no) || !Number.isInteger(total) || total < 1) continue
+    const progress = state === 'published' ? '当前库已发布 ' + total + '/' + total + ' · 可发布 0/' + total
+      : state === 'pending' ? '当前生产库已有工单处理中'
+      : state === 'mixed' ? '部分目标已发布，请分开选择生产库' : ''
+    if (!progress) continue
+    seen.add(no)
+    rows.push({ no, id: 'status:' + no, db: '', user: '', at: '', parts: null, summary_only: true,
+      mine: false, published: state === 'published', score: 100, matched: total, production: total,
+      basis: '内容匹配 ' + total + '/' + total, reason: progress })
+  }
+  return rows
+}
+
+export function matchHint(result: Pick<Result, 'comparison' | 'reference_incomplete'>) {
+  if (result.comparison === 'invalid') return '无法比对生产 SQL，请检查语句边界、引号和注释'
+  if (result.comparison === 'empty') return '请填写生产 SQL 以匹配其他人提交的测试工单'
+  if (result.reference_incomplete) return '跨租户匹配暂未完成，本租户结果仍可用，请稍后重试'
+  return ''
 }
 
 export function historyRows(items: Candidate[], excluded: Candidate[], query: string, author = 'all') {
@@ -288,17 +319,20 @@ export function useDdlMatch(
   const selected = items.filter((t) => ids.includes(t.id))
   const summaryOnly = selected.some((t) => t.summary_only)
   const text = publicationSQL(items, ids)
-  const excluded = !pending && result?.scope === serviceScope ? (result.excluded || []).filter(t => t.mine) : []
+  const excluded = !pending && result?.scope === serviceScope ? statusRows(result) : []
+  const hint = !pending && result ? matchHint(result) : ''
   const { visible, unavailable, released, matching, authors } = historyRows(items, excluded, query, author)
   useEffect(() => {
-    if (!lookup || pending) return
-    const found = result?.excluded?.find((t) => t.no.toLowerCase() === lookup)
+    if (!lookup || pending || !result) return
+    const found = statusRows(result).find((t) => t.no.toLowerCase() === lookup)
     setTab(found ? (found.published ? 'published' : 'blocked') : 'available')
   }, [lookup, pending, result])
   const available = tab === 'available'
   const filtered = available ? visible : tab === 'blocked' ? unavailable : released
   function emptyMessage() {
     if (warning) return warning
+    if (pending) return '正在核对…'
+    if (hint && available && !items.length && !excluded.length) return hint
     if (author !== 'all') return '当前提交人筛选下无匹配工单，可切换为全部提交人'
     if (query) {
       if (visible.length || unavailable.length || released.length) return '当前分类无搜索结果，请查看其他分类'
@@ -307,8 +341,8 @@ export function useDdlMatch(
     }
     if (!available) return '暂无记录'
     if (excluded.length) return '暂无可关联工单，请查看不可关联或已发布工单'
-    return result?.message?.includes('必须选择')
-      ? '未找到可引用的匹配测试工单'
+    return result?.comparison || result?.message?.includes('必须选择')
+      ? '暂无可引用的测试单。请核对生产 SQL、测试执行结果和所选库的发布进度。分批发布时请只选择本次待发的库。'
       : result?.message || '暂无可关联工单'
   }
   const apply = () => {
@@ -413,6 +447,7 @@ export function useDdlMatch(
             )}
           </Space>
           <div>{sql.trim() ? '本租户可组合多张测试单。跨租户仅可单选完整匹配的摘要，批量选择只包含本租户工单。' : '填写生产 SQL 后可查看其他人提交的匹配测试单。'}</div>
+          {hint && (items.length > 0 || excluded.length > 0) && <Alert type="info" message={hint} />}
           {summaryOnly && (
             <Alert type="info" message="所选工单包含仅可查看摘要的记录，可正常关联和比对。为避免遗漏，整组不自动填入 SQL。" />
           )}
@@ -483,7 +518,10 @@ export function useDdlMatch(
                 )
               },
             },
-            { title: '匹配依据', render: (_, t) => t.basis || '—' },
+            { title: '匹配依据', render: (_, t) => <>
+              {t.basis || '—'}
+              {!!t.content_matched && <div>内容匹配 {t.content_matched}/{t.total}</div>}
+            </> },
             {
               title: available ? '关联度' : '原因',
               render: (_, t) => (available ? (sql.trim() && t.production !== 0 ? t.score + '%' : '—') : t.reason),
@@ -499,8 +537,11 @@ export function useDdlMatch(
             {
               title: '可发布',
               hidden: !available,
-              render: (_, t) => !available ? '—' :
-                (t.available ?? t.parts?.filter((p) => !p.used).length ?? 0) + '/' + (t.total ?? t.parts?.length ?? 0),
+              render: (_, t) => {
+                const n = t.available ?? t.parts?.filter(p => !p.used).length ?? 0
+                const total = t.total ?? t.parts?.length ?? 0
+                return n < total ? '仅剩 ' + n + '/' + total + '，请核对待发 SQL' : n + '/' + total
+              },
             },
           ]}
         />

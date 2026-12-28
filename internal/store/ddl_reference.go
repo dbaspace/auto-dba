@@ -112,10 +112,10 @@ func (d *DB) VisitReferenceBatch(ctx context.Context, keys []ReferenceKey, id st
  AND v.sql_content=t.sql_content AND v.land_status='done' AND v.logical_sha<>''),''),
  CASE WHEN COALESCE(t.current_version_no,0)=0 OR ((v.issue_id IS NULL OR (v.sql_content=t.sql_content AND v.land_status='done' AND v.logical_sha<>'')) AND NOT EXISTS (
  SELECT 1 FROM tbl_db_revisions r WHERE r.issue_id=t.id AND r.version_no=t.current_version_no AND r.instance_id=t.instance_id AND r.db_name=t.db_name))
- THEN COALESCE(t.execute_result,'') ELSE '' END
+ THEN COALESCE(t.execute_result,'') ELSE '' END,COALESCE(edit.seq,0),COALESCE(edit.ids,'')
  FROM jsonb_to_recordset(?::jsonb) AS k(tenant text,db text) JOIN tbl_issues t ON t.tenant_id=k.tenant AND t.database_id=k.db
  LEFT JOIN tbl_issue_sql_versions v ON v.issue_id=t.id AND v.version_no=t.current_version_no
- WHERE t.issue_type='ddl' AND t.status='executed' AND t.instance_id IS NOT NULL AND t.db_name IS NOT NULL AND t.sql_content IS NOT NULL AND (?='' OR t.id=?)
+ `+serviceCorrectionSQL+` WHERE t.issue_type='ddl' AND t.status='executed' AND t.instance_id IS NOT NULL AND t.db_name IS NOT NULL AND t.sql_content IS NOT NULL AND (?='' OR t.id=?)
  AND NOT EXISTS (SELECT 1 FROM tbl_ddl_change_tickets m WHERE m.issue_id=t.id)
  AND COALESCE((SELECT e.payload::jsonb->>'value' FROM tbl_ddl_release_events e WHERE e.tenant_id=t.tenant_id AND e.test_id=t.id AND e.payload::jsonb->>'kind'='intent' ORDER BY e.seq DESC LIMIT 1),'')=''`, string(raw), id, id)
 	if err != nil {
@@ -125,8 +125,13 @@ func (d *DB) VisitReferenceBatch(ctx context.Context, keys []ReferenceKey, id st
 	for rows.Next() {
 		t := ReleaseDDL{Status: StatusExecuted}
 		var at, trace string
-		if err := rows.Scan(&t.TenantID, &t.DatabaseID, &t.ID, &t.TicketNo, &t.InstanceID, &t.DBName, &t.SQLContent, &t.NeedRollback, &t.CurrentVersionNo, &t.Submitter, &t.BizServiceID, &at, &trace); err != nil {
+		var edit ServiceBasis
+		if err := rows.Scan(&t.TenantID, &t.DatabaseID, &t.ID, &t.TicketNo, &t.InstanceID, &t.DBName, &t.SQLContent, &t.NeedRollback, &t.CurrentVersionNo, &t.Submitter, &t.BizServiceID, &at, &trace, &edit.Seq, &edit.IDs); err != nil {
 			return err
+		}
+		if edit.Seq > 0 {
+			edit.Rule = ServiceBasisRule
+			t.Correction = &edit
 		}
 		visit(t, at, trace)
 	}

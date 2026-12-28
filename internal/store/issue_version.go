@@ -303,6 +303,7 @@ func (d *DB) InsertDBRevision(it *Issue, instanceID, databaseID, dbName, sha str
 
 // ReleaseDDL 是上线对照要用的 DDL 工单摘要。
 type ReleaseDDL struct {
+	Correction       *ServiceBasis `json:"-"`
 	AssignedTo       string
 	DatabaseID       string
 	TenantID         string

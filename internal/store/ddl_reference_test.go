@@ -43,7 +43,7 @@ func TestOfflineDDLReferenceBatch(t *testing.T) {
 				if json.Unmarshal([]byte(args[0].Value.(string)), &keys) != nil || !slices.Equal(keys, []ReferenceKey{{"B", "X"}, {"C", "Y"}}) {
 					t.Fatal("source pairs", args)
 				}
-				return &ticketRows{13, [][]driver.Value{{"B", "X", "ticket", "T123", "i", f.Names[0], "sql", "", int64(2), "b", "s", "date", ""}}}, nil
+				return &ticketRows{15, [][]driver.Value{{"B", "X", "ticket", "T123", "i", f.Names[0], "sql", "", int64(2), "b", "s", "date", "", int64(4), "new"}}}, nil
 			default:
 				t.Fatal("unexpected per-registration query")
 				return nil, nil
@@ -56,7 +56,7 @@ func TestOfflineDDLReferenceBatch(t *testing.T) {
 		visited := 0
 		err = db.VisitReferenceBatch(t.Context(), []ReferenceKey{{"B", "X"}, {"C", "Y"}}, "ticket", func(r ReleaseDDL, at, trace string) {
 			visited++
-			if r.Status != StatusExecuted || r.TenantID != "B" || r.DatabaseID != "X" || r.CurrentVersionNo != 2 || r.Submitter != "b" || at != "date" || trace != "" {
+			if r.EffectiveServices() != "new" || r.BizServiceID != "s" || r.Correction.Seq != 4 || r.Status != StatusExecuted || r.TenantID != "B" || r.DatabaseID != "X" || r.CurrentVersionNo != 2 || r.Submitter != "b" || at != "date" || trace != "" {
 				t.Fatal(r, at, trace)
 			}
 		})

@@ -2,12 +2,12 @@ import ClientAccessTicket from './ClientAccessTicket'
 import { notifyClientTicketChange } from './useTicketRefresh'
 import { waitingForDelivery } from './clientApplication'
 import { PublicationReport } from './DdlMatch'
-import { ScopeReport, type ScopeSummary } from './DdlScope'
+import { TicketPublicationScope } from './DdlScope'
 import React, { useEffect, useMemo, useRef, useState } from 'react'
 import { useLocation, useNavigate, useParams } from 'react-router-dom'
 import { Alert, Avatar, Button, Checkbox, Descriptions, Input, Modal, Progress, Select, Spin, Tag, message } from 'antd'
 import ResponsiveTable from '../../components/ResponsiveTable'
-import api from '../../api/request'
+import api, { getAuthEpoch } from '../../api/request'
 import { useAppDispatch, useAppSelector } from '../../store'
 import { closeTab, openTab, tabKey } from '../../store/tabsSlice'
 import CollapsibleSqlBlock from '../../components/CollapsibleSqlBlock'
@@ -716,6 +716,9 @@ export default function TicketDetail() {
             value: it.biz_service_gone ? '服务已删除' : it.biz_service_name,
           })
         }
+        if (Array.isArray(it.ddl_original_services)) {
+          fields.push({ key: 'original_services', label: '提交时服务', value: it.ddl_original_services.join('、') || '未绑定' })
+        }
         if (ddlExtra && (ddlExtra.shardDB || ddlExtra.shardTable)) {
           const lines: string[] = []
           if (ddlExtra.shardDB) {
@@ -1298,7 +1301,7 @@ export default function TicketDetail() {
     setLoadError('')
     try {
       const { data } = await api.get('/tickets/' + params.id, { silent: true })
-      setItem(data.data ? {...data.data, ddl_match:data.ddl_match} : null)
+      setItem(data.data ? {...data.data, ddl_match:data.ddl_match, ddl_original_services:data.ddl_original_services} : null)
       setNotifyAudits(Array.isArray(data.notify_audits) ? data.notify_audits : [])
       setCanApproveFlag(data.can_approve === true)
       setCanStop(Boolean(data.can_stop))
@@ -1633,7 +1636,7 @@ export default function TicketDetail() {
         if (stopped) return
         const next = data.data
         if (!next) return
-        setItem({...next,ddl_match:data.ddl_match})
+        setItem({...next,ddl_match:data.ddl_match, ddl_original_services:data.ddl_original_services})
         setCanApproveFlag(data.can_approve === true)
         if (typeof data.can_stop === 'boolean') setCanStop(data.can_stop)
         if (typeof data.can_transfer === 'boolean') setCanTransferFlag(data.can_transfer)
@@ -1801,10 +1804,8 @@ export default function TicketDetail() {
         )}
       </div>
       {item?.ddl_match?.analysis && <PublicationReport a={item.ddl_match.analysis}/>}
-      {item?.ddl_match?.release_scopes?.map((scope: ScopeSummary) => <ScopeReport key={scope.test_no} scope={scope} />)}
-      {item?.ddl_match && <Alert type={item.ddl_match.changed||item.ddl_match.remaining?'warning':'info'}
-        message={item.ddl_match.changed?'工单版本或目标已变化，请重新核对关联版本':item.ddl_match.id+' · '+item.ddl_match.tests+' 张测试单 · '+item.ddl_match.targets+' 个计划库'}
-        description={[item.ddl_match.reason,item.ddl_match.remaining].filter(Boolean).join(' · ')} />}
+      {item?.ddl_match && <TicketPublicationScope
+        key={JSON.stringify([params.id, getAuthEpoch(), detailTabActive])} match={item.ddl_match} />}
       {!item && loading ? (
         <div style={{ padding: '48px 0', textAlign: 'center' }}>
           <Spin />

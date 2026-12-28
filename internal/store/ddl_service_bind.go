@@ -57,8 +57,8 @@ type DDLServiceRow struct {
 }
 
 func (d *DB) ListDDLServiceRows(tenantID, dbName string) ([]DDLServiceRow, error) {
-	rows, err := d.Query(`SELECT COALESCE(sql_content,''), COALESCE(need_rollback,''), COALESCE(biz_service_id,''),COALESCE(instance_id,''),COALESCE(db_name,'')
- FROM tbl_issues WHERE issue_type=? AND COALESCE(biz_service_id,'')<>'' AND tenant_id=? AND db_name=?`, IssueTypeDDL, tenantID, dbName)
+	rows, err := d.Query(`SELECT COALESCE(t.sql_content,''),COALESCE(t.need_rollback,''),COALESCE(edit.ids,t.biz_service_id,''),COALESCE(t.instance_id,''),t.db_name
+ FROM tbl_issues t `+serviceCorrectionSQL+` WHERE t.issue_type=? AND COALESCE(edit.ids,t.biz_service_id,'')<>'' AND t.tenant_id=? AND t.db_name=?`, IssueTypeDDL, tenantID, dbName)
 	if err != nil {
 		return nil, err
 	}
@@ -188,27 +188,52 @@ func (d *DB) DecorateBizServices(list []BizService, asOf string) error {
 }
 
 func (d *DB) BizServiceNames(ids []string) (map[string]string, error) {
+	return d.serviceLabels(ids, false)
+}
+
+func (d *DB) DDLServiceLabels(ids []string) (map[string]string, error) {
+	return d.serviceLabels(ids, true)
+}
+
+func (d *DB) serviceLabels(ids []string, distinguish bool) (map[string]string, error) {
 	out := map[string]string{}
+	codes := map[string]string{}
+	counts := map[string]int{}
 	for _, part := range chunkStrings(uniqueTrimmed(ids), idQueryChunk) {
 		args := make([]any, len(part))
 		for i, id := range part {
 			args[i] = id
 		}
-		rows, err := d.Query(`SELECT id,name FROM tbl_biz_services WHERE id IN (?`+strings.Repeat(",?", len(part)-1)+")", args...)
+		columns := "id,name"
+		if distinguish {
+			columns += ",COALESCE(code,'')"
+		}
+		rows, err := d.Query(`SELECT `+columns+` FROM tbl_biz_services WHERE id IN (?`+strings.Repeat(",?", len(part)-1)+")", args...)
 		if err != nil {
 			return nil, err
 		}
 		for rows.Next() {
-			var id, name string
-			if err := rows.Scan(&id, &name); err != nil {
+			var id, name, code string
+			dest := []any{&id, &name}
+			if distinguish {
+				dest = append(dest, &code)
+			}
+			if err := rows.Scan(dest...); err != nil {
 				rows.Close()
 				return nil, err
 			}
 			out[id] = name
+			counts[name]++
+			codes[id] = code
 		}
 		rows.Close()
 		if err := rows.Err(); err != nil {
 			return nil, err
+		}
+	}
+	for id, name := range out {
+		if counts[name] > 1 && codes[id] != "" {
+			out[id] = name + "（" + codes[id] + "）"
 		}
 	}
 	return out, nil
@@ -240,3 +265,12 @@ func (d *DB) RevokeBizServiceGrants(toTenantID string, serviceIDs []string) (int
 	n, _ := res.RowsAffected()
 	return n, nil
 }
+
+// The same per-version lookup serves historical service locks and foreign
+// reference discovery. Keep the original service in the version fingerprint.
+const serviceCorrectionSQL = ` LEFT JOIN LATERAL (
+ SELECT e.seq,e.payload::jsonb->>'value' AS ids FROM tbl_ddl_release_events e
+ WHERE e.tenant_id=t.tenant_id AND e.test_id=t.id AND e.payload::jsonb->>'kind'='service_edit'
+ AND e.payload::jsonb->'service_edit'->>'original'=COALESCE(t.biz_service_id,'')
+ AND (e.payload::jsonb->'service_edit'->>'version')::int=COALESCE(t.current_version_no,0)
+ ORDER BY e.seq DESC LIMIT 1) edit ON true `
