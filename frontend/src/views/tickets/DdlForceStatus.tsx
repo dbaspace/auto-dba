@@ -7,12 +7,12 @@ const restore = '恢复自动判定'
 const choices = ['已上线', '部分执行', '未上线', '待核实']
 
 export function ordinaryCorrection(row: Release) {
-  return !!row.writable && !row.force_status_protected && !row.restricted &&
+  return !row.removed && !row.tracking_closed && !!row.writable && !row.force_status_protected && !row.restricted &&
     (row.kind !== 'prod' || row.prod_tickets?.[0]?.status === 'executed')
 }
 
 function allowed(row: Release, reset = false) {
-  return !!(row.force_status_protected && row.basis && row.tenant_id && !row.restricted &&
+  return !!(!row.removed && !row.tracking_closed && row.force_status_protected && row.basis && row.tenant_id && !row.restricted &&
     row.test_tickets?.[0]?.ticket_id === row.test_ticket_id && !row.test_tickets[0].restricted &&
     (reset ? row.can_reset_force_status && row.reset_auto_status : row.can_force_status))
 }

@@ -40,6 +40,8 @@ func (m *scopeRecorder) Commit() error                                          
 func (m *scopeRecorder) Rollback() error                                              { m.rolledBack = true; return nil }
 func (m *scopeRecorder) QueryContext(_ context.Context, q string, _ []driver.NamedValue) (driver.Rows, error) {
 	switch {
+	case strings.Contains(q, "latest WHERE action='remove'"):
+		return &scopeRows{[]driver.Value{false}}, nil
 	case strings.Contains(q, "tbl_system_notices"):
 		return &scopeRows{}, nil
 	case strings.Contains(q, "SELECT concat_ws"):

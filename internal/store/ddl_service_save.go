@@ -152,13 +152,56 @@ func (d *DB) MaintainService(ctx context.Context, actor TicketReviewActor, req S
 		out.Original = snapshotLabels(t.BizServiceID, original)
 		current := t.EffectiveServices()
 		out.Current = splitBizServiceIDs(current)
-		targets, err := loadServiceTargets(ctx, tx, t, trace)
+		originalTargets, err := loadOriginalTargets(ctx, tx, t, trace)
 		if err != nil {
 			return err
 		}
-		out.Services, err = serviceOptions(ctx, tx, tenant, targets)
+		targets, err := resolveServiceTargets(ctx, tx, originalTargets)
 		if err != nil {
 			return err
+		}
+		var ownership DDLOwnership
+		out.Owner = out.Tenant
+		if slices.ContainsFunc(targets, func(d editTarget) bool { return d.Owner != tenant }) {
+			stable := !slices.ContainsFunc(originalTargets, func(d editTarget) bool { return d.ID == "" })
+			originalTicket := t
+			if end := executionEnd(trace); end != "" {
+				originalTicket.CreatedAt = end
+			}
+			ownership, err = readDDLOwnership(ctx, tx, originalTicket, targets, stable)
+			if err != nil {
+				return err
+			}
+			out.Owner = ownership.Summary(tenant, actor.TenantID, viewer.role == ReviewBuiltinAdmin)
+			out.OwnerHint = ownership.Problem
+			if ownership.Recipient != "" {
+				out.OwnerHint = "已核对登记库划转记录，按原工单租户和现库主共同可用的服务筛选"
+			}
+		}
+		transferred := ownership.Recipient != ""
+		out.Services, err = serviceOptions(ctx, tx, tenant, targets, transferred, allowedServices)
+		if err != nil {
+			return err
+		}
+		if len(out.Services) == 0 && len(ownership.Targets) > 0 {
+			out.EmptyReason = "原租户与执行库现属租户没有共同可用的在用服务，请核对服务状态及有效授权"
+			unbound, err := serviceOptions(ctx, tx, tenant, targets, transferred, beforeBinding)
+			if err != nil {
+				return err
+			}
+			if len(unbound) > 0 {
+				out.EmptyReason = "有共同可用服务，但未满足全部执行库的逻辑库绑定要求"
+			} else {
+				inactive, err := serviceOptions(ctx, tx, tenant, targets, transferred, beforeStatus)
+				if err != nil {
+					return err
+				}
+				if len(inactive) > 0 {
+					out.EmptyReason = "共同授权的服务均未在用，请核对服务状态"
+				} else {
+					out.EmptyReason = "没有共同的有效授权，请核对原租户、现库主及授权有效期"
+				}
+			}
 		}
 		before := map[string]string{}
 		for _, id := range out.Current {
@@ -188,7 +231,7 @@ func (d *DB) MaintainService(ctx context.Context, actor TicketReviewActor, req S
 			return ErrChangeConflict
 		}
 		out.Selected = req.IDs
-		basis := servicePreview(secret, ServiceBasisRule, actor, authority, t, targets, latest.Seq, before, after, req.RequestID)
+		basis := servicePreview(secret, ServiceBasisRule, actor, authority, t, targets, latest.Seq, before, after, req.RequestID, ownership)
 		if basis == "" {
 			return ErrChangeConflict
 		}
@@ -200,7 +243,7 @@ func (d *DB) MaintainService(ctx context.Context, actor TicketReviewActor, req S
 		if !hmac.Equal([]byte(req.Preview), []byte(basis)) || reason == "" || len([]rune(reason)) > 500 || strings.ContainsRune(reason, 0) {
 			return ErrChangeConflict
 		}
-		edit := &ServiceEdit{Targets: targets, ActorID: actor.UserID, WorkTenant: actor.TenantID, Authority: authority, Version: t.CurrentVersionNo, Prior: latest.Seq, Original: t.BizServiceID, RequestID: req.RequestID, Before: before}
+		edit := &ServiceEdit{Transferred: transferred, Targets: targets, ActorID: actor.UserID, WorkTenant: actor.TenantID, Authority: authority, Version: t.CurrentVersionNo, Prior: latest.Seq, Original: t.BizServiceID, RequestID: req.RequestID, Before: before}
 		e := DDLEvent{TenantID: tenant, Kind: ServiceEditKind, TestID: t.ID, Previous: current, Value: normalizedIDs(req.IDs), Actor: actor.Username, Reason: reason, Edit: edit, Services: after, Basis: basis, At: time.Now().UTC().Format(time.RFC3339)}
 		data, err := json.Marshal(e)
 		if err != nil {
@@ -240,7 +283,7 @@ func (d *DB) ValidServiceBasis(ctx context.Context, tenant, id string, version i
 		if !slices.Equal(current, e.Edit.Targets) {
 			return ErrChangeConflict
 		}
-		options, err := serviceOptions(ctx, tx, tenant, current)
+		options, err := serviceOptions(ctx, tx, tenant, current, e.Edit.Transferred, allowedServices)
 		if err != nil {
 			return err
 		}

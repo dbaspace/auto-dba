@@ -36,7 +36,7 @@ func forceSession(c *gin.Context, builtin bool) bool {
 // Protect missing tickets even when an old client sends an ordinary correction.
 // The effective display status may already be an override.
 func (r releaseRow) statusProtected() bool {
-	return r.lastForced || r.missingProduction()
+	return r.Removed || r.Closed || r.lastForced || r.missingProduction()
 }
 
 func (r releaseRow) missingProduction() bool {
@@ -48,7 +48,7 @@ func (r releaseRow) missingProduction() bool {
 
 func (b *releaseBoard) setForceRights(r *releaseRow, tenant string, admin, published bool) {
 	r.CanForceStatus, r.CanResetForceStatus, r.ForceSwitch, r.ForceProtected, r.ResetAuto = false, false, false, false, ""
-	if r.Restricted || !r.statusProtected() {
+	if r.Removed || r.Closed || r.Restricted || !r.statusProtected() {
 		return
 	}
 	r.ForceProtected = true
@@ -90,6 +90,10 @@ func (h *TicketHandler) applyForceRights(ctx context.Context, b *releaseBoard, t
 	}
 	for i := range b.Data {
 		r := &b.Data[i]
+		if r.HistoryLink && used[r.TestTicketID] {
+			r.HistoryLink = false
+			r.HistoryHint = "该测试工单已有发布占用，不能补关联其他生产单"
+		}
 		b.setForceRights(r, tid, admin, used[r.TestTicketID])
 	}
 	return nil

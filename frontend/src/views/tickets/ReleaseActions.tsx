@@ -19,11 +19,13 @@ export default function ReleaseActions({
   row,
   manage,
   targets,
+  handling,
   reload,
 }: {
   row: Release
   manage: boolean
   targets: ProductionDB[]
+  handling?: React.ReactNode
   reload: () => Promise<void>
 }) {
   const [kind, choose] = useState<Kind>()
@@ -78,6 +80,7 @@ export default function ReleaseActions({
             ))}
         </Space>
       )}
+      {handling}
       {kind && (
         <Modal
           title={names[kind]}
@@ -170,6 +173,8 @@ export default function ReleaseActions({
                   publish_statements: row.referenced ? '已引用跨租户测试单' : '关联测试语句',
                   services: '提交时关联服务',
                   service_edit: '维护关联服务',
+                  transfer_review: '划转处理',
+                  wrong_database: '错库处理',
                 }[e.kind] ||
                 e.kind}{' '}
               {Object.values(e.services || {}).join('、')}{' '}

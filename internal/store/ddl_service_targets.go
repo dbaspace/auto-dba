@@ -116,7 +116,7 @@ func historicalServiceTargets(t ReleaseDDL, trace string, revisions []editTarget
 	return out, nil
 }
 
-func loadServiceTargets(ctx context.Context, tx *sql.Tx, t ReleaseDDL, trace string) ([]editTarget, error) {
+func loadOriginalTargets(ctx context.Context, tx *sql.Tx, t ReleaseDDL, trace string) ([]editTarget, error) {
 	rows, err := tx.QueryContext(ctx, `SELECT DISTINCT COALESCE(database_id,''),instance_id,db_name FROM tbl_db_revisions
  WHERE tenant_id=$1 AND issue_id=$2 AND version_no=$3`, t.TenantID, t.ID, t.CurrentVersionNo)
 	if err != nil {
@@ -135,11 +135,7 @@ func loadServiceTargets(ctx context.Context, tx *sql.Tx, t ReleaseDDL, trace str
 	if err := rows.Err(); err != nil {
 		return nil, err
 	}
-	original, err := historicalServiceTargets(t, trace, revisions)
-	if err != nil {
-		return nil, err
-	}
-	return resolveServiceTargets(ctx, tx, original)
+	return historicalServiceTargets(t, trace, revisions)
 }
 
 func resolveServiceTargets(ctx context.Context, tx *sql.Tx, original []editTarget) ([]editTarget, error) {

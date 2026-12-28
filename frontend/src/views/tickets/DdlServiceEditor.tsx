@@ -6,6 +6,9 @@ import type { TicketRef } from './ddlRelease'
 type Summary = {
   ticket_no: string
   tenant: string
+  owner?: string
+  owner_hint?: string
+  empty_reason?: string
   working: string
   environment: string
   original: string[]
@@ -153,14 +156,16 @@ function EditorModal({ tickets, close, reload, peers }: {
         onChange={(value) => { select(value); setData(undefined); setReason(''); setIDs([]); setError('') }} />
       {error && <Alert type="warning" message={error} />}
       {data && <>
-        <div>所属租户　{data.tenant}　·　{data.environment}　·　执行成功<br />工作租户　{data.working}</div>
+        <div>工单原租户　{data.tenant}　·　{data.environment}　·　执行成功
+          {data.owner && <><br />登记库现属租户　{data.owner}</>}<br />工作租户　{data.working}</div>
+        {data.owner_hint && <Alert type="info" message={data.owner_hint} />}
         <div>提交时服务　{data.original?.join('、') || '未绑定'}<br />当前服务　{currentText(data)}</div>
         <Select mode="multiple" style={{ width: '100%' }} placeholder="按服务名称或编码搜索"
           aria-label="调整后服务" optionFilterProp="label" disabled={busy}
           value={ids} onChange={(values) => { setIDs(values); setData({ ...data, preview: undefined }); setError('') }}
           options={options.concat(current.filter((id) => ids.includes(id) && !options.some((o) => o.value === id))
             .map((id) => ({ value: id, label: data.current_names[id] })))} />
-        {!options.length && <Alert type="warning" message="没有全部执行目标共同授权的可用服务，请核对服务授权及逻辑库绑定" />}
+        {!options.length && <Alert type="warning" message={data.empty_reason || "没有全部执行目标共同授权的可用服务，请核对服务授权及逻辑库绑定"} />}
         {ids.some((id) => !options.some((o) => o.value === id)) && <span>请移除不可用的旧服务并选择有效服务。</span>}
         {preview && <>
           <div>调整后服务　{labels(ids)}<br />新增　{labels(added) || '无'}<br />移除　{labels(removed) || '无'}</div>

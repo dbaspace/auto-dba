@@ -21,6 +21,8 @@ type historyRecorder struct {
 func (m *historyRecorder) Connect(context.Context) (driver.Conn, error) { return m, nil }
 func (m *historyRecorder) QueryContext(ctx context.Context, q string, args []driver.NamedValue) (driver.Rows, error) {
 	switch {
+	case strings.Contains(q, "latest WHERE action='remove'"), strings.Contains(q, "SELECT EXISTS(SELECT 1 FROM tbl_ddl_release_events WHERE test_id="):
+		return &scopeRows{[]driver.Value{false}}, nil
 	case strings.Contains(q, "FROM tbl_users u JOIN tbl_tenants") && strings.Contains(q, "FOR SHARE"):
 		return &scopeRows{[]driver.Value{"member", !m.denied}}, nil
 	case strings.Contains(q, "failed_login_count"):

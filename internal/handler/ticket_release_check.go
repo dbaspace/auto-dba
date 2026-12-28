@@ -33,6 +33,17 @@ type prodDB struct {
 }
 
 type releaseRow struct {
+	Inspect                                bool     `json:"inspect_handling,omitempty"`
+	Tracking                               string   `json:"tracking,omitempty"`
+	Closed                                 bool     `json:"tracking_closed,omitempty"`
+	Removed                                bool     `json:"removed,omitempty"`
+	HistoryHint                            string   `json:"history_hint,omitempty"`
+	HistoryMatches                         []string `json:"history_matches,omitempty"`
+	independent                            bool
+	unlinked                               map[string]bool
+	leads, mappedProduction                []string
+	handling                               *store.DDLHandling
+	activeLink                             bool
 	ForceProtected                         bool   `json:"force_status_protected,omitempty"`
 	CanForceStatus                         bool   `json:"can_force_status,omitempty"`
 	CanResetForceStatus                    bool   `json:"can_reset_force_status,omitempty"`
@@ -342,7 +353,17 @@ func (h *TicketHandler) queryReleaseBoard(ctx context.Context, tid, prodID, test
 	if err != nil {
 		return nil, err
 	}
-	published, remaining := board.publicationGroups(rows, events)
+	leads := productionLeads(rows)
+	active := board.currentHandling()
+	live, err := h.Store.LiveDDLHandling(ctx, active)
+	if err != nil {
+		return nil, err
+	}
+	normal, isolated := separateRemoved(rows, active)
+	for _, g := range isolated {
+		delete(board.byID, g.tests[0].issue.ID)
+	}
+	published, remaining := board.publicationGroups(normal, events)
 	// A newly selected source is now tracked individually. Keep the original
 	// membership in storage, but never return two rows with the same test ID.
 	if len(published) > 0 {
@@ -358,6 +379,10 @@ func (h *TicketHandler) queryReleaseBoard(ctx context.Context, tid, prodID, test
 	explicit = append(explicit, published...)
 	groups := board.allGroups(remaining)
 	groups = append(groups, explicit...)
+	for _, g := range isolated {
+		board.byID[g.tests[0].issue.ID] = g.tests[0]
+	}
+	groups = append(groups, isolated...)
 	if len(explicit) > 0 {
 		sort.SliceStable(groups, func(i, j int) bool { return earlierRelease(latestChange(groups[j]), latestChange(groups[i])) })
 	}
@@ -395,6 +420,12 @@ func (h *TicketHandler) queryReleaseBoard(ctx context.Context, tid, prodID, test
 		}
 		item.TenantID = test.TenantID
 		item.Kind = "test"
+		item.independent = board.independent[test.ID]
+		item.unlinked = map[string]bool{}
+		for id, on := range board.links[test.ID] {
+			item.unlinked[id] = !on
+			item.activeLink = item.activeLink || on
+		}
 		item.LinkState = "未关联生产"
 		members := append(append([]releaseSide{}, g.tests...), g.prods...)
 		switch g.method {
@@ -481,10 +512,11 @@ func (h *TicketHandler) queryReleaseBoard(ctx context.Context, tid, prodID, test
 		item.serviceIDs = nil
 		item.serviceTenantActive = policies[test.TenantID].Status == store.TenantStatusActive
 		item.serviceLabels = map[string]string{}
-		for _, m := range members {
+		for index, m := range members {
 			issue := m.issue
 			edit := corrections[issue.ID]
 			issue.ApplyCorrection(edit)
+			item.members[index].Correction = issue.Correction
 			if issue.Correction != nil {
 				for id, label := range edit.Services {
 					item.serviceLabels[id] = label
@@ -496,6 +528,8 @@ func (h *TicketHandler) queryReleaseBoard(ctx context.Context, tid, prodID, test
 			for _, event := range board.history[t.issue.ID] {
 				if t.issue.ID == test.ID {
 					switch event.Kind {
+					case "map":
+						item.mappedProduction = event.Targets
 					case "intent":
 						item.Intent = event.Value
 					case "version":
@@ -537,6 +571,10 @@ func (h *TicketHandler) queryReleaseBoard(ctx context.Context, tid, prodID, test
 		item.setChange(g)
 		item.resolveStatus(g)
 		item.resolveCompleteness()
+		if item.Kind == "test" && len(item.ProdTickets) == 0 {
+			item.leads = leads.find(item)
+		}
+		item.applyHandling(active[test.ID], live[test.ID])
 		out = append(out, item)
 	}
 	if testID != "" {

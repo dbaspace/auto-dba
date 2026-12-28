@@ -72,6 +72,16 @@ func (d *DB) CreateIssueContext(ctx context.Context, it *Issue, referenceCurrent
 				return ErrChangeConflict
 			}
 		}
+		if it.ReleaseSource != "" && it.IssueType == IssueTypeDDL {
+			if len(it.Publications) == 0 {
+				if err := d.lockPublicationTenants(ctx, tx, it.TenantID); err != nil {
+					return err
+				}
+			}
+			if err := guardRemoved(ctx, tx, it.TenantID, []string{it.ReleaseSource}); err != nil {
+				return err
+			}
+		}
 		if it.MatchStamp != "" {
 			rev, err := d.boardRevision(ctx, tx, it.TenantID)
 			if err != nil {

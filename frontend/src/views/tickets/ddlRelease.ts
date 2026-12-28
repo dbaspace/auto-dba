@@ -56,6 +56,12 @@ export function completenessOptions(counts: Partial<Record<Completeness, number>
 }
 
 export type Release = {
+  removed?: boolean
+  inspect_handling?: boolean
+  tracking?: string
+  tracking_closed?: boolean
+  history_hint?: string
+  history_matches?: string[]
   force_status_protected?: boolean
   can_force_status?: boolean
   can_reset_force_status?: boolean
@@ -129,6 +135,7 @@ export const labels: Record<string, string> = {
 }
 
 export function statusOf(row: Release) {
+  if (row.tracking && (row.removed || row.tracking_closed)) return row.tracking
   if (row.override || row.auto_status) return row.override || row.auto_status!
   const testStatus = row.test_tickets?.[0]?.status
   if (row.kind === 'other' && testStatus) return labels[testStatus] || testStatus
@@ -156,6 +163,9 @@ export function targetProgress(targets: Target[]) {
 }
 
 export function correctionHint(row: Release, correct: boolean, audit: boolean) {
+  if (row.removed || row.tracking_closed) return ''
+  if (row.inspect_handling && audit && !row.can_force_status && !row.can_reset_force_status)
+    return '当前会话不能做普通状态修正。服务维护、历史关联和划转核实分别校验权限。'
   if (row.force_status_switch) return '请切换到「' + row.tenant + '」租户后核实历史状态。'
   if (row.can_force_status || row.can_reset_force_status) return ''
   if (row.force_status_protected) return '仅内置 admin 可在工单原租户修正符合条件的历史状态，请核对归属和发布占用。'
@@ -212,7 +222,7 @@ export function summarize(sql: string) {
 
 export function canPrepare(r: Release, db: Target) {
   return (
-    !!r.can_create &&
+    !!r.can_create && !r.removed && !r.tracking_closed &&
     (!r.kind || r.kind === 'test') &&
     !r.override &&
     (r.change ? r.ready_to_publish && (!r.change.targets?.length || r.change.targets.includes(db.registered_id||'')) : r.test_tickets.length === 1) &&

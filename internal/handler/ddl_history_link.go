@@ -13,6 +13,7 @@ import (
 	"auto-dba/internal/middleware"
 	"auto-dba/internal/store"
 	"auto-dba/internal/ticketexec"
+ "auto-dba/internal/ticketver"
 	"github.com/gin-gonic/gin"
 )
 
@@ -75,7 +76,7 @@ func historyBlocks(events []store.DDLEvent, changes []store.DDLChange) map[strin
 }
 
 func (r releaseRow) historyEligible() bool {
-	return r.Kind == "test" && !r.Restricted && r.TenantID != "" && len(r.TestTickets) == 1 && r.TestTickets[0].Status == store.StatusExecuted &&
+	return !r.Removed && !r.Closed && r.Kind == "test" && !r.Restricted && r.TenantID != "" && len(r.TestTickets) == 1 && r.TestTickets[0].Status == store.StatusExecuted &&
 		len(r.ProdTickets) == 0 && r.ProdScope > 0 && r.Auto == awaitingProdTicket && r.Completeness == "不完整" &&
 		r.Change == nil && r.StatementTotal == 0 && r.Intent == "" && r.Override == "" && !r.Review
 }
@@ -145,19 +146,26 @@ func (q historyQuery) matches(t store.ReleaseDDL) bool {
 }
 
 type historyItem struct {
-	ID        string   `json:"id"`
-	No        string   `json:"no"`
-	Created   string   `json:"created"`
-	Executed  string   `json:"executed,omitempty"`
-	Submitter string   `json:"submitter"`
-	Service   string   `json:"service"`
-	Status    string   `json:"status"`
-	Version   int      `json:"version"`
-	Targets   []string `json:"targets"`
-	Landed    []string `json:"landed,omitempty"`
-	Same      bool     `json:"same"`
-	SQL       string   `json:"sql,omitempty"`
-	delta     time.Duration
+ rules string
+	Current              string   `json:"current_service"`
+	Notes                []string `json:"notes,omitempty"`
+	Comparison           string   `json:"comparison,omitempty"`
+	TextSame             bool     `json:"text_same"`
+	verified, equivalent bool
+	sha                  string
+	ID                   string   `json:"id"`
+	No                   string   `json:"no"`
+	Created              string   `json:"created"`
+	Executed             string   `json:"executed,omitempty"`
+	Submitter            string   `json:"submitter"`
+	Service              string   `json:"service"`
+	Status               string   `json:"status"`
+	Version              int      `json:"version"`
+	Targets              []string `json:"targets"`
+	Landed               []string `json:"landed,omitempty"`
+	Same                 bool     `json:"same"`
+	SQL                  string   `json:"sql,omitempty"`
+	delta                time.Duration
 }
 
 func (b *releaseBoard) historyOwned(t store.ReleaseDDL, tid string) bool {
@@ -165,7 +173,7 @@ func (b *releaseBoard) historyOwned(t store.ReleaseDDL, tid string) bool {
 	return tid != "" && t.TenantID == tid && b.instanceOwners[t.InstanceID] == tid && b.owners[key] == tid && b.registered[key] != "" && (t.DatabaseID == "" || t.DatabaseID == b.registered[key])
 }
 func historyTicket(t store.ReleaseDDL) historyItem {
-	return historyItem{ID: t.ID, No: t.TicketNo, Created: t.CreatedAt, Status: boardTicketStatus(t.Status), Submitter: t.Submitter, Service: t.BizServiceID, Version: t.CurrentVersionNo}
+	return historyItem{rules:t.NeedRollback,Current: t.EffectiveServices(), ID: t.ID, No: t.TicketNo, Created: t.CreatedAt, Status: boardTicketStatus(t.Status), Submitter: t.Submitter, Service: t.BizServiceID, Version: t.CurrentVersionNo}
 }
 
 func (b *releaseBoard) historyCandidate(test releaseRow, p store.ReleaseDDL) (historyItem, bool) {
@@ -204,11 +212,11 @@ func (b *releaseBoard) historyCandidates(test releaseRow, q historyQuery, select
 	var items []historyItem
 	msg := "未找到可用的生产工单"
 	for _, r := range b.Data {
-		if r.TenantID != test.TenantID || r.Restricted {
+		if r.TenantID != test.TenantID || r.Restricted || r.Removed {
 			continue
 		}
-		if q.No != "" && slices.ContainsFunc(r.ProdTickets, func(p prodTicket) bool { return strings.EqualFold(q.No, p.TicketNo) }) {
-			msg = "该单已有生产关联、已归组或当前登记的生产目标不匹配"
+		if q.No != "" && (slices.ContainsFunc(r.ProdTickets, func(p prodTicket) bool { return !p.Restricted && strings.EqualFold(q.No, p.TicketNo) }) || r.Kind == "prod" && len(r.members) == 1 && strings.EqualFold(q.No, r.members[0].TicketNo)) {
+			msg = b.productionProblem(test, r)
 		}
 		if r.Kind != "prod" || r.Referenced || r.Change != nil || r.StatementTotal > 0 || len(r.members) != 1 || b.blockedHistory[r.TestTicketID] || r.Engine != test.Engine {
 			continue
@@ -222,11 +230,24 @@ func (b *releaseBoard) historyCandidates(test releaseRow, q historyQuery, select
 			continue
 		}
 		item.Same = test.sqlKey != "" && test.sqlKey == r.sqlKey && test.LogicalSHA == r.LogicalSHA
+		item.describe(test, r, p)
 		items = append(items, item)
 	}
 	slices.SortFunc(items, func(a, b historyItem) int {
 		if a.Same != b.Same {
 			if a.Same {
+				return -1
+			}
+			return 1
+		}
+		if a.equivalent != b.equivalent {
+			if a.equivalent {
+				return -1
+			}
+			return 1
+		}
+		if a.verified != b.verified {
+			if a.verified {
 				return -1
 			}
 			return 1
@@ -268,7 +289,7 @@ func (r *historyRequest) valid(write bool) bool {
 
 func historySource(b *releaseBoard, id, tid, uid string, req historyRequest) (releaseRow, store.ReleaseDDL, bool) {
 	for _, r := range b.Data {
-		if r.TestTicketID != id || r.TenantID != tid || r.Restricted || r.Kind != "test" || r.Change != nil || r.StatementTotal != 0 || b.blockedHistory[id] || len(r.TestTickets) != 1 {
+		if r.Removed || r.TestTicketID != id || r.TenantID != tid || r.Restricted || r.Kind != "test" || r.Change != nil || r.StatementTotal != 0 || b.blockedHistory[id] || len(r.TestTickets) != 1 {
 			continue
 		}
 		if req.Kind == "link" && !r.historyEligible() || req.Kind == "unlink" && r.historyOwners[req.IDs[0]] != uid {
@@ -290,25 +311,30 @@ func (h *TicketHandler) hydrateHistory(ctx context.Context, tid string, items []
 	for i, t := range items {
 		ids[i] = t.ID
 		index[t.ID] = i
-		services = append(services, strings.Split(t.Service, ",")...)
+		services = append(services, strings.Split(t.Service+","+t.Current, ",")...)
 	}
 	names, err := h.Store.BizServiceNames(uniqueTrimmedIDs(services))
 	if err != nil {
 		return err
 	}
-	for i, t := range items {
+	label := func(ids string) string {
 		labels := []string{}
-		for _, id := range uniqueTrimmedIDs(strings.Split(t.Service, ",")) {
+		for _, id := range uniqueTrimmedIDs(strings.Split(ids, ",")) {
 			if names[id] != "" {
 				labels = append(labels, names[id])
 			} else {
 				labels = append(labels, id)
 			}
 		}
-		items[i].Service = strings.Join(labels, "、")
+		return strings.Join(labels, "、")
+	}
+	for i, t := range items {
+		items[i].Service = label(t.Service)
+		items[i].Current = label(t.Current)
 	}
 	if err := h.Store.BoardSQL(ctx, ids, func(tenant, id, raw string) {
 		if i, ok := index[id]; ok && tenant == tid {
+ items[i].sha=ticketver.LogicalSHA(store.IssueTypeDDL,raw,items[i].rules)
 			items[i].SQL = raw
 		}
 	}); err != nil {
@@ -326,8 +352,8 @@ func (h *TicketHandler) hydrateHistory(ctx context.Context, tid string, items []
 	}); err != nil {
 		return err
 	}
-	return h.Store.BoardRevisions(ctx, ids, func(tenant, id, instance, db, sha string) {
-		if i, ok := index[id]; ok && tenant == tid {
+	return h.Store.PublicationRevisions(ctx, ids, func(tenant, id, instance, db, sha string) {
+		if i, ok := index[id]; ok && tenant == tid && items[i].sha != "" && sha == items[i].sha {
 			items[i].Landed = append(items[i].Landed, "版本记录 "+instance+" / "+db)
 		}
 	})
@@ -344,13 +370,18 @@ func historyReplay(events []store.DDLEvent, a store.TicketReviewActor, id string
 }
 
 func (h *TicketHandler) DDLHistoryLink(c *gin.Context) {
-	if !historyAdmin(c, h.Store) {
+	c.Header("Cache-Control","private, no-store")
+ if !historyAdmin(c, h.Store) {
 		c.JSON(403, gin.H{"message": "无历史工单修复权限"})
 		return
 	}
 	ctx, cancel := context.WithTimeout(c.Request.Context(), 30*time.Second)
 	defer cancel()
 	a := middleware.ReviewActor(c)
+	if c.Query("kind") == "handling" {
+		h.handleDDLCase(ctx, c, a)
+		return
+	}
 	tid, id := a.TenantID, c.Param("id")
 	write := c.Request.Method == http.MethodPost
 	req := historyRequest{Kind: c.DefaultQuery("kind", "link"), IDs: c.QueryArray("id")}
@@ -387,14 +418,36 @@ func (h *TicketHandler) DDLHistoryLink(c *gin.Context) {
 		fail()
 		return
 	}
-	if len(req.IDs) == 0 {
-		q, err := readHistoryQuery(c)
+	if req.Kind == "link" {
+		used, err := h.Store.PublishedDDLTests(ctx, []string{id})
+		if err != nil || used[id] {
+			fail()
+			return
+		}
+	}
+	source:=historyTicket(original)
+ source.Targets=[]string{test.TestTickets[0].Env+" / "+original.InstanceID+" / "+original.DBName}
+ if len(req.IDs) == 0 {
+ q, err := readHistoryQuery(c)
 		if err != nil {
 			c.JSON(400, gin.H{"message": "请检查日期或页码"})
 			return
 		}
 		items, total, msg := b.historyCandidates(test, q, nil)
-		c.JSON(200, gin.H{"items": items, "total": total, "message": msg, "tenant": test.Tenant})
+		if len(items)>0 {
+ page:=append([]historyItem{source},items...)
+ if h.hydrateHistory(ctx,tid,page)!=nil{fail();return}
+ source,items=page[0],page[1:]
+ for i,p:=range items{
+ items[i].Comparison=compareHistorySQL(source.SQL,p.SQL)
+ items[i].TextSame=sameDDLText(source.SQL,p.SQL)
+ items[i].SQL=""
+ }
+ source.SQL=""
+ current,err:=h.Store.BoardRevision(ctx,tid)
+ if err!=nil||current!=revision{fail();return}
+ }else{source=historyItem{}}
+ c.JSON(200, gin.H{"items": items, "total": total, "message": msg, "tenant": test.Tenant,"test":source})
 		return
 	}
 	var items []historyItem
@@ -414,8 +467,6 @@ func (h *TicketHandler) DDLHistoryLink(c *gin.Context) {
 		fail()
 		return
 	}
-	source := historyTicket(original)
-	source.Targets = []string{test.TestTickets[0].Env + " / " + original.InstanceID + " / " + original.DBName}
 	all := append([]historyItem{source}, items...)
 	if h.hydrateHistory(ctx, tid, all) != nil {
 		fail()
@@ -429,8 +480,10 @@ func (h *TicketHandler) DDLHistoryLink(c *gin.Context) {
 			return
 		}
 		if req.Kind == "unlink" {
-			items[i].Same = sameDDLText(source.SQL, p.SQL)
+			items[i].Same = source.sha==p.sha && sameDDLText(source.SQL, p.SQL)
 		}
+		items[i].Comparison = compareHistorySQL(source.SQL, p.SQL)
+		items[i].TextSame = sameDDLText(source.SQL, p.SQL)
 		changes = append(changes, store.DDLEvent{
 			TenantID: tid, TestID: id, ProdID: p.ID, Kind: req.Kind, Value: p.No,
 			Actor: a.Username, HistoryActorID: a.UserID, Reason: req.Reason,
@@ -456,7 +509,7 @@ func (h *TicketHandler) DDLHistoryLink(c *gin.Context) {
 		fail()
 		return
 	}
-	basis := releaseHash([]any{tid, a.UserID, id, req.Kind, req.IDs, revision, config.Snapshot().Ticket.EnvGroups, test.Basis, row.Basis, source.Version})
+	basis := releaseHash([]any{tid, a.UserID, id, req.Kind, req.IDs, revision, config.Snapshot().Ticket.EnvGroups, test.Basis, row.Basis, source.Version, test.serviceIDs, row.serviceIDs})
 	if write {
 		if req.Basis != basis {
 			fail()

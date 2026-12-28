@@ -168,7 +168,7 @@ func (h *TicketHandler) matchCandidates(c *gin.Context, it *store.Issue, cutoff 
 	query := ddlmatch.Parse(it.SQLContent)
 	var pool []releaseRow
 	for _, r := range board.Data {
-		if r.Kind != "test" || r.Engine != strings.ToLower(inst.DBType) || len(r.TestTickets) != 1 || len(r.members) == 0 {
+		if r.Removed || r.Kind != "test" || r.Engine != strings.ToLower(inst.DBType) || len(r.TestTickets) != 1 || len(r.members) == 0 {
 			continue
 		}
 		t := r.members[0]

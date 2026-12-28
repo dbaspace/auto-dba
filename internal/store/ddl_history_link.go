@@ -43,6 +43,18 @@ func (d *DB) SaveHistoryLinks(ctx context.Context, a TicketReviewActor, revision
 		if !historyAdminTx(ctx, tx, a) {
 			return ErrChangeConflict
 		}
+		if first.Kind == "link" {
+			var published bool
+			if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM tbl_ddl_release_events WHERE test_id=$1 AND payload::jsonb->>'kind'='publish_statements')`, first.TestID).Scan(&published); err != nil {
+				return err
+			}
+			if published {
+				return ErrChangeConflict
+			}
+		}
+		if err := guardRemoved(ctx, tx, a.TenantID, ids); err != nil {
+			return err
+		}
 		for _, id := range ids {
 			var original string
 			if err := tx.QueryRowContext(ctx, `SELECT id FROM tbl_issues WHERE id=$1 AND tenant_id=$2 AND issue_type='ddl' AND status NOT IN ('deleted','superseded')
@@ -81,6 +93,9 @@ func (d *DB) SaveHistoryLinks(ctx context.Context, a TicketReviewActor, revision
 // allow a stale form to take over a repaired pair or a frozen reference.
 func (d *DB) guardHistoryOwnership(tx *sql.Tx, tid, test, prod string, group []string) error {
 	if err := d.lockPublicationTenants(context.Background(), tx, tid); err != nil {
+		return err
+	}
+	if err := guardRemoved(context.Background(), tx, tid, append(slices.Clone(group), test, prod)); err != nil {
 		return err
 	}
 	rows, err := tx.Query(`SELECT DISTINCT ON (test_id,payload::jsonb->>'prod_id') test_id,COALESCE(payload::jsonb->>'prod_id',''),payload::jsonb->>'kind',COALESCE(payload::jsonb->>'history_actor_id',''),COALESCE(payload::jsonb->'publication'->>'source_tenant_id','')

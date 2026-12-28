@@ -54,6 +54,7 @@ type Publication struct {
 	TestHash             string
 }
 type DDLEvent struct {
+	Handling        *DDLHandling      `json:"handling,omitempty"`
 	ForceStatus     *ForcedStatus     `json:"force_status,omitempty"`
 	Edit            *ServiceEdit      `json:"service_edit,omitempty"`
 	HistoryVersions []int             `json:"history_versions,omitempty"`
@@ -92,6 +93,17 @@ func (d *DB) ensureDDLReleaseEvents() error {
 
 func (d *DB) SaveDDLEvent(e DDLEvent) error {
 	return d.withTx(func(tx *sql.Tx) error {
+		if e.Handling != nil {
+			return ErrReleaseChanged
+		}
+		if e.Kind == "intent" || e.Kind == "map" || e.Kind == "version" {
+			if err := d.lockPublicationTenants(context.Background(), tx, e.TenantID); err != nil {
+				return err
+			}
+			if err := guardRemoved(context.Background(), tx, e.TenantID, []string{e.TestID}); err != nil {
+				return err
+			}
+		}
 		if e.Kind == "link" || e.Kind == "unlink" {
 			if err := d.guardHistoryOwnership(tx, e.TenantID, e.TestID, e.ProdID, nil); err != nil {
 				return err
@@ -243,6 +255,9 @@ func (d *DB) SaveReleaseCorrection(e DDLEvent, expected int64) error {
 		}
 		var seq int64
 		if err := tx.QueryRow(`SELECT COALESCE(MAX(seq),0) FROM tbl_ddl_release_events WHERE tenant_id=$1 AND test_id=$2`, e.TenantID, e.TestID).Scan(&seq); err != nil {
+			return err
+		}
+		if err := guardRemoved(context.Background(), tx, e.TenantID, []string{e.TestID}); err != nil {
 			return err
 		}
 		if seq != expected {

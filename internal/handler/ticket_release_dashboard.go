@@ -608,6 +608,7 @@ func (h *TicketHandler) EditDDLRelease(c *gin.Context) {
 		return
 	}
 	if err := h.Store.SaveDDLEvent(e); err != nil {
+ if err==store.ErrReleaseChanged || err==store.ErrChangeConflict {c.JSON(409,gin.H{"message":"工单已移出或关联依据已变化，请刷新再核对"});return}
 		c.JSON(500, gin.H{"message": "保存失败"})
 		return
 	}
@@ -642,7 +643,7 @@ func (h *TicketHandler) validateReleaseSource(c *gin.Context, it *store.Issue, s
 		if !h.changeAdmin(c) && r.TestSubmitter != middleware.Username(c) {
 			return reject("仅测试工单提交人或管理员可以关联创建")
 		}
-		if r.Kind != "test" || r.Override != "" || r.Intent != "" || r.Review || (r.Change == nil && len(r.TestTickets) != 1) || (r.Change != nil && !r.ReadyToPublish) || r.Conclusion == ticketver.ConclusionHistoryDone {
+		if r.Removed || r.Kind != "test" || r.Override != "" || r.Intent != "" || r.Review || (r.Change == nil && len(r.TestTickets) != 1) || (r.Change != nil && !r.ReadyToPublish) || r.Conclusion == ticketver.ConclusionHistoryDone {
 			return reject("请先核实变更状态")
 		}
 		if r.Change != nil && (len(changeID) != 1 || changeID[0] != r.Change.ID) {

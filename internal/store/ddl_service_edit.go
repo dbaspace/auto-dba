@@ -24,15 +24,16 @@ type ServiceBasis struct {
 	Seq  int64  `json:"seq"`
 }
 type ServiceEdit struct {
-	Targets    []editTarget      `json:"targets"`
-	ActorID    string            `json:"actor_id"`
-	WorkTenant string            `json:"work_tenant"`
-	Authority  string            `json:"authority"`
-	Version    int               `json:"version"`
-	Prior      int64             `json:"prior"`
-	RequestID  string            `json:"request_id"`
-	Original   string            `json:"original"`
-	Before     map[string]string `json:"before"`
+	Transferred bool              `json:"transferred,omitempty"`
+	Targets     []editTarget      `json:"targets"`
+	ActorID     string            `json:"actor_id"`
+	WorkTenant  string            `json:"work_tenant"`
+	Authority   string            `json:"authority"`
+	Version     int               `json:"version"`
+	Prior       int64             `json:"prior"`
+	RequestID   string            `json:"request_id"`
+	Original    string            `json:"original"`
+	Before      map[string]string `json:"before"`
 }
 
 func (r ReleaseDDL) EffectiveServices() string {
@@ -62,6 +63,9 @@ type ServiceOption struct {
 	Code string `json:"code"`
 }
 type ServiceMaintenance struct {
+	Owner        string            `json:"owner,omitempty"`
+	OwnerHint    string            `json:"owner_hint,omitempty"`
+	EmptyReason  string            `json:"empty_reason,omitempty"`
 	CurrentNames map[string]string `json:"current_names"`
 	Ticket       string            `json:"ticket_no"`
 	Tenant       string            `json:"tenant"`
@@ -184,25 +188,34 @@ func servicePreview(secret string, values ...any) string {
 	return hex.EncodeToString(mac.Sum(nil))
 }
 
-func serviceOptions(ctx context.Context, tx *sql.Tx, tenant string, targets []editTarget) ([]ServiceOption, error) {
+type serviceLookup int
+
+const (
+	allowedServices serviceLookup = iota
+	beforeBinding
+	beforeStatus
+)
+
+func serviceOptions(ctx context.Context, tx *sql.Tx, tenant string, targets []editTarget, transferred bool, lookup serviceLookup) ([]ServiceOption, error) {
 	raw, err := json.Marshal(targets)
 	if err != nil {
 		return nil, err
 	}
-	// Both the issue tenant and every resource owner must have a live grant.
+	// A verified transfer permits own services on that side only. Every
+	// other tenant in the intersection still needs a live incoming grant.
 	rows, err := tx.QueryContext(ctx, `WITH targets AS (SELECT * FROM jsonb_to_recordset($1::jsonb) AS x(id text,owner text)),
  owners AS (SELECT $2::text AS id UNION SELECT owner FROM targets)
  SELECT s.id,s.name,COALESCE(s.code,'') FROM tbl_biz_services s
- WHERE s.status=$3 AND s.tenant_id<>'' AND NOT EXISTS(
- SELECT 1 FROM owners o WHERE NOT EXISTS(SELECT 1 FROM tbl_tenant_grants g WHERE g.resource_type=$4 AND g.resource_id=s.id
+ WHERE (s.status=$3 OR $8::boolean) AND s.tenant_id<>'' AND NOT EXISTS(
+ SELECT 1 FROM owners o WHERE (NOT $6::boolean OR o.id<>s.tenant_id) AND NOT EXISTS(SELECT 1 FROM tbl_tenant_grants g WHERE g.resource_type=$4 AND g.resource_id=s.id
  AND g.from_tenant_id=s.tenant_id AND g.to_tenant_id=o.id AND COALESCE(g.to_user_id,'')=''
  AND (g.expires_at IS NULL OR g.expires_at='' OR g.expires_at>$5)))
- AND NOT EXISTS(SELECT 1 FROM targets x JOIN tbl_ddl_binding_policy p ON p.tenant_id=x.owner AND p.strict_mode
+ AND NOT EXISTS(SELECT 1 FROM targets x JOIN tbl_ddl_binding_policy p ON p.tenant_id=x.owner AND p.strict_mode AND $7::boolean
  WHERE NOT EXISTS(SELECT 1 FROM tbl_logical_database_members m JOIN tbl_logical_databases l ON l.id=m.logical_id AND l.tenant_id=x.owner
  JOIN tbl_biz_service_databases b ON b.logical_id=l.id
  JOIN tbl_databases d ON d.id=x.id JOIN tbl_instances i ON i.id=d.instance_id AND i.db_type=l.engine
  WHERE m.database_id=x.id AND b.service_id=s.id))
- ORDER BY s.name,s.id FOR SHARE OF s`, string(raw), tenant, BizServiceActive, ResourceTypeBizService, time.Now().UTC().Format(time.RFC3339))
+ ORDER BY s.name,s.id FOR SHARE OF s`, string(raw), tenant, BizServiceActive, ResourceTypeBizService, time.Now().UTC().Format(time.RFC3339), transferred, lookup == allowedServices, lookup == beforeStatus)
 	if err != nil {
 		return nil, err
 	}

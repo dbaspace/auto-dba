@@ -220,6 +220,9 @@ func (r *releaseRow) resolveStatus(g boardGroup) {
 }
 
 func (r releaseRow) status() string {
+	if r.Removed || r.Closed {
+		return r.Tracking
+	}
 	if r.Override != "" {
 		return r.Override
 	}

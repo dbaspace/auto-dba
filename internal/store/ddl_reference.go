@@ -167,6 +167,9 @@ func (d *DB) lockPublication(ctx context.Context, tx *sql.Tx, it *Issue) error {
 		if err := d.lockPublicationTenants(ctx, tx, it.TenantID, p.SourceTenantID); err != nil {
 			return err
 		}
+		if err := guardRemoved(ctx, tx, p.SourceTenantID, []string{e.TestID}); err != nil {
+			return err
+		}
 		var id string
 		if err := tx.QueryRowContext(ctx, `SELECT id FROM tbl_issues WHERE id=$1 AND tenant_id=$2 AND database_id=$3 AND issue_type='ddl' AND status='executed' AND COALESCE(current_version_no,0)=$4 FOR UPDATE`, e.TestID, p.SourceTenantID, p.SourceDatabaseID, p.TestVersion).Scan(&id); err != nil {
 			return ErrChangeConflict
@@ -180,7 +183,14 @@ func (d *DB) lockPublication(ctx context.Context, tx *sql.Tx, it *Issue) error {
 		}
 		return nil
 	}
-	return d.lockPublicationTenants(ctx, tx, it.TenantID)
+	if err := d.lockPublicationTenants(ctx, tx, it.TenantID); err != nil {
+		return err
+	}
+	ids := make([]string, 0, len(it.Publications))
+	for _, e := range it.Publications {
+		ids = append(ids, e.TestID)
+	}
+	return guardRemoved(ctx, tx, it.TenantID, ids)
 }
 
 func (d *DB) ReferenceRevision(ctx context.Context, source, tenant, user string) (string, error) {

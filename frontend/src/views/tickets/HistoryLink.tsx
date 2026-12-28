@@ -12,12 +12,16 @@ type Item = {
   version: number
   status: string
   service: string
+  current_service?: string
+  comparison?: string
+  text_same?: boolean
+  notes?: string[]
   targets: string[]
   landed?: string[]
   sql?: string
   same: boolean
 }
-type Page = { items: Item[] | null; total: number; message?: string }
+type Page = { test?: Item; items: Item[] | null; total: number; message?: string }
 type Preview = {
   test: Item
   items: Item[]
@@ -45,7 +49,10 @@ function ticketInfo(t: Item, compare?: Item) {
     <section style={{ minWidth: 0, lineHeight: 1.8, overflowWrap: 'anywhere' }}>
       <strong>{t.no} · {t.status} · {t.submitter}</strong>
       <div>提交时间　{historyTime(t.created)}　执行结束　{t.executed ? historyTime(t.executed) : '无执行时间'}</div>
-      <div>服务　{t.service || '未记录'}　SQL 版本　{t.version || '无版本号'}</div>
+      <div>提交时服务　{t.service || '未记录'}　当前有效服务　{(t.current_service ?? t.service) || '未绑定'}</div>
+      {t.notes?.map(n => <div key={n}>{n}</div>)}
+      {t.comparison && <div>{t.text_same ? '原文一致' : '原文有差异'} · {t.comparison}</div>}
+      <div>SQL 版本　{t.version || '无版本号'}</div>
       <div>目标　{t.targets.join('、')}</div>
       <div>逐库证据　{t.landed?.join('、') || '未找到成功记录'}</div>
       {compare && <Tag color={t.same ? 'green' : 'orange'}>{t.same ? 'SQL 与分库规则一致' : 'SQL 或分库规则有差异，请核实'}</Tag>}
@@ -151,7 +158,9 @@ function HistoryModal({ row, reload, undo, close }: Props & { undo: boolean; clo
               <Input disabled={!!filter.no} allowClear placeholder="历史提交账号" style={{ width: 140 }} onChange={e => changeFilter({ user: e.target.value })} />
             </Space>
             {searchError && <Alert type="warning" message={searchError} />}
-            <Table<Item> size="small" rowKey="id" loading={!page && !searchError} dataSource={page?.items || []}
+            {page?.test && !!page.items?.length && <div>测试单提交时服务　{page.test.service || '未绑定'}　当前有效服务　{page.test.current_service || '未绑定'}</div>}
+            {(page?.total ?? 0) > 1 && <Alert type="info" message="存在多张候选，请核对执行目标、服务与版本后逐单选择。" />}
+            <Table<Item> size="small" scroll={{ x: 1080 }} rowKey="id" loading={!page && !searchError} dataSource={page?.items || []}
               locale={{ emptyText: page?.message || '未找到可用的生产工单' }}
               pagination={{ current: filter.page, pageSize: 10, showSizeChanger: false, total: page?.total, onChange: page => changeFilter({ page }) }}
               rowSelection={{ preserveSelectedRowKeys: true, selectedRowKeys: ids, onChange: keys => choose(keys.map(String)), getCheckboxProps: () => ({ disabled: saving }) }}
@@ -160,8 +169,9 @@ function HistoryModal({ row, reload, undo, close }: Props & { undo: boolean; clo
                 { title: '提交时间', dataIndex: 'created', render: historyTime },
                 { title: '提交人', dataIndex: 'submitter' },
                 { title: '目标', render: (_, t) => t.targets.join('、'), ellipsis: true },
-                { title: '状态', dataIndex: 'status' },
-                { title: '匹配依据', render: (_, t) => t.same ? '目标和 SQL 一致' : '目标匹配，需核实差异' },
+                { title: '提交时服务 / 当前有效服务', width: 180, render: (_, t) => [t.service || '未绑定', t.current_service ?? t.service].map(v => v || '未绑定').join(' / ') },
+                { title: '状态', render: (_, t) => <>{t.status}{!!t.landed?.length && <div>有逐库证据</div>}</> },
+                { title: '匹配依据', render: (_, t) => [t.same ? '目标和 SQL 一致' : '目标匹配，需核实差异', t.comparison, ...(t.notes || [])].filter(Boolean).join(' · ') },
               ]} />
             {!!ids.length && <div>已选 {ids.length} 张　{ids.map(id => <Tag key={id} closable={!saving} onClose={() => choose(ids.filter(v => v !== id))}>
               {preview?.items.find(p => p.id === id)?.no || page?.items?.find(p => p.id === id)?.no || '已选生产单'}

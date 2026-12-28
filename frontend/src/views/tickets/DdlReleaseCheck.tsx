@@ -12,6 +12,7 @@ import api, { getAuthEpoch } from '../../api/request'
 import ReleaseVersions from './ReleaseVersions'
 import { useAppSelector } from '../../store'
 import { collectPaths, pathAllowed } from '../../constants/routes'
+import { CaseActions, useDDLCase } from './DdlHandling'
 import { ForceActions, ForceResult, ordinaryCorrection, reviewableRows } from './DdlForceStatus'
 import ReleaseActions, { StatusCorrection } from './ReleaseActions'
 import {
@@ -224,6 +225,7 @@ function ReleaseBoard() {
   )
   const canCorrect = result?.correct && !error && !busy
   const detail = rows.find((r) => r.test_ticket_id === selected)
+  const handling = useDDLCase(!busy && !error ? detail : undefined)
   const peers = [...(detail?.test_tickets || []), ...(detail?.prod_tickets || [])]
   const editable = editableNumbers(peers)
   const exact = !busy && !error && result?.view === 'all' && !rows.length && active.split('?')[0] === '/ops/ddl-release'
@@ -551,6 +553,9 @@ function ReleaseBoard() {
                     ? '按同名库及生产工单目标估算'
                     : '按同名库估算'}
             </div>
+            {detail.tracking && <Alert type="info" message={detail.tracking + ' · 原判断 ' + detail.auto_status} />}
+            {detail.history_hint && <Alert type="info" message={detail.history_hint} description={detail.history_matches?.map((s) => <div key={s}>{s}</div>)} />}
+            <CaseActions mode="transfer" row={detail} view={handling} reload={load} />
             {detail.override && (
               <Alert
                 type="info"
@@ -620,6 +625,7 @@ function ReleaseBoard() {
                 row={detail}
                 manage={result.manage && !!detail.writable}
                 targets={result.targets || []}
+                handling={<CaseActions mode="isolate" row={detail} view={handling} reload={load} />}
                 reload={load}
               />
             )}
@@ -674,6 +680,7 @@ function ReleaseBoard() {
             {detail.conclusion === '历史已执行' && (
               <Alert message="生产工单已执行，缺少逐库明细，无法确认每个库的执行结果。" />
             )}
+            {!!detail.history_matches?.length && detail.can_create && <Alert type="warning" message="同一变更已有生产线索，创建生产工单前请核对逐库执行记录，避免重复提交。" />}
             {Array.from(new Set(detail.databases?.map((db) => db.env || '环境未配置'))).map((env) => {
               const all = detail.databases!.filter((db) => (db.env || '环境未配置') === env)
               return Array.from(new Set(all.map((db) => db.instance_id))).map((instance) => {

@@ -105,6 +105,18 @@ func summarizeScope(s *store.PublicationScope, e store.DDLEvent, access scopeAcc
 }
 
 func (r *releaseRow) addBoardEvent(e store.DDLEvent) {
+	if e.Handling != nil {
+		switch e.Handling.Action {
+		case "remove":
+			e.Kind = "wrong_database"
+			e.Value = "已移出版本管理"
+		case "restore":
+			e.Kind = "wrong_database"
+			e.Value = "已恢复到版本管理"
+		}
+		e.Handling = nil
+		e.Basis = ""
+	}
 	if e.ForceStatus != nil {
 		audit := *e.ForceStatus
 		audit.ActorID, audit.RequestID, audit.Digest = "", "", ""

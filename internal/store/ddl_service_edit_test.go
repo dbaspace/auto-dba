@@ -81,9 +81,10 @@ func TestOfflineDDLServiceTargets(t *testing.T) {
 // advisory lock and an event append. It has no backend or connection string.
 type serviceRecorder struct {
 	scopeRecorder
-	member, disabled, revoked bool
-	locked                    bool
-	written                   []string
+	member, disabled, revoked              bool
+	moved, unbound, missingAudit, inactive bool
+	locked                                 bool
+	written                                []string
 }
 
 func (m *serviceRecorder) Connect(context.Context) (driver.Conn, error) { return m, nil }
@@ -114,9 +115,22 @@ func (m *serviceRecorder) QueryContext(_ context.Context, q string, args []drive
 	case strings.Contains(q, "FROM tbl_db_revisions"):
 		return &ticketRows{width: 3}, nil
 	case strings.Contains(q, "SELECT d.id,owner.id,d.instance_id,d.db_name"):
+		if m.moved {
+			return row("db", "B", "inst", "db_autosql")
+		}
 		return row("db", "A", "inst", "db_autosql")
+	case strings.Contains(q, "SELECT d.id,d.instance_id,d.db_name,i.db_type"):
+		return row("db", "inst", "db_autosql", "postgres", "test", "B", "Tenant B", "A", "Tenant A", "test1")
+	case strings.Contains(q, "FROM tbl_tenant_audit_logs"):
+		if m.missingAudit {
+			return &ticketRows{width: 4}, nil
+		}
+		return row("id", "B", "database:db", "2026-11-02T00:00:00Z")
 	case strings.Contains(q, "WITH targets AS") && strings.Contains(q, "g.to_tenant_id=o.id") && strings.Contains(q, "p.strict_mode") && strings.Contains(q, "b.service_id=s.id") && args[1].Value == "A":
-		if m.revoked {
+		if len(args) != 8 || args[5].Value != (m.moved && !m.missingAudit) || !strings.Contains(q, "o.id<>s.tenant_id") || !strings.Contains(q, "g.expires_at>$5") {
+			return nil, errors.New("wrong grant predicate")
+		}
+		if m.inactive && args[7].Value != true || m.revoked || m.unbound && args[6].Value == true || m.missingAudit {
 			return &ticketRows{width: 3}, nil
 		}
 		return &ticketRows{3, [][]driver.Value{{"s", "服务一", "one"}, {"b", "服务二", "two"}}}, nil
@@ -299,5 +313,54 @@ func TestOfflineDDLServiceLabels(t *testing.T) {
 	old, err := db.BizServiceNames(ids)
 	if err != nil || old["a"] != "订单" || old["b"] != "订单" {
 		t.Fatal(old, err)
+	}
+}
+
+func TestOfflineDDLTransferredService(t *testing.T) {
+	m := &serviceRecorder{member: true, moved: true}
+	conn := sql.OpenDB(m)
+	defer conn.Close()
+	db := &DB{db: conn, driver: "postgres"}
+	a := TicketReviewActor{UserID: "uid", Username: "member", TenantID: "A"}
+	q := ServiceRequest{Ticket: "T46ce81ccbe98"}
+	run := func() (ServiceMaintenance, error) { return db.MaintainService(t.Context(), a, q, "secret") }
+	for _, mode := range []string{"binding", "revoked", "inactive", "missing", "ok"} {
+		m.inactive = mode == "inactive"
+		m.unbound = mode == "binding"
+		m.revoked = mode == "revoked"
+		m.missingAudit = mode == "missing"
+		out, err := run()
+		if err != nil || strings.Contains(out.Owner, "Tenant B") || (len(out.Services) > 0) != (mode == "ok") || (mode == "inactive") != strings.Contains(out.EmptyReason, "未在用") || (mode == "binding") != strings.Contains(out.EmptyReason, "绑定") || mode == "missing" && !strings.Contains(out.OwnerHint, "缺少") {
+			t.Fatal(mode, out, err)
+		}
+	}
+	q.IDs = []string{"s"}
+	q.RequestID = "request-id"
+	preview, err := run()
+	if err != nil || preview.Preview == "" {
+		t.Fatal(err)
+	}
+	q.Preview = preview.Preview
+	q.Reason = "确认"
+	m.revoked = true
+	if _, err := run(); err == nil {
+		t.Fatal("revoked")
+	}
+	m.revoked = false
+	a.TenantID = "B"
+	if _, err := run(); err == nil {
+		t.Fatal("workspace switched")
+	}
+	a.TenantID = "A"
+	saved, err := run()
+	if err != nil || !saved.Saved || len(m.written) != 1 || !strings.Contains(m.written[0], "transferred") {
+		t.Fatal(err, m.written)
+	}
+	if !db.ValidServiceBasis(t.Context(), "A", "issue", 0, &ServiceBasis{ServiceBasisRule, "s", 1}) {
+		t.Fatal("frozen basis")
+	}
+	m.moved = false
+	if db.ValidServiceBasis(t.Context(), "A", "issue", 0, &ServiceBasis{ServiceBasisRule, "s", 1}) {
+		t.Fatal("changed owner")
 	}
 }

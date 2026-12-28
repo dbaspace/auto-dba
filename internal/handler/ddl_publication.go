@@ -333,6 +333,7 @@ func (h *TicketHandler) reviewPublication(c *gin.Context, it *store.Issue, ids [
 	env := h.tenantEnvGroup(tid)
 	corrections := store.ServiceCorrections(events)
 	intents := map[string]string{}
+	removed := map[string]bool{}
 	previous := map[string]releaseSide{}
 	history := localPublications(events, tid)
 	// Before a selection is made, only a prior numeric shard could
@@ -347,6 +348,9 @@ func (h *TicketHandler) reviewPublication(c *gin.Context, it *store.Issue, ids [
 	for _, e := range events {
 		if e.Kind == "intent" {
 			intents[e.TestID] = e.Value
+			if e.Handling != nil && e.Handling.Original == tid {
+				removed[e.TestID] = e.Handling.Action == "remove"
+			}
 		}
 		if e.Kind == store.PublicationKind && (slices.Contains(ids, e.TestID) || ref.token != "" && e.Publication != nil && e.Publication.SourceTenantID != "") {
 			previous[e.ProdID] = releaseSide{}
@@ -386,7 +390,7 @@ func (h *TicketHandler) reviewPublication(c *gin.Context, it *store.Issue, ids [
 			previous[t.ID] = p
 		}
 		d, ok := allowed[t.DatabaseID]
-		if group != ticketenv.CodeTest {
+		if group != ticketenv.CodeTest || removed[t.ID] {
 			return
 		}
 		readable := reader.canRead(t)
