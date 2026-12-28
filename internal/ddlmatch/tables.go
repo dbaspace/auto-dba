@@ -15,6 +15,7 @@ const (
 )
 
 type tableMapping struct {
+	groups   *groupMapping
 	base     string
 	from     []string
 	inferred bool
@@ -145,6 +146,7 @@ func (s *tableSet) family() (prefix, base string) {
 // TableTargets inspects the production list once per request. Always fall
 // back to the existing exact path when the evidence is ambiguous.
 type TableTargets struct {
+	groups       *groupTargets
 	set          *tableSet
 	cfg          Shards
 	prefix, base string
@@ -159,6 +161,9 @@ func InspectTargets(prod []Part, cfg Shards) TableTargets {
 }
 
 func (dst TableTargets) Source(parts []Part, src Shards) (Shards, string) {
+	if dst.groups != nil {
+		return dst.groups.source(parts, src)
+	}
 	d := dst.set
 	if d == nil {
 		return src, ""
@@ -205,14 +210,14 @@ func (dst TableTargets) Source(parts []Part, src Shards) (Shards, string) {
 }
 
 func (s Shards) Mapped() bool         { return s.mapping != nil }
-func (s Shards) ToBase() bool         { return s.Mapped() && s.mapping.base != "" }
+func (s Shards) ToBase() bool         { return s.Mapped() && (s.mapping.base != "" || s.mapping.groups != nil) }
 func (s Shards) EquivalentBase() bool { return s.ToBase() && s.mapping.strict }
 func (s Shards) TableHint(summary bool) string {
 	if !s.Mapped() {
 		return ""
 	}
 	hint := s.mapping.warning
-	if !summary {
+	if !summary && len(s.mapping.from) > 0 {
 		if s.mapping.inferred {
 			hint += "。按测试原文识别分表"
 		}
@@ -228,6 +233,9 @@ func (s Shards) TableHint(summary bool) string {
 // Compare all physical targets, including the schema. The picker should not
 // replace a filled production list with a different test table list.
 func (dst TableTargets) DifferentTables(parts []Part) bool {
+	if dst.groups != nil {
+		return dst.groups.different(parts)
+	}
 	if dst.set == nil {
 		return false
 	}
@@ -257,6 +265,9 @@ func (dst TableTargets) DifferentTables(parts []Part) bool {
 // every table. Pairing by original ordinals also protects against stale or
 // truncated snapshots and against reusing just one of the source shards.
 func (s Shards) CompleteBaseHits(test, prod []Part, hits []Hit) bool {
+	if s.Rule() == GroupRule {
+		return s.EquivalentBase() && s.mapping.groups.complete(test, prod, hits)
+	}
 	if !s.EquivalentBase() || len(hits) != len(test) || len(prod) == 0 || len(test) != len(prod)*len(s.mapping.from) {
 		return false
 	}
@@ -288,6 +299,9 @@ func (s Shards) CompleteBaseHits(test, prod []Part, hits []Hit) bool {
 }
 
 func (s Shards) Rule() string {
+	if s.Mapped() && s.mapping.groups != nil {
+		return GroupRule
+	}
 	if s.ToBase() {
 		return BaseRule
 	}

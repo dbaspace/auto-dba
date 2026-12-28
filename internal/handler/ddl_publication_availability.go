@@ -273,6 +273,9 @@ func (u *targetUse) targetHint(it *store.Issue, targets []store.Database, state 
 }
 
 func (u *targetUse) availability(t store.ReleaseDDL, parts []ddlmatch.Part, targets []store.Database, prod []ddlmatch.Part, cfg ddlmatch.Shards) (string, string) {
+	return u.availabilityFor(t, parts, targets, prod, cfg, ddlmatch.Config(t.NeedRollback))
+}
+func (u *targetUse) availabilityFor(t store.ReleaseDDL, parts []ddlmatch.Part, targets []store.Database, prod []ddlmatch.Part, cfg, src ddlmatch.Shards) (string, string) {
 	if state, reason := u.blocked(t, len(parts), targets); state != "" || u == nil {
 		return state, reason
 	}
@@ -280,9 +283,14 @@ func (u *targetUse) availability(t store.ReleaseDDL, parts []ddlmatch.Part, targ
 	for i := range parts {
 		parts[i].Used = u.used[parts[i].Ord]
 	}
-	if len(u.used) > 0 && slices.ContainsFunc(targets, func(d store.Database) bool { return len(u.perDB[d.ID]) != len(u.used) }) &&
-		ddlmatch.ReusesPublished(parts, ddlmatch.Config(t.NeedRollback), prod, cfg) {
-		return "mixed", "部分库已发布本次 SQL，请按相同发布进度拆单或仅提交各库共同待发的语句"
+	if len(u.used) > 0 && slices.ContainsFunc(targets, func(d store.Database) bool { return len(u.perDB[d.ID]) != len(u.used) }) {
+		// The union of occupied ordinals cannot prove a prerequisite landed
+		// on every selected database.
+		if ddlmatch.ReusesPublished(parts, src, prod, cfg) || src.MissingPrerequisite(func(ord int) bool {
+			return slices.ContainsFunc(targets, func(d store.Database) bool { return !u.perDB[d.ID][ord] })
+		}) != 0 {
+			return "mixed", "部分库已发布本次 SQL，请按相同发布进度拆单或仅提交各库共同待发的语句"
+		}
 	}
 	return "", ""
 }

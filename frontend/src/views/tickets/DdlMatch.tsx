@@ -1,3 +1,4 @@
+import { MatchSummary, pct, PublicationReport, SubmissionReport, type Analysis } from './DdlNotices'
 import { publicationSQL, summarize } from './ddlRelease'
 import { watchIntentChanges } from './ddlIntent'
 import { ScopeReport, type ScopePreview } from './DdlScope'
@@ -6,7 +7,10 @@ import { useEffect, useRef, useState } from 'react'
 import { Alert, Button, Input, Modal, Select, Space, Table, Tabs, message } from 'antd'
 import api, { getAuthEpoch } from '../../api/request'
 
+export { PublicationReport, type Analysis } from './DdlNotices'
+
 const tableRule = 'table-family-v1'
+const groupRule = 'table-groups-v2'
 
 type Candidate = {
   keep_production?: boolean
@@ -31,71 +35,7 @@ type Candidate = {
   total?: number
   parts: { sql: string; used: boolean; ord: number }[] | null
 }
-export type Analysis = {
-  Minimum: number
-  Hints: string[] | null
-  Tests: number
-  Production: number
-  Matched: number
-  TestSQL: number
-  ProdSQL: number
-  Extra: string[] | null
-  Remaining: string[] | null
-  Warnings: string[] | null
-  Hits: Record<string, { Test: number; Prod: number }[]>
-}
-function pct(matched: number, total: number) {
-  return total ? Number(((100 * matched) / total).toFixed(2)) + '%' : '—'
-}
 
-function MatchSummary({ a }: { a: Analysis }) {
-  return (
-    <strong>
-      历史关联度 {pct(a.Matched, a.Tests)}（最低 {a.Minimum}%） · 生产 SQL 覆盖率 {pct(a.Matched, a.Production)}（{a.Matched}/{a.Production} 项）
-    </strong>
-  )
-}
-
-export function PublicationReport({ a }: { a: Analysis }) {
-  return (
-    <Space direction="vertical" style={{ width: '100%' }}>
-      <MatchSummary a={a} />
-      <div>
-        测试 {a.TestSQL} 条 / {a.Tests} 项，生产 {a.ProdSQL} 条 / {a.Production} 项，匹配 {a.Matched} 项
-      </div>
-      {a.Matched * 5 < a.Tests * 4 && <Alert type="warning" message="关联度低于 80%，请核对发布范围" />}
-      {!!a.Extra?.length && (
-        <Alert
-          type={a.Matched * 2 < a.Production ? 'error' : 'warning'}
-          message={'生产有 ' + a.Extra.length + ' 项未匹配，请核对执行风险'}
-        />
-      )}
-      {a.Hints?.map((v) => (
-        <Alert key={v} type="info" message={v} />
-      ))}
-      {a.Warnings?.map((v, i) => (
-        <Alert key={i} type="warning" message={v} />
-      ))}
-      {(
-        [
-          ['未匹配的生产 SQL', a.Extra, true],
-          ['测试未发布', a.Remaining, false],
-        ] as const
-      ).map(([title, lines, expanded]) =>
-        lines?.length ? (
-          <details key={title} open={expanded}>
-            <summary>
-              {title} · {lines.length} 项
-            </summary>
-            <pre style={{ maxHeight: 260, overflow: 'auto', whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}>
-              {lines.join('\n')}
-            </pre>
-          </details>
-        ) : null,
-      )}
-    </Space>
-  )
-}
 type Reference = { ref: string; no: string; user: string; at: string; count: number }
 export function referenceCandidate(t: Reference): Candidate {
   return { id: t.ref, no: t.no, user: t.user, at: t.at, reference: true, summary_only: true, parts: null,
@@ -128,19 +68,27 @@ type Result = {
 
 type Approval = { ddl_table_match?: string; ddl_scope?: { basis: string; confirmed: boolean }; ddl_confirmation?: string }
 
-export async function confirmPublication(result: Result, addresses: DomainSource[], selected: DomainSource[], single: boolean, onReturn: () => void): Promise<Approval | false> {
+export async function confirmPublication(result: Result, addresses: DomainSource[], selected: DomainSource[], single: boolean, onReturn: () => void, signal?: AbortSignal): Promise<Approval | false> {
+  if (result.table_rule && result.table_rule !== tableRule && result.table_rule !== groupRule) {
+    message.warning('关联规则版本已变化，请刷新页面后重新核对')
+    return false
+  }
   const scope = result.release_scope
   const restricted = scope?.required
   const difference = !!result.confirmation
   const approval = (): Approval => ({
     ddl_scope: scope ? { basis: scope.basis, confirmed: scope.required } : undefined,
     ddl_confirmation: result.confirmation,
-    ...(result.table_rule === tableRule ? { ddl_table_match: tableRule } : {}),
+    ...(result.table_rule === tableRule || result.table_rule === groupRule ? { ddl_table_match: result.table_rule } : {}),
   })
   if (!restricted && !difference) return approval()
   return new Promise<Approval | false>((resolve) => {
     let confirmed = false
-    Modal.confirm({
+    const cancel = () => {
+      dialog.destroy()
+      resolve(false)
+    }
+    const dialog = Modal.confirm({
       title: result.referenced ? '确认跨租户测试引用和生产范围' : restricted
         ? difference ? '确认生产发布范围、SQL 差异及执行风险' : '确认生产发布范围'
         : '确认生产 DDL 差异及执行风险',
@@ -162,12 +110,14 @@ export async function confirmPublication(result: Result, addresses: DomainSource
       onOk: () => { confirmed = true; resolve(approval()) },
       onCancel: () => resolve(false),
       afterClose: () => {
-        if (!confirmed) {
+        signal?.removeEventListener('abort', cancel)
+        if (!confirmed && !signal?.aborted) {
           resolve(false)
           if (restricted) onReturn()
         }
       },
     })
+    signal?.addEventListener('abort', cancel, { once: true })
   })
 }
 
@@ -271,6 +221,7 @@ export function useDdlMatch(
   source: string,
   fill: (value: string) => void,
   applyPrefix: (name: string) => void,
+  fixedSource = false,
 ) {
   const epoch = getAuthEpoch()
   const { scope, serviceScope, inputScope } = publicationScopes(prod, target, source, epoch, sql)
@@ -289,12 +240,16 @@ export function useDdlMatch(
   const [result, setResult] = useState<Result & { scope: string; key: string }>()
   const query = search.trim().toLowerCase()
   const lookup = /^t[0-9a-f]{12}$/.test(query) ? query : ''
-  const selection = publicationSelection(ids)
-  const key = JSON.stringify([inputScope, ids, lookup, revision])
+  const selection = publicationSelection(fixedSource && source ? [source] : ids)
+  const key = JSON.stringify([inputScope, ids, lookup, revision, fixedSource])
+  const confirmation = useRef<AbortController>()
   const latestKey = useRef(key)
   useEffect(() => {
     latestKey.current = serviceBlock ? '' : key
-    return () => { latestKey.current = '' }
+    return () => {
+      latestKey.current = ''
+      confirmation.current?.abort()
+    }
   }, [key, serviceBlock])
   const ready = prod && !!target.database_id && !serviceBlock
   useEffect(() => { setAuthor('all') }, [serviceScope])
@@ -310,7 +265,7 @@ export function useDdlMatch(
     setSearch('')
     setOpen(false)
     setResult(undefined)
-  }, [scope])
+  }, [scope, fixedSource])
   useEffect(() => {
     if (!ready) {
       setResult(undefined)
@@ -321,7 +276,7 @@ export function useDdlMatch(
       try {
         const { data } = await api.post<Result>(
           '/tickets/ddl-match',
-          { ...target, ...selection, ddl_table_match: tableRule, include_ddl_test_references: !source, sql_content: sql.trim() },
+          { ...target, ...selection, ddl_table_match: tableRule, ddl_table_groups: !selection.ddl_test_ref, include_ddl_test_references: !source, sql_content: sql.trim() },
           { signal: ctrl.signal, silent: true, params: lookup ? { ticket_no: lookup } : undefined },
         )
         if (ctrl.signal.aborted || getAuthEpoch() !== epoch) return
@@ -390,6 +345,7 @@ export function useDdlMatch(
   }
   const apply = () => {
     fill(text)
+    if (!sql.trim()) message.info('已填入测试原文，请核对所选生产库的实际表名和分表范围')
     setOpen(false)
   }
   const panel = !target.database_id ? (
@@ -420,17 +376,8 @@ export function useDdlMatch(
           应用分表前缀 {result.suggestion}
         </Button>
       )}
-      {!pending && result?.analysis && <PublicationReport a={result.analysis} />}
-      {pending ? (
-        '正在核对…'
-      ) : result?.valid ? (
-        <>
-          <Alert type="success" message={result.referenced ? '跨租户测试已完整匹配，提交时需确认引用' : result.confirmation ? '关联校验通过，提交时需确认差异' : '关联校验通过'} />
-          {result.release_scope?.required && <Alert type="warning" message="有未选择的生产库，提交时需确认发布范围" />}
-          {!result.release_scope && <Alert type="warning" message="当前服务端未提供范围确认，版本管理仍按全部匹配生产库统计。" />}
-        </>
-      ) : (
-        warning || <Alert type="warning" message={result?.message} />
+      {pending ? '正在核对…' : result && (
+        <SubmissionReport key={key} result={result} />
       )}
       <Modal
         title="关联测试工单"
@@ -591,7 +538,10 @@ export function useDdlMatch(
   const confirm = async (addresses: DomainSource[], selected: DomainSource[], onReturn: () => void) => {
     if (!prod) return {}
     if (pending || !result?.valid || latestKey.current !== key) return false
-    const approval = await confirmPublication(result, addresses, selected, !!source, onReturn)
+    const ctrl = new AbortController()
+    confirmation.current = ctrl
+    const approval = await confirmPublication(result, addresses, selected, !!source, onReturn, ctrl.signal)
+    if (confirmation.current === ctrl) confirmation.current = undefined
     if (!approval) return false
     if (latestKey.current !== key) {
       message.warning('生产范围或关联内容已变化，请重新核对')
@@ -610,6 +560,7 @@ export function useDdlMatch(
       setOpen(false)
     },
     panel,
+    sourceProblem: fixedSource && !pending && !result?.valid ? result?.message || '来源工单已失效，请返回版本管理核对' : '',
     confirm,
     refresh: () => setRevision((n) => n + 1),
     confirmation: pending ? undefined : result?.confirmation,

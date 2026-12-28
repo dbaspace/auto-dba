@@ -24,7 +24,7 @@ import type { ColumnsType } from 'antd/es/table'
 import TicketScheduleField from './TicketScheduleField'
 import { ticketSchedule } from './ticketTime'
 import api, { getAuthEpoch } from '../../api/request'
-import { resolveService, serviceBlock, splitServiceIds, type ServiceView } from './ddlService'
+import { resolveService, serviceBlock, splitServiceIds, testTicketPolicy, validServiceView, type ServiceView } from './ddlService'
 import { canPrepare, type Release } from './ddlRelease'
 import { dbLabel } from '../../utils/db'
 import { domainMatchesKeyword } from '../../utils/keywordMatch'
@@ -826,6 +826,19 @@ export default function DdlOrder() {
   const currentService = hasTarget && serviceResult?.key === serviceKey ? serviceResult : undefined
   const serviceView = serviceResult?.scope === serviceScope ? serviceResult.view : undefined
   const serviceFailed = !!currentService && !currentService.view
+  const policy = testTicketPolicy(form.env, source, serviceView)
+  const fixedSource = !!source && !policy.showPicker && policy.match
+  const activeKey = useAppSelector(s => s.tabs.activeKey)
+  const active = activeKey === '/ops/ddl' + location.search
+  const wasActive = useRef(active)
+  useEffect(() => {
+    if (active && !wasActive.current) retryService(n => n + 1)
+    wasActive.current = active
+    if (!active || form.env !== 'prod') return
+    const refresh = () => { if (!document.hidden) retryService(n => n + 1) }
+    document.addEventListener('visibilitychange', refresh)
+    return () => document.removeEventListener('visibilitychange', refresh)
+  }, [active, form.env])
   const picked = pickedService?.scope === pickScope ? pickedService.ids
     : source && origin?.change_services ? splitServiceIds(origin.change_services) : undefined
   const { id: serviceID, hint: serviceHint } = resolveService(serviceView, picked, serviceFilter)
@@ -845,7 +858,7 @@ export default function DdlOrder() {
           { silent: true, signal: ctrl.signal })
         if (ctrl.signal.aborted || authEpoch !== getAuthEpoch()) return
         const view = data.data
-        if (typeof view?.required !== 'boolean') throw new Error('服务配置无效')
+        if (!validServiceView(view)) throw new Error('DDL 配置无效')
         setServiceResult({ key: serviceKey, scope: serviceScope, view })
       } catch {
         if (!ctrl.signal.aborted && authEpoch === getAuthEpoch()) setServiceResult({ key: serviceKey, scope: serviceScope })
@@ -855,13 +868,20 @@ export default function DdlOrder() {
   }, [serviceKey, hasTarget, prefixHint])
 
   const match = useDdlMatch(
-    form.env === 'prod', { ...target, biz_service_id: serviceID }, blocked,
+    policy.match, { ...target, biz_service_id: serviceID }, blocked,
     form.sql_content, source, (sql) => patchForm({ sql_content: sql }),
     (prefix) => {
       antdForm.setFieldsValue({ shard_table_prefix: prefix })
       patchForm({ shard_table: true, shard_table_prefix: prefix })
     },
+    fixedSource,
   )
+  const submitScope = JSON.stringify([serviceKey, serviceID, policy.expected, blocked])
+  const latestSubmitScope = useRef(submitScope)
+  useEffect(() => {
+    latestSubmitScope.current = submitScope
+    return () => { latestSubmitScope.current = '' }
+  }, [submitScope])
   async function submit() {
     if (submitInFlight.current) return
     submitInFlight.current = true
@@ -944,6 +964,10 @@ export default function DdlOrder() {
       antdForm.getFieldInstance('data_source_ids')?.focus?.()
     })
     if (!approval) return
+    if (latestSubmitScope.current !== submitScope) {
+      message.warning('提交条件已变化，请重新核对')
+      return
+    }
     if (authEpoch !== getAuthEpoch()) {
       message.warning('租户会话已变更，请重新选择数据库和服务')
       return
@@ -954,9 +978,8 @@ export default function DdlOrder() {
         '/tickets',
         {
           type: 'ddl',
-          test_ticket_ids: f.env==='prod'?match.ids:undefined,
-          ddl_test_ref: f.env === 'prod' ? match.reference : undefined,
-          ...approval,
+          expected_require_test_ticket: policy.expected,
+          ...(policy.match ? { test_ticket_ids: match.ids, ddl_test_ref: match.reference, ...approval } : {}),
           db_type: f.instance_type,
           instance_id: rec.instance_id,
           database_id: rec.database_id,
@@ -976,7 +999,8 @@ export default function DdlOrder() {
       clearOnSubmitSuccess()
       goTicketListAndClose(dispatch, navigate, location, menus)
     } catch (e: any) {
-      if (f.env === 'prod' && [400, 409].includes(e.response?.status)) match.refresh()
+      if (e.response?.data?.ddl_policy_changed) retryService(n => n + 1)
+      else if (policy.match && [400, 409].includes(e.response?.status)) match.refresh()
       message.error(e.response?.data?.message || '提交失败')
     } finally {
       setSubmitting(false)
@@ -1111,8 +1135,9 @@ export default function DdlOrder() {
   return (
     <div className="order-page">
       {source && <Alert type={sourceError ? 'error' : 'info'} showIcon message={sourceError || (origin
-        ? '测试工单 ' + origin.test_tickets[0].ticket_no + ' → ' + origin.databases?.find(t => t.instance_id === targetInstance)?.instance_name + ' / ' + targetDB + '，请核对生产数据源、SQL 和审批人'
+        ? '测试工单 ' + origin.test_tickets[0].ticket_no + ' → ' + origin.databases?.find(t => t.instance_id === targetInstance)?.instance_name + ' / ' + targetDB + '，请核对生产数据源、目标表名、SQL 和审批人'
         : '正在核对测试工单及生产目标…')} />}
+      {match.sourceProblem && <Alert type="error" showIcon message={match.sourceProblem} />}
       {origin && form.sql_content.trim() !== origin.sql_snippet && <Alert type="warning" message={
         <Checkbox checked={confirmedSQL === form.sql_content.trim()} onChange={e => confirmSQL(e.target.checked ? form.sql_content.trim() : '')}>
           SQL 与测试版本不同，我已核对差异并确认提交修改后的版本
@@ -1121,7 +1146,7 @@ export default function DdlOrder() {
         <Alert type="warning" showIcon style={{ marginBottom: 12 }} message={ticketFreeze.message} />
       ) : null}
       <div className="order-split">
-        <aside className="order-aside">
+        <aside className="order-aside ddl-order-aside">
           <Form form={antdForm} layout="vertical" initialValues={form} onSubmitCapture={(e) => e.preventDefault()}>
             <Form.Item label="环境" name="env" rules={[{ required: true, message: '请选择环境' }]}>
               <Select
@@ -1347,7 +1372,7 @@ export default function DdlOrder() {
             )}
 
             {serviceFailed && (
-              <Alert type="error" message="服务配置加载失败" action={
+              <Alert type="error" message="DDL 提交要求加载失败" action={
                 <Button size="small" onClick={() => retryService((n) => n + 1)}>重试</Button>
               } />
             )}
@@ -1360,19 +1385,19 @@ export default function DdlOrder() {
                   onChange={(ids) => setPickedService({ scope: pickScope, ids })}
                 />
                 {form.env === 'prod' && !source && currentService?.view && !serviceView.locked && !serviceView.message && target.database_id && (
-                  <DdlServiceHistory key={serviceID}
+                  <DdlServiceHistory key={JSON.stringify([serviceID, policy.expected])}
                     request={{ ...target, sql_content: serviceSQL }} selection={serviceID} view={serviceView}
-                    selectedTickets={match.ids}
+                    selectedTickets={policy.showPicker ? match.ids : []}
                     apply={(ids, ticket) => {
                       setPickedService({ scope: pickScope, ids })
-                      if (ticket) match.selectHistory(ticket, serviceID !== ids.join(','))
+                      if (ticket && policy.showPicker) match.selectHistory(ticket, serviceID !== ids.join(','))
                     }}
                   />
                 )}
               </Form.Item>
             )}
 
-            {form.env==='prod' && <Form.Item required label="关联测试工单">{match.panel}</Form.Item>}
+            {policy.showPicker && serviceView && <Form.Item required label="关联测试工单">{match.panel}</Form.Item>}
 
             {flowStages.length ? (
               <Form.Item label="审批流程">

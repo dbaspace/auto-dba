@@ -128,7 +128,7 @@ func (h *TicketHandler) Revise(c *gin.Context) {
 		for _, item := range []*store.Issue{it, &next} {
 			prod, err := h.productionDDL(item)
 			if err != nil || prod {
-				c.JSON(400, gin.H{"message": "生产 DDL 版本与测试工单绑定，请取消原单后重新选择测试工单提交"})
+				c.JSON(400, gin.H{"message": "生产 DDL 不能直接修改 SQL 或目标，请取消原单后按当前租户要求重新建单"})
 				return
 			}
 		}

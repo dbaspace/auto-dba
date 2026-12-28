@@ -66,7 +66,11 @@ type ticketCheckReq struct {
 }
 
 type ticketSubmitReq struct {
+	// Optional for older clients. Only detects a stale form, never grants an exemption.
+	ExpectedRequireTestTicket *bool `json:"expected_require_test_ticket"`
+
 	TableRule         string            `json:"ddl_table_match"`
+	TableGroups       bool              `json:"ddl_table_groups"`
 	ReleaseScope      *scopeChoice      `json:"ddl_scope"`
 	Confirmation      string            `json:"ddl_confirmation"`
 	DDLTestRef        string            `json:"ddl_test_ref"`
@@ -1168,7 +1172,11 @@ func (h *TicketHandler) Submit(c *gin.Context) {
 			c.JSON(400, gin.H{"message": "提交方式已更新，请刷新页面后重新提交"})
 			return
 		}
-		if _, err := h.reviewPublication(c, issue, req.TestTicketIDs, req.Confirmation, nil, nil, req.ReleaseScope, referenceRequest{token: req.DDLTestRef, tableRule: req.TableRule}); err != nil {
+		if _, err := h.reviewPublication(c, issue, req.TestTicketIDs, req.Confirmation, nil, nil, req.ReleaseScope, referenceRequest{token: req.DDLTestRef, tableRule: req.TableRule}, req.ExpectedRequireTestTicket); err != nil {
+			if errors.Is(err, store.ErrDDLPolicyChanged) {
+				c.JSON(http.StatusConflict, gin.H{"message": err.Error(), "ddl_policy_changed": true})
+				return
+			}
 			if errors.Is(err, errScopeChanged) {
 				c.JSON(http.StatusConflict, gin.H{"message": err.Error(), "scope_changed": true})
 				return
@@ -1178,6 +1186,10 @@ func (h *TicketHandler) Submit(c *gin.Context) {
 		}
 	}
 	if err := h.Store.CreateIssueContext(c.Request.Context(), issue, currentReference); err != nil {
+		if errors.Is(err, store.ErrDDLPolicyChanged) {
+			c.JSON(http.StatusConflict, gin.H{"message": err.Error(), "ddl_policy_changed": true})
+			return
+		}
 		if errors.Is(err, store.ErrChangeConflict) {
 			c.JSON(409, gin.H{"message": err.Error()})
 			return
@@ -2735,7 +2747,7 @@ type ddlExecJob struct {
 }
 
 func (h *TicketHandler) executeDDLTicket(ctx context.Context, it *store.Issue) error {
-	frozen, err := h.checkPublicationContext(ctx, it)
+	scope, err := h.checkPublicationContext(ctx, it)
 	if err != nil {
 		return err
 	}
@@ -2772,6 +2784,9 @@ func (h *TicketHandler) executeDDLTicket(ctx context.Context, it *store.Issue) e
 			return err
 		}
 		if inst == nil {
+			if scope.independent {
+				return errIndependentChanged
+			}
 			jobs = append(jobs, ddlExecJob{id: id, dbName: it.DBName, failMsg: "实例不存在: " + id})
 			continue
 		}
@@ -2800,6 +2815,9 @@ func (h *TicketHandler) executeDDLTicket(ctx context.Context, it *store.Issue) e
 				return err
 			}
 			if dbEnt == nil {
+				if scope.independent {
+					return errIndependentChanged
+				}
 				msg := h.decorateTargetDeny(id, "库未登记，请先在「配置 → 已登记库」中登记 "+it.DBName)
 				jobs = append(jobs, ddlExecJob{inst: inst, id: id, domain: domain, dbName: it.DBName, host: dialHost, failMsg: msg})
 				continue
@@ -2819,10 +2837,19 @@ func (h *TicketHandler) executeDDLTicket(ctx context.Context, it *store.Issue) e
 		if shardPrefix != "" {
 			host := dialHost
 			if store.NormalizeReviewEngine(inst.DBType) != "postgres" {
+				if scope.independent {
+					return errors.New("分库执行仅支持 PostgreSQL")
+				}
 				jobs = append(jobs, ddlExecJob{inst: inst, id: id, domain: domain, dbName: it.DBName, host: host, failMsg: "分库执行仅支持 PostgreSQL"})
 				continue
 			}
 			names, listErr := h.listShardDatabases(ctx, inst, domain, shardPrefix)
+			if scope.independent && ctx.Err() != nil {
+				return errExecStopped
+			}
+			if scope.independent && (listErr != nil || len(names) == 0) {
+				return errors.New("无法完整核对生产分库目标，请核对后重试")
+			}
 			if listErr != nil {
 				if errors.Is(ctx.Err(), context.Canceled) {
 					return errExecStopped
@@ -2834,12 +2861,8 @@ func (h *TicketHandler) executeDDLTicket(ctx context.Context, it *store.Issue) e
 				jobs = append(jobs, ddlExecJob{inst: inst, id: id, domain: domain, dbName: "(获取库列表)", host: host, failMsg: fmt.Sprintf("未匹配到分库前缀 %q 且后缀为数字的库", shardPrefix)})
 				continue
 			}
-			if frozen != nil {
-				for _, name := range names {
-					if !frozen[id+"\x00"+name] {
-						return errors.New("分库目标已变化，请重新关联测试工单")
-					}
-				}
+			if err := scope.checkShards(id, names); err != nil {
+				return err
 			}
 			dbNames = names
 			plannedDBs += len(dbNames)

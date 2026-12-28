@@ -66,6 +66,7 @@ type Tenant struct {
 	ApproverTemplateID     string            `json:"approver_template_id,omitempty"`
 	ApproverTemplateByType map[string]string `json:"approver_template_by_type,omitempty"`
 	DDLRequireService      int               `json:"ddl_require_service"`
+	DDLRequireTestTicket   *int              `json:"ddl_require_test_ticket,omitempty"`
 	AdminNames             []string          `json:"admin_names,omitempty"`    // 仅列表返回，不入库
 	AdminUserIDs           []string          `json:"admin_user_ids,omitempty"` // 仅列表返回，不入库
 	CreatedAt              string            `json:"created_at"`
@@ -116,6 +117,10 @@ func normalizeTenantStatus(s string) string {
 }
 
 func (d *DB) CreateTenant(t *Tenant) error {
+	return d.CreateTenantContext(context.Background(), t, "")
+}
+
+func (d *DB) CreateTenantContext(ctx context.Context, t *Tenant, actor string) error {
 	if t == nil {
 		return errors.New("tenant 必填")
 	}
@@ -138,13 +143,30 @@ func (d *DB) CreateTenant(t *Tenant) error {
 	if t.DDLRequireService != 0 {
 		t.DDLRequireService = 1
 	}
-	_, err = d.Exec(`INSERT INTO tbl_tenants(id, code, name, status, plan, description, ddl_require_service, created_at, updated_at)
-		VALUES(?,?,?,?,?,?,?,?,?)`,
-		t.ID, t.Code, t.Name, t.Status, t.Plan, t.Description, t.DDLRequireService, t.CreatedAt, t.UpdatedAt)
-	return err
+	if t.DDLRequireTestTicket == nil {
+		required := 1
+		t.DDLRequireTestTicket = &required
+	}
+	if err := validateTestTicketFlag(*t.DDLRequireTestTicket); err != nil {
+		return err
+	}
+	return d.withTx(func(tx *sql.Tx) error {
+		_, err := tx.ExecContext(ctx, `INSERT INTO tbl_tenants(id, code, name, status, plan, description, ddl_require_service, ddl_require_test_ticket, created_at, updated_at)
+			VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)`,
+			t.ID, t.Code, t.Name, t.Status, t.Plan, t.Description, t.DDLRequireService, *t.DDLRequireTestTicket, t.CreatedAt, t.UpdatedAt)
+		if err != nil || actor == "" {
+			return err
+		}
+		return auditTestTicketFlag(ctx, tx, t, actor, "新建")
+	})
 }
 
 func (d *DB) UpdateTenant(t *Tenant) error {
+	return d.UpdateTenantContext(context.Background(), t, "", true)
+}
+
+// 未随编辑请求传入的开关在行锁内读取，避免并发修改另一项时覆盖已保存的值。
+func (d *DB) UpdateTenantContext(ctx context.Context, t *Tenant, actor string, updateService bool) error {
 	if t == nil || strings.TrimSpace(t.ID) == "" {
 		return errors.New("tenant id 必填")
 	}
@@ -162,9 +184,48 @@ func (d *DB) UpdateTenant(t *Tenant) error {
 		t.DDLRequireService = 1
 	}
 	t.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
-	_, err = d.Exec(`UPDATE tbl_tenants SET name=?, status=?, plan=?, description=?, ddl_require_service=?, updated_at=? WHERE id=?`,
-		t.Name, t.Status, t.Plan, t.Description, t.DDLRequireService, t.UpdatedAt, t.ID)
+	return d.withTx(func(tx *sql.Tx) error {
+		var service, before int
+		if err := tx.QueryRowContext(ctx, `SELECT ddl_require_service, ddl_require_test_ticket FROM tbl_tenants WHERE id=$1 FOR UPDATE`, t.ID).Scan(&service, &before); err != nil {
+			return err
+		}
+		if !updateService {
+			t.DDLRequireService = service
+		}
+		if t.DDLRequireTestTicket == nil {
+			t.DDLRequireTestTicket = &before
+		}
+		if err := validateTestTicketFlag(*t.DDLRequireTestTicket); err != nil {
+			return err
+		}
+		_, err := tx.ExecContext(ctx, `UPDATE tbl_tenants SET name=$1, status=$2, plan=$3, description=$4, ddl_require_service=$5, ddl_require_test_ticket=$6, updated_at=$7 WHERE id=$8`,
+			t.Name, t.Status, t.Plan, t.Description, t.DDLRequireService, *t.DDLRequireTestTicket, t.UpdatedAt, t.ID)
+		if err != nil || before == *t.DDLRequireTestTicket {
+			return err
+		}
+		return auditTestTicketFlag(ctx, tx, t, actor, fmt.Sprint(before))
+	})
+}
+
+func validateTestTicketFlag(value int) error {
+	if value != 0 && value != 1 {
+		return errors.New("生产 DDL 须关联测试工单只能设置为 0 或 1")
+	}
+	return nil
+}
+
+func auditTestTicketFlag(ctx context.Context, tx *sql.Tx, t *Tenant, actor, before string) error {
+	_, err := tx.ExecContext(ctx, `INSERT INTO tbl_tenant_audit_logs(id, tenant_id, actor_user_id, action, detail, created_at) VALUES($1,$2,$3,$4,$5,$6)`,
+		uuid.NewString(), t.ID, actor, "tenant.ddl_require_test_ticket", fmt.Sprintf("%s → %d", before, *t.DDLRequireTestTicket), t.UpdatedAt)
 	return err
+}
+
+func (d *DB) DDLTestTicketRequired(ctx context.Context, tenantID string) (bool, error) {
+	var value int
+	if err := d.QueryRowContext(ctx, "SELECT ddl_require_test_ticket FROM tbl_tenants WHERE id=?", tenantID).Scan(&value); err != nil {
+		return true, err
+	}
+	return value != 0, validateTestTicketFlag(value)
 }
 
 // TenantUsage 删除前占用统计：成员数 + 绑定业务资源（按表）。
@@ -316,11 +377,11 @@ func (d *DB) GetTenant(id string) (*Tenant, error) {
 	if id == "" {
 		return nil, nil
 	}
-	row := d.QueryRow(`SELECT id, code, name, status, plan, description, created_at, updated_at, COALESCE(approver_template_id,''), COALESCE(approver_template_by_type,''), COALESCE(ddl_require_service,0) FROM tbl_tenants WHERE id=?`, id)
+	row := d.QueryRow(`SELECT id, code, name, status, plan, description, created_at, updated_at, COALESCE(approver_template_id,''), COALESCE(approver_template_by_type,''), COALESCE(ddl_require_service,0), ddl_require_test_ticket FROM tbl_tenants WHERE id=?`, id)
 	var t Tenant
 	var plan, desc sql.NullString
 	var byType string
-	if err := row.Scan(&t.ID, &t.Code, &t.Name, &t.Status, &plan, &desc, &t.CreatedAt, &t.UpdatedAt, &t.ApproverTemplateID, &byType, &t.DDLRequireService); err != nil {
+	if err := row.Scan(&t.ID, &t.Code, &t.Name, &t.Status, &plan, &desc, &t.CreatedAt, &t.UpdatedAt, &t.ApproverTemplateID, &byType, &t.DDLRequireService, &t.DDLRequireTestTicket); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, nil
 		}
@@ -337,11 +398,11 @@ func (d *DB) GetTenantByCode(code string) (*Tenant, error) {
 	if code == "" {
 		return nil, nil
 	}
-	row := d.QueryRow(`SELECT id, code, name, status, plan, description, created_at, updated_at, COALESCE(approver_template_id,''), COALESCE(approver_template_by_type,''), COALESCE(ddl_require_service,0) FROM tbl_tenants WHERE code=?`, code)
+	row := d.QueryRow(`SELECT id, code, name, status, plan, description, created_at, updated_at, COALESCE(approver_template_id,''), COALESCE(approver_template_by_type,''), COALESCE(ddl_require_service,0), ddl_require_test_ticket FROM tbl_tenants WHERE code=?`, code)
 	var t Tenant
 	var plan, desc sql.NullString
 	var byType string
-	if err := row.Scan(&t.ID, &t.Code, &t.Name, &t.Status, &plan, &desc, &t.CreatedAt, &t.UpdatedAt, &t.ApproverTemplateID, &byType, &t.DDLRequireService); err != nil {
+	if err := row.Scan(&t.ID, &t.Code, &t.Name, &t.Status, &plan, &desc, &t.CreatedAt, &t.UpdatedAt, &t.ApproverTemplateID, &byType, &t.DDLRequireService, &t.DDLRequireTestTicket); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, nil
 		}
@@ -358,7 +419,7 @@ func (d *DB) ListTenants() ([]Tenant, error) {
 }
 
 func (d *DB) ListTenantsContext(ctx context.Context) ([]Tenant, error) {
-	rows, err := d.QueryContext(ctx, `SELECT id, code, name, status, plan, description, created_at, updated_at, COALESCE(approver_template_id,''), COALESCE(approver_template_by_type,''), COALESCE(ddl_require_service,0) FROM tbl_tenants ORDER BY code`)
+	rows, err := d.QueryContext(ctx, `SELECT id, code, name, status, plan, description, created_at, updated_at, COALESCE(approver_template_id,''), COALESCE(approver_template_by_type,''), COALESCE(ddl_require_service,0), ddl_require_test_ticket FROM tbl_tenants ORDER BY code`)
 	if err != nil {
 		return nil, err
 	}
@@ -368,7 +429,7 @@ func (d *DB) ListTenantsContext(ctx context.Context) ([]Tenant, error) {
 		var t Tenant
 		var plan, desc sql.NullString
 		var byType string
-		if err := rows.Scan(&t.ID, &t.Code, &t.Name, &t.Status, &plan, &desc, &t.CreatedAt, &t.UpdatedAt, &t.ApproverTemplateID, &byType, &t.DDLRequireService); err != nil {
+		if err := rows.Scan(&t.ID, &t.Code, &t.Name, &t.Status, &plan, &desc, &t.CreatedAt, &t.UpdatedAt, &t.ApproverTemplateID, &byType, &t.DDLRequireService, &t.DDLRequireTestTicket); err != nil {
 			return nil, err
 		}
 		t.Plan = plan.String
@@ -784,7 +845,7 @@ func (d *DB) ListActiveTenantMemberships() ([]UserTenantMembership, error) {
 
 func (d *DB) ListUserTenants(userID string) ([]Tenant, error) {
 	userID = strings.TrimSpace(userID)
-	rows, err := d.Query(`SELECT t.id, t.code, t.name, t.status, t.plan, t.description, t.created_at, t.updated_at
+	rows, err := d.Query(`SELECT t.id, t.code, t.name, t.status, t.plan, t.description, t.created_at, t.updated_at, t.ddl_require_test_ticket
 		FROM tbl_tenants t
 		INNER JOIN tbl_tenant_members m ON m.tenant_id = t.id
 		WHERE m.user_id=? AND m.status=? AND t.status=?
@@ -797,7 +858,7 @@ func (d *DB) ListUserTenants(userID string) ([]Tenant, error) {
 	for rows.Next() {
 		var t Tenant
 		var plan, desc sql.NullString
-		if err := rows.Scan(&t.ID, &t.Code, &t.Name, &t.Status, &plan, &desc, &t.CreatedAt, &t.UpdatedAt); err != nil {
+		if err := rows.Scan(&t.ID, &t.Code, &t.Name, &t.Status, &plan, &desc, &t.CreatedAt, &t.UpdatedAt, &t.DDLRequireTestTicket); err != nil {
 			return nil, err
 		}
 		t.Plan = plan.String

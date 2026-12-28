@@ -20,17 +20,18 @@ type ddlServiceOption struct {
 
 type ddlServiceView struct {
 	// Only tenant-authorized, active names may be shown in mismatch diagnostics.
-	activeNames     map[string]string
-	Suggested       []string           `json:"suggested,omitempty"`
-	Required        bool               `json:"required"`
-	Split           bool               `json:"split"`
-	Locked          bool               `json:"locked"`
-	Message         string             `json:"message,omitempty"`
-	OwnerTenantID   string             `json:"owner_tenant_id,omitempty"`
-	OwnerTenantName string             `json:"owner_tenant_name,omitempty"`
-	ServiceID       string             `json:"service_id,omitempty"`
-	ServiceName     string             `json:"service_name,omitempty"`
-	Services        []ddlServiceOption `json:"services"`
+	activeNames       map[string]string
+	Suggested         []string           `json:"suggested,omitempty"`
+	Required          bool               `json:"required"`
+	RequireTestTicket bool               `json:"require_test_ticket"`
+	Split             bool               `json:"split"`
+	Locked            bool               `json:"locked"`
+	Message           string             `json:"message,omitempty"`
+	OwnerTenantID     string             `json:"owner_tenant_id,omitempty"`
+	OwnerTenantName   string             `json:"owner_tenant_name,omitempty"`
+	ServiceID         string             `json:"service_id,omitempty"`
+	ServiceName       string             `json:"service_name,omitempty"`
+	Services          []ddlServiceOption `json:"services"`
 }
 
 func (h *TicketHandler) DDLServiceRequirement(c *gin.Context) {
@@ -46,6 +47,11 @@ func (h *TicketHandler) DDLServiceRequirement(c *gin.Context) {
 	}
 	if c.Query("recommend") == "1" || c.Query("ticket_no") != "" {
 		c.JSON(http.StatusOK, gin.H{"data": h.lookupDDLService(c, req, view)})
+		return
+	}
+	view.RequireTestTicket, err = h.Store.DDLTestTicketRequired(c.Request.Context(), middleware.TenantID(c))
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"message": "无法读取租户的测试工单关联要求，请重试"})
 		return
 	}
 	c.JSON(http.StatusOK, gin.H{"data": view})
@@ -78,7 +84,7 @@ func (h *TicketHandler) lookupDDLService(c *gin.Context, req ticketSubmitReq, vi
 		return ddlServiceLookup{}
 	}
 	preview := gin.H{}
-	items, err := h.reviewPublication(c, it, nil, "", preview, &view, nil, referenceRequest{})
+	items, err := h.reviewPublication(c, it, nil, "", preview, &view, nil, referenceRequest{}, nil)
 	if err != nil {
 		return ddlServiceLookup{Message: "无法核对测试工单，请确认生产库和租户权限后重试"}
 	}

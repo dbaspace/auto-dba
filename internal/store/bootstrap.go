@@ -161,6 +161,9 @@ func (d *DB) migrateFast() error {
 			if err := d.ensureDatabaseQueryTimeoutColumn(); err != nil {
 				return err
 			}
+			if err := d.ensureDDLTestTicketColumn(); err != nil {
+				return err
+			}
 			if err := d.ensureApproverTemplateSchema(); err != nil {
 				return err
 			}

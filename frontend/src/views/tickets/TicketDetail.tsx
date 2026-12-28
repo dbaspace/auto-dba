@@ -1803,7 +1803,7 @@ export default function TicketDetail() {
           <Button type="link" onClick={() => navigate('/ops/ddl-release?ticket=' + encodeURIComponent(item.ticket_no))}>查看关联版本</Button>
         )}
       </div>
-      {item?.ddl_match?.analysis && <PublicationReport a={item.ddl_match.analysis}/>}
+      {item?.ddl_match?.analysis && <PublicationReport key={JSON.stringify([params.id, getAuthEpoch()])} collapsible a={item.ddl_match.analysis} />}
       {item?.ddl_match && <TicketPublicationScope
         key={JSON.stringify([params.id, getAuthEpoch(), detailTabActive])} match={item.ddl_match} />}
       {!item && loading ? (

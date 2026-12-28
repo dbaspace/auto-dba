@@ -114,9 +114,36 @@ func units(parts []Part, s Shards, a *Analysis) []unit {
 	indexes := map[string]int{}
 	all := map[string]bool{}
 	nums := map[int]bool{}
+	// Keep the unconsumed physical ordinals visible, but don't award a
+	// partial sample when any member of that logical group was used.
+	var group *groupMapping
+	var unavailable map[string]bool
+	if s.Rule() == GroupRule {
+		group = s.mapping.groups
+		unavailable = map[string]bool{}
+		for _, p := range parts {
+			if step, ok := group.steps[p.Ord]; ok && p.Used {
+				unavailable[step.key] = true
+			}
+		}
+	}
 	for _, p := range parts {
 		if p.Used {
 			continue
+		}
+		if group != nil {
+			if v, ok := group.steps[p.Ord]; ok {
+				if unavailable[v.key] {
+					v.key = "\x00used\x00" + v.key
+				}
+				if j, found := indexes[v.key]; found {
+					out[j].parts = append(out[j].parts, p)
+				} else {
+					indexes[v.key] = len(out)
+					out = append(out, unit{key: v.key, table: v.target.String(), parts: []Part{p}})
+				}
+				continue
+			}
 		}
 		t := strings.Split(p.Key, "\x00")
 		i := locate(t)
@@ -126,7 +153,7 @@ func units(parts []Part, s Shards, a *Analysis) []unit {
 				physical = t[i-2] + "."
 				t[i-2] = s.DBPrefix + "{db}"
 			}
-			if n := number(t[i], s.TablePrefix); s.Table && n != "" {
+			if n := number(t[i], s.TablePrefix); s.Table && group == nil && n != "" {
 				physical += t[i]
 				t[i] = s.TablePrefix + "{table}"
 				if s.ToBase() {
@@ -206,6 +233,7 @@ func Analyze(src []Source, config map[string]Shards, prod []Part, s Shards) (Ana
 	changes := map[string][]string{}
 	unrelated := false
 	mapped := false
+	var problem string
 	for _, x := range src {
 		cfg := sourceConfig(x.Parts, config[x.ID], s)
 		if cfg.Table && !config[x.ID].Table {
@@ -214,6 +242,12 @@ func Analyze(src []Source, config map[string]Shards, prod []Part, s Shards) (Ana
 		if cfg.Mapped() {
 			mapped = true
 			a.Warnings = append(a.Warnings, cfg.TableHint(true))
+			if cfg.Rule() == GroupRule {
+				if problem == "" {
+					problem = cfg.GroupProblem(x.Parts)
+				}
+				a.Warnings = append(a.Warnings, cfg.mapping.groups.details...)
+			}
 		}
 		group := units(x.Parts, cfg, nil)
 		a.Tests += len(group)
@@ -234,6 +268,13 @@ func Analyze(src []Source, config map[string]Shards, prod []Part, s Shards) (Ana
 				if part.SummaryOnly {
 					text = fmt.Sprintf("第 %d 条测试 SQL（仅显示摘要）", part.Ord)
 				}
+				if cfg.Rule() == GroupRule && !part.SummaryOnly {
+					ords := make([]string, len(u.parts))
+					for i, p := range u.parts {
+						ords[i] = strconv.Itoa(p.Ord)
+					}
+					text = "测试第 " + strings.Join(ords, "、") + " 条 · " + text
+				}
 				a.Remaining = append(a.Remaining, x.ID+" · "+text)
 				continue
 			}
@@ -244,6 +285,13 @@ func Analyze(src []Source, config map[string]Shards, prod []Part, s Shards) (Ana
 			if cfg.Mapped() {
 				first := dest[j].parts[0]
 				action := "加列"
+				if cfg.Rule() == GroupRule {
+					step := readStep(first)
+					action = step.action()
+					if step.index > 0 {
+						action = "建索引"
+					}
+				}
 				if strings.HasPrefix(first.Key, "COMMENT\x00") {
 					action = "列注释"
 				}
@@ -276,6 +324,9 @@ func Analyze(src []Source, config map[string]Shards, prod []Part, s Shards) (Ana
 				a.Warnings = append(a.Warnings, fmt.Sprintf("第 %d 条含高风险差异，请重点审核", p.Ord))
 			}
 		}
+	}
+	if problem != "" {
+		return a, errors.New(problem)
 	}
 	if a.Tests == 0 || a.Matched*2 < a.Tests {
 		return a, errors.New("工单关联性低，关联度不足 50%，请核对所选测试工单")

@@ -92,7 +92,9 @@ type createTenantReq struct {
 
 func (h *TenantHandler) Create(c *gin.Context) {
 	var req createTenantReq
-	if err := c.ShouldBindJSON(&req); err != nil {
+	required := 1
+	req.DDLRequireTestTicket = &required
+	if err := c.ShouldBindJSON(&req); err != nil || req.DDLRequireTestTicket == nil {
 		c.JSON(http.StatusBadRequest, gin.H{"message": "参数无效"})
 		return
 	}
@@ -108,7 +110,7 @@ func (h *TenantHandler) Create(c *gin.Context) {
 			return
 		}
 	}
-	if err := h.Store.CreateTenant(&req.Tenant); err != nil {
+	if err := h.Store.CreateTenantContext(c.Request.Context(), &req.Tenant, middleware.UserID(c)); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"message": err.Error()})
 		return
 	}
@@ -162,8 +164,10 @@ func (h *TenantHandler) Update(c *gin.Context) {
 	}
 	var present map[string]json.RawMessage
 	_ = json.Unmarshal(body, &present)
-	if _, ok := present["ddl_require_service"]; !ok {
-		req.DDLRequireService = exist.DDLRequireService
+	_, updateService := present["ddl_require_service"]
+	if _, ok := present["ddl_require_test_ticket"]; ok && req.DDLRequireTestTicket == nil {
+		c.JSON(http.StatusBadRequest, gin.H{"message": "生产 DDL 须关联测试工单不能为空"})
+		return
 	}
 	if req.AdminUserIDs != nil {
 		for _, id := range *req.AdminUserIDs {
@@ -184,7 +188,7 @@ func (h *TenantHandler) Update(c *gin.Context) {
 	}
 	req.ID = exist.ID
 	req.Code = exist.Code
-	if err := h.Store.UpdateTenant(&req.Tenant); err != nil {
+	if err := h.Store.UpdateTenantContext(c.Request.Context(), &req.Tenant, middleware.UserID(c), updateService); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"message": err.Error()})
 		return
 	}

@@ -303,7 +303,7 @@ func (s mixedSource) verify(e store.DDLEvent, method string, it *store.Issue, ta
 	}
 	// The frozen tag alone cannot authorize execution. validMixedAnalysis also
 	// reconstructs the full mapping and checks every pair of ordinals.
-	s.equivalentBase = p.TableRule == ddlmatch.BaseRule
+	s.equivalentBase = p.TableRule == ddlmatch.BaseRule || p.TableRule == ddlmatch.GroupRule
 	proof, err := s.proof(targets, it.NeedRollback, it.BizServiceID, history, lookup)
 	return err == nil && proof == p.MixedBasis
 }

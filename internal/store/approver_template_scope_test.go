@@ -118,7 +118,7 @@ func TestOfflineApproverResolution(t *testing.T) {
 				values[0], values[1], values[4], values[26] = "inst", tc.instTenant, 3306, byType(tc.instance)
 				return &ticketRows{27, [][]driver.Value{values}}, nil
 			case strings.Contains(q, "FROM tbl_tenants"):
-				return &ticketRows{11, [][]driver.Value{{"A", "", "", "", "", "", "", "", "", byType(tc.tenant), 0}}}, nil
+				return &ticketRows{12, [][]driver.Value{{"A", "", "", "", "", "", "", "", "", byType(tc.tenant), 0, 1}}}, nil
 			case strings.Contains(q, "FROM tbl_approver_templates"):
 				id := a[0].Value.(string)
 				switch id {
@@ -151,7 +151,7 @@ func TestOfflineApproverGlobalTypes(t *testing.T) {
 	for _, kind := range ApproverTemplateIssueTypes() {
 		db := mockTicketStore(t, false, func(q string, _ []driver.NamedValue) (driver.Rows, error) {
 			if strings.Contains(q, "FROM tbl_tenants") {
-				return &ticketRows{11, [][]driver.Value{{"B", "", "", "", "", "", "", "", "legacy", `{"cloud_apply":"g"}`, 0}}}, nil
+				return &ticketRows{12, [][]driver.Value{{"B", "", "", "", "", "", "", "", "legacy", `{"cloud_apply":"g"}`, 0, 1}}}, nil
 			}
 			return approverRow("g", "global", "", kind), nil
 		})
@@ -446,7 +446,7 @@ func TestOfflineApproverClientAccessTenantBinding(t *testing.T) {
 		db := mockTicketStore(t, false, func(q string, args []driver.NamedValue) (driver.Rows, error) {
 			if strings.Contains(q, "FROM tbl_tenants") {
 				byType := EncodeApproverTemplateByType(map[string]string{IssueTypeClientAccessApply: tc.id, IssueTypeCloudApply: "cloud"})
-				return &ticketRows{11, [][]driver.Value{{"A", "", "", "", "", "", "", "", "legacy", byType, 0}}}, nil
+				return &ticketRows{12, [][]driver.Value{{"A", "", "", "", "", "", "", "", "legacy", byType, 0, 1}}}, nil
 			}
 			if args[0].Value != "client" || tc.id == "" {
 				t.Fatalf("读取了其他模版 %s %v", q, args)

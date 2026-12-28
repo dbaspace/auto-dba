@@ -32,6 +32,35 @@ func ValidIssueType(t string) bool {
 	}
 }
 
+var ErrDDLPolicyChanged = errors.New("租户的测试工单关联要求已变更，请核对后重新提交")
+
+// Keep the tenant row stable through commit, including for independent tickets
+// that have no test statement locks. A read lock allows concurrent submissions.
+func lockDDLPolicy(ctx context.Context, tx *sql.Tx, it *Issue) error {
+	if it.DDLTestTicketRequired == nil && it.IndependentDDL == nil {
+		return nil
+	}
+	if it.IssueType != IssueTypeDDL || it.DDLTestTicketRequired == nil || it.MatchStamp == "" {
+		return ErrChangeConflict
+	}
+	var flag int
+	if err := tx.QueryRowContext(ctx, "SELECT ddl_require_test_ticket FROM tbl_tenants WHERE id=$1 FOR SHARE", it.TenantID).Scan(&flag); err != nil {
+		return err
+	}
+	if validateTestTicketFlag(flag) != nil || (flag == 1) != *it.DDLTestTicketRequired {
+		return ErrDDLPolicyChanged
+	}
+	if snapshot := it.IndependentDDL; snapshot != nil {
+		if flag != 0 || len(it.Publications) != 0 || it.MatchDecision != "" || it.ReleaseSource != "" || it.ChangeEdit != nil ||
+			snapshot.Rule != IndependentDDLRule || snapshot.Version != 1 || snapshot.Basis == "" || len(snapshot.Targets) == 0 {
+			return ErrChangeConflict
+		}
+	} else if len(it.Publications) == 0 {
+		return ErrChangeConflict
+	}
+	return nil
+}
+
 func (d *DB) CreateIssue(it *Issue) error {
 	return d.CreateIssueContext(context.Background(), it, nil)
 }
@@ -82,6 +111,9 @@ func (d *DB) CreateIssueContext(ctx context.Context, it *Issue, referenceCurrent
 				return err
 			}
 		}
+		if err := lockDDLPolicy(ctx, tx, it); err != nil {
+			return err
+		}
 		if it.MatchStamp != "" {
 			rev, err := d.boardRevision(ctx, tx, it.TenantID)
 			if err != nil {
@@ -119,6 +151,14 @@ func (d *DB) CreateIssueContext(ctx context.Context, it *Issue, referenceCurrent
 				return err
 			}
 		}
+		if it.IndependentDDL != nil {
+			if err := d.addDDLEvent(tx, DDLEvent{
+				TenantID: it.TenantID, TestID: it.ID, ProdID: it.ID, Kind: "match_decision", Actor: it.Submitter,
+				Independent: it.IndependentDDL, Reason: "提交时租户已关闭生产 DDL 关联测试工单要求",
+			}); err != nil {
+				return err
+			}
+		}
 		if it.MatchDecision != "" {
 			if err := d.addDDLEvent(tx, DDLEvent{TenantID: it.TenantID, TestID: it.ID, ProdID: it.ID, Kind: "match_decision", Actor: it.Submitter, Reason: it.MatchDecision, Basis: ChangeFingerprint(it.SQLContent, it.InstanceID, it.DBName, it.NeedRollback, it.BizServiceID, 1)}); err != nil {
 				return err
@@ -128,6 +168,9 @@ func (d *DB) CreateIssueContext(ctx context.Context, it *Issue, referenceCurrent
 			if err := d.writeChange(tx, *it.ChangeEdit, it); err != nil {
 				return err
 			}
+		}
+		if it.DDLTestTicketRequired != nil && ctx.Err() != nil {
+			return ctx.Err()
 		}
 		return d.insertInitialSQLVersionTx(tx, it)
 	})

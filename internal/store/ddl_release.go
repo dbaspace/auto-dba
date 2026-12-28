@@ -54,7 +54,30 @@ type Publication struct {
 	Ordinals, Production []int
 	TestHash             string
 }
+
+// IndependentDDL is submitted without publishing any test statement. Older
+// match_decision events only describe grouping and have no execution authority.
+type IndependentDDL struct {
+	Rule    string              `json:"rule"`
+	Version int                 `json:"version"`
+	Basis   string              `json:"basis"`
+	Targets []IndependentTarget `json:"targets"`
+}
+
+type IndependentTarget struct {
+	Instance string `json:"instance"`
+	Database string `json:"database"`
+	Name     string `json:"name"`
+	Domain   string `json:"domain"`
+	Engine   string `json:"engine"`
+	EnvID    string `json:"env_id"`
+	IDC      string `json:"idc"`
+}
+
+const IndependentDDLRule = "tenant-test-ticket-disabled-v1"
+
 type DDLEvent struct {
+	Independent     *IndependentDDL   `json:"independent,omitempty"`
 	Handling        *DDLHandling      `json:"handling,omitempty"`
 	ForceStatus     *ForcedStatus     `json:"force_status,omitempty"`
 	Edit            *ServiceEdit      `json:"service_edit,omitempty"`

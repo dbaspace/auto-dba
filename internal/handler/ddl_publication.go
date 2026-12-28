@@ -207,6 +207,26 @@ func publicationDiagnostic(stage string, preview gin.H, err error) string {
 	}
 }
 
+func previewTableRule(req ticketSubmitReq) string {
+	if req.TableRule != ddlmatch.TableRule {
+		return ""
+	}
+	if req.TableGroups && req.DDLTestRef == "" {
+		return ddlmatch.GroupRule
+	}
+	return ddlmatch.TableRule
+}
+
+func publicationTableTargets(rule, engine string, prod []ddlmatch.Part, cfg ddlmatch.Shards) ddlmatch.TableTargets {
+	if rule == ddlmatch.GroupRule && (engine == "postgres" || engine == "postgresql") {
+		return ddlmatch.InspectGroupTargets(prod, cfg)
+	}
+	if rule == ddlmatch.TableRule || rule == ddlmatch.GroupRule {
+		return ddlmatch.InspectTargets(prod, cfg)
+	}
+	return ddlmatch.TableTargets{}
+}
+
 func (h *TicketHandler) PreviewPublication(c *gin.Context) {
 	requestID := uuid.NewString()
 	c.Header("X-Request-ID", requestID)
@@ -218,7 +238,7 @@ func (h *TicketHandler) PreviewPublication(c *gin.Context) {
 	}
 	it := publicationPreviewIssue(c, req)
 	preview := gin.H{}
-	items, err := h.reviewPublication(c, it, req.TestTicketIDs, "", preview, nil, nil, referenceRequest{include: req.IncludeReferences, token: req.DDLTestRef, tableRule: req.TableRule})
+	items, err := h.reviewPublication(c, it, req.TestTicketIDs, "", preview, nil, nil, referenceRequest{include: req.IncludeReferences, token: req.DDLTestRef, tableRule: previewTableRule(req)}, nil)
 	msg := ""
 	if err != nil {
 		msg = err.Error()
@@ -240,14 +260,16 @@ func (h *TicketHandler) publication(c *gin.Context, it *store.Issue, ids []strin
 	return h.analyzePublication(c, it, ids, "", nil)
 }
 func (h *TicketHandler) analyzePublication(c *gin.Context, it *store.Issue, ids []string, confirmation string, preview gin.H) ([]publicationCandidate, error) {
-	return h.reviewPublication(c, it, ids, confirmation, preview, nil, nil, referenceRequest{})
+	return h.reviewPublication(c, it, ids, confirmation, preview, nil, nil, referenceRequest{}, nil)
 }
 
 // Service discovery is read-scoped. Only the production picker and its
 // submission check may use another member's ticket as evidence.
-func (h *TicketHandler) reviewPublication(c *gin.Context, it *store.Issue, ids []string, confirmation string, preview gin.H, discovery *ddlServiceView, choice *scopeChoice, ref referenceRequest) ([]publicationCandidate, error) {
+func (h *TicketHandler) reviewPublication(c *gin.Context, it *store.Issue, ids []string, confirmation string, preview gin.H, discovery *ddlServiceView, choice *scopeChoice, ref referenceRequest, expected *bool) ([]publicationCandidate, error) {
 	it.Publications = nil
 	it.MatchStamp = ""
+	it.DDLTestTicketRequired = nil
+	it.IndependentDDL = nil
 	stage := func(value string) {
 		if preview != nil && discovery == nil {
 			c.Set("ddl_preview_stage", value)
@@ -259,6 +281,9 @@ func (h *TicketHandler) reviewPublication(c *gin.Context, it *store.Issue, ids [
 		return nil, err
 	}
 	if !prod {
+		if expected != nil {
+			return nil, errors.New("生产目标环境已变化，请重新选择数据源")
+		}
 		if len(ids) > 0 || choice != nil || ref.token != "" {
 			return nil, errors.New("非生产工单不能关联测试工单")
 		}
@@ -269,9 +294,21 @@ func (h *TicketHandler) reviewPublication(c *gin.Context, it *store.Issue, ids [
 	}
 	tid := it.TenantID
 	if tid == "" || tid != middleware.TenantID(c) || !h.changeSession(c) || middleware.UserID(c) == "" {
-		return nil, errors.New("请在目标租户选择测试工单")
+		return nil, errors.New("请在目标租户提交生产 DDL")
 	}
 	ctx := c.Request.Context()
+	independent := false
+	if preview == nil && discovery == nil {
+		required, policyErr := h.Store.DDLTestTicketRequired(ctx, tid)
+		if policyErr != nil {
+			return nil, errors.New("无法读取租户的测试工单关联要求，请稍后重试")
+		}
+		independent, err = independentSubmission(required, expected, ids, ref.token, confirmation, ref.tableRule, choice)
+		if err != nil {
+			return nil, err
+		}
+		it.DDLTestTicketRequired = &required
+	}
 	stage("lookup")
 	it.MatchStamp, err = h.Store.BoardRevision(ctx, tid)
 	if err != nil {
@@ -282,6 +319,10 @@ func (h *TicketHandler) reviewPublication(c *gin.Context, it *store.Issue, ids [
 		return nil, err
 	}
 	stage("targets")
+	if independent {
+		it.IndependentDDL, err = h.independentSnapshot(ctx, it, dbs)
+		return nil, err
+	}
 	targets, engine, err := h.publicationTargets(it, dbs)
 	if err != nil {
 		return nil, err
@@ -521,8 +562,8 @@ func (h *TicketHandler) reviewPublication(c *gin.Context, it *store.Issue, ids [
 	prodParts, parseErr := ddlmatch.ProofForEngine(engine, it.SQLContent)
 	cfg := ddlmatch.Config(it.NeedRollback)
 	var tableTargets ddlmatch.TableTargets
-	if ref.tableRule == ddlmatch.TableRule && ref.token == "" && discovery == nil && parseErr == nil {
-		tableTargets = ddlmatch.InspectTargets(prodParts, cfg)
+	if ref.token == "" && discovery == nil && parseErr == nil {
+		tableTargets = publicationTableTargets(ref.tableRule, engine, prodParts, cfg)
 	}
 	var traces map[string]string
 	if !cfg.DB && (discovery != nil || it.BizServiceID != "") {
@@ -573,11 +614,13 @@ func (h *TicketHandler) reviewPublication(c *gin.Context, it *store.Issue, ids [
 			src := mixedTest(t)
 			// Mixed database matching requires a full per-table match even if the
 			// ordinary tenant policy accepts a lower score.
-			if tableConfig.ToBase() && !tableConfig.EquivalentBase() {
+			if tableConfig.ToBase() && !tableConfig.EquivalentBase() && tableConfig.Rule() != ddlmatch.GroupRule {
 				reject(t, "分库与基础库匹配要求各测试分表和生产单表逐条一致，请核对列注释、内容和顺序", false)
 				continue
 			}
-			src.equivalentBase = tableConfig.EquivalentBase()
+			// Keep per-group diagnostics visible. bindPublication still requires
+			// complete ordered proof before accepting a strict database mapping.
+			src.equivalentBase = tableConfig.EquivalentBase() || tableConfig.Rule() == ddlmatch.GroupRule
 			src.traceAt = traces[t.ID]
 			mixed, e = src.proof(targets, it.NeedRollback, service, history[t.ID], func(id string) releaseSide { return previous[id] })
 			if e != nil {
@@ -586,7 +629,7 @@ func (h *TicketHandler) reviewPublication(c *gin.Context, it *store.Issue, ids [
 			}
 		}
 		use := uses[t.ID]
-		state, reason := use.availability(t, parts, targets, prodParts, cfg)
+		state, reason := use.availabilityFor(t, parts, targets, prodParts, cfg, tableConfig)
 		if state != "" {
 			if preview != nil && t.Submitter == user && (state == "mixed" || state == "pending") {
 				reason += use.targetHint(it, targets, state)
@@ -621,11 +664,11 @@ func (h *TicketHandler) reviewPublication(c *gin.Context, it *store.Issue, ids [
 			reject(t, errUsedStatement.Error(), true)
 			continue
 		}
-		if mixed != "" && tableConfig.EquivalentBase() && available != len(parts) {
+		if mixed != "" && tableConfig.Rule() == ddlmatch.BaseRule && tableConfig.EquivalentBase() && available != len(parts) {
 			reject(t, "测试分表已有语句被占用，无法逐表核对生产单表", false)
 			continue
 		}
-		if mixed != "" && !tableConfig.EquivalentBase() && (discovery == nil || strings.TrimSpace(it.SQLContent) != "") && (parseErr != nil || !mixedCandidate(parts, prodParts)) {
+		if mixed != "" && tableConfig.Rule() != ddlmatch.GroupRule && !tableConfig.EquivalentBase() && (discovery == nil || strings.TrimSpace(it.SQLContent) != "") && (parseErr != nil || !mixedCandidate(parts, prodParts)) {
 			reject(t, errMixedSQL.Error(), false)
 			continue
 		}
@@ -636,7 +679,8 @@ func (h *TicketHandler) reviewPublication(c *gin.Context, it *store.Issue, ids [
 			SummaryOnly: summaryOnly, Available: available, Total: len(parts), ticket: t, proof: parts,
 		}
 		item.tableConfig = tableConfig
-		item.KeepProduction = !summaryOnly && tableTargets.DifferentTables(parts)
+		item.KeepProduction = !summaryOnly && (tableTargets.DifferentTables(parts) ||
+			ref.tableRule == ddlmatch.GroupRule && parseErr != nil && strings.TrimSpace(it.SQLContent) != "")
 		if tableConfig.Mapped() {
 			item.Basis += " · " + tableConfig.TableHint(summaryOnly)
 		} else if tableProblem != "" && !summaryOnly {
@@ -711,6 +755,7 @@ func (h *TicketHandler) reviewPublication(c *gin.Context, it *store.Issue, ids [
 	}
 	var sources []ddlmatch.Source
 	var warnings []string
+	var usesGroups, groupConflict bool
 	for _, t := range items {
 		if slices.Contains(ids, t.ID) {
 			if t.ticket.Correction != nil && !h.Store.ValidServiceBasis(ctx, tid, t.ID, t.ticket.CurrentVersionNo, t.ticket.Correction) {
@@ -718,6 +763,10 @@ func (h *TicketHandler) reviewPublication(c *gin.Context, it *store.Issue, ids [
 			}
 			if parseErr == nil && t.Available < t.Total && ddlmatch.ReusesPublished(t.proof, configs[t.ID], prodParts, cfg) {
 				return items, errUsedStatement
+			}
+			if configs[t.ID].Rule() == ddlmatch.GroupRule {
+				usesGroups = true
+				groupConflict = groupConflict || configs[t.ID].GroupProblem(t.proof) != ""
 			}
 			warnings = publicationWarnings(warnings, t.No, t.ticket.EffectiveServices(), it.BizServiceID, basis[t.ticket.DatabaseID], t.DB, it.DBName)
 			sources = append(sources, ddlmatch.Source{ID: t.ID, Parts: t.proof})
@@ -731,7 +780,7 @@ func (h *TicketHandler) reviewPublication(c *gin.Context, it *store.Issue, ids [
 	}
 	analysis, err := ddlmatch.Analyze(sources, configs, prodParts, cfg)
 	analysis.Warnings = append(analysis.Warnings, warnings...)
-	if policyErr := applyPublicationMinimum(&analysis, events); policyErr != nil {
+	if policyErr := applyPublicationMinimum(&analysis, events); policyErr != nil && !groupConflict {
 		err = policyErr
 	}
 	if preview != nil {
@@ -739,6 +788,9 @@ func (h *TicketHandler) reviewPublication(c *gin.Context, it *store.Issue, ids [
 	}
 	if err != nil {
 		return items, err
+	}
+	if preview == nil && ref.tableRule == ddlmatch.GroupRule && !usesGroups {
+		return items, store.ErrChangeConflict
 	}
 	selectedTests, err := bindPublication(it, items, prodParts, analysis, keys, engine, user, confirmation, preview)
 	if err != nil {
@@ -785,6 +837,9 @@ func bindPublication(it *store.Issue, items []publicationCandidate, prodParts []
 		if len(hits[t.ID]) == 0 {
 			continue
 		}
+		if problem := t.tableConfig.GroupProblem(t.proof); problem != "" {
+			return nil, errors.New(problem)
+		}
 		if t.mixedBasis != "" && (len(analysis.Extra) != 0 || !validMappedHits(t.tableConfig, t.proof, prodParts, hits[t.ID])) {
 			return nil, errMixedSQL
 		}
@@ -815,7 +870,11 @@ func bindPublication(it *store.Issue, items []publicationCandidate, prodParts []
 			if e.Publication.TableRule != "" {
 				versions = append(versions, e.Publication.TableRule)
 				if preview != nil {
-					preview["table_rule"] = ddlmatch.TableRule
+					if e.Publication.TableRule == ddlmatch.GroupRule {
+						preview["table_rule"] = ddlmatch.GroupRule
+					} else if preview["table_rule"] == nil {
+						preview["table_rule"] = ddlmatch.TableRule
+					}
 				}
 			}
 			if e.Publication.MixedBasis != "" {
@@ -851,33 +910,39 @@ func publicationHash(it *store.Issue, v int) string {
 	return releaseHash([]string{it.DatabaseID, it.Domain, store.ChangeFingerprint(it.SQLContent, it.InstanceID, it.DBName, it.NeedRollback, it.BizServiceID, v)})
 }
 func (h *TicketHandler) checkPublication(it *store.Issue) (map[string]bool, error) {
-	return h.checkPublicationContext(context.Background(), it)
+	scope, err := h.checkPublicationContext(context.Background(), it)
+	return scope.frozen, err
 }
-func (h *TicketHandler) checkPublicationContext(ctx context.Context, it *store.Issue) (map[string]bool, error) {
+
+func (h *TicketHandler) checkPublicationContext(ctx context.Context, it *store.Issue) (ddlExecutionScope, error) {
 	prod, err := h.productionDDL(it)
 	if err != nil {
-		return nil, err
+		return ddlExecutionScope{}, err
 	}
 	events, err := h.Store.DDLEvents(it.TenantID)
 	if err != nil {
-		return nil, err
+		return ddlExecutionScope{}, err
 	}
-	var links []store.DDLEvent
-	for _, e := range events {
-		if e.Kind == store.PublicationKind && e.ProdID == it.ID {
-			links = append(links, e)
-		}
-	}
-	if !prod && len(links) == 0 {
-		return nil, nil
-	}
-	if !prod || len(links) == 0 {
-		return nil, errors.New("生产工单缺少有效测试关联或环境已变化，请重新提交")
+	links, snapshot, err := publicationEvidence(it, prod, events)
+	if err != nil || !prod {
+		return ddlExecutionScope{}, err
 	}
 	dbs, err := h.Store.ReleaseDatabasesContext(ctx, it.TenantID)
 	if err != nil {
-		return nil, err
+		return ddlExecutionScope{}, err
 	}
+	if snapshot != nil {
+		current, err := h.independentSnapshot(ctx, it, dbs)
+		if err != nil {
+			return ddlExecutionScope{}, err
+		}
+		return independentScope(snapshot, current)
+	}
+	frozen, err := h.checkLinkedPublication(ctx, it, events, links, dbs)
+	return ddlExecutionScope{frozen: frozen}, err
+}
+
+func (h *TicketHandler) checkLinkedPublication(ctx context.Context, it *store.Issue, events, links []store.DDLEvent, dbs []store.Database) (map[string]bool, error) {
 	targets, engine, err := h.publicationTargets(it, dbs)
 	if err != nil {
 		return nil, err
@@ -1022,12 +1087,21 @@ func validatePublicationAnalysis(it *store.Issue, links []store.DDLEvent, source
 	}
 	dst := ddlmatch.Config(it.NeedRollback)
 	tables := ddlmatch.InspectTargets(prodParts, dst)
+	var groups *ddlmatch.TableTargets
 	for i, source := range sources {
 		if links[i].Publication == nil || links[i].TestID != source.ID {
 			return store.ErrChangeConflict
 		}
 		if rule := links[i].Publication.TableRule; rule != "" {
-			cfg, _ := tables.Source(source.Parts, configs[source.ID])
+			targets := tables
+			if rule == ddlmatch.GroupRule {
+				if groups == nil {
+					g := publicationTableTargets(rule, engine, prodParts, dst)
+					groups = &g
+				}
+				targets = *groups
+			}
+			cfg, _ := targets.Source(source.Parts, configs[source.ID])
 			if cfg.Rule() != rule || links[i].Publication.Rule != "logical-v2" {
 				return store.ErrChangeConflict
 			}

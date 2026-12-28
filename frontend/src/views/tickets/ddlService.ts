@@ -1,12 +1,29 @@
 export type ServiceOption = { id: string; name: string }
 export type ServiceView = {
   required: boolean
+  require_test_ticket?: boolean
   suggested?: string[]
   split?: boolean
   locked?: boolean
   message?: string
   service_id?: string
   services?: ServiceOption[]
+}
+
+export function validServiceView(view?: { required?: unknown; require_test_ticket?: unknown }): boolean {
+  return typeof view?.required === 'boolean' &&
+    (view.require_test_ticket === undefined || typeof view.require_test_ticket === 'boolean')
+}
+
+// Explicit source orders still validate their original ticket when the manual field is hidden.
+export function testTicketPolicy(env: string, source: string, view?: ServiceView) {
+  const production = env === 'prod'
+  const required = view?.require_test_ticket !== false
+  return {
+    showPicker: production && required,
+    match: production && (required || !!source),
+    expected: production && view?.require_test_ticket !== undefined ? required : undefined,
+  }
 }
 
 export function splitServiceIds(raw: string): string[] {

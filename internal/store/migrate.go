@@ -1781,6 +1781,10 @@ func (d *DB) ensureFlashbackSchema() error {
 	return d.ensureDDLServiceColumns()
 }
 
+func (d *DB) ensureDDLTestTicketColumn() error {
+	return d.addColumnIfMissing("tbl_tenants", "ddl_require_test_ticket", "INTEGER NOT NULL DEFAULT 1")
+}
+
 func (d *DB) ensureDDLServiceColumns() error {
 	if err := d.addColumnIfMissing("tbl_tenants", "ddl_require_service", "INTEGER NOT NULL DEFAULT 0"); err != nil {
 		return err

@@ -41,7 +41,7 @@ func TestBizServiceGrantList(t *testing.T) {
 	db.SetMaxOpenConns(1)
 	d := &DB{db: db, driver: "postgres"}
 	for _, stmt := range []string{
-		`CREATE TEMP TABLE tbl_tenants (id text, name text, code text,status text default '',plan text,description text,created_at text default '',updated_at text default '',approver_template_id text,approver_template_by_type text,ddl_require_service int)`,
+		`CREATE TEMP TABLE tbl_tenants (id text, name text, code text,status text default '',plan text,description text,created_at text default '',updated_at text default '',approver_template_id text,approver_template_by_type text,ddl_require_service int,ddl_require_test_ticket int default 1)`,
 		`CREATE TEMP TABLE tbl_biz_services (id text, tenant_id text,name text,status text,owner text default '',code text default '',description text default '',created_at text default '',updated_at text default '')`,
 		`CREATE TEMP TABLE tbl_biz_service_runtimes (id text, service_id text, tenant_id text, env_id text, cluster_id text, namespace text, workload_kind text, workload_name text, missing int, last_synced_at text, created_at text, updated_at text)`,
 		`CREATE TEMP TABLE tbl_tenant_grants (resource_id text,resource_type text,to_tenant_id text,to_user_id text,expires_at text)`,

@@ -34,6 +34,7 @@ func (d *DB) ensureTenantTables() error {
 			name TEXT NOT NULL,
 			status TEXT NOT NULL DEFAULT 'active',
 			plan TEXT NOT NULL DEFAULT '',
+			ddl_require_test_ticket INTEGER NOT NULL DEFAULT 1,
 			description TEXT NOT NULL DEFAULT '',
 			created_at TEXT NOT NULL,
 			updated_at TEXT NOT NULL
@@ -78,7 +79,7 @@ func (d *DB) ensureTenantTables() error {
 			return err
 		}
 	}
-	return nil
+	return d.ensureDDLTestTicketColumn()
 }
 
 func (d *DB) ensureColumnIfMissing(table, col, defSQL string) error {

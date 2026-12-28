@@ -64,9 +64,24 @@ type Tenant = {
   approver_template_id?: string
   approver_template_by_type?: Record<string, string>
   ddl_require_service?: number
+  ddl_require_test_ticket?: number
 }
 
-function tenantEditFields(t: Tenant) {
+function TestTicketSwitch() {
+  return (
+    <Form.Item
+      name="ddl_require_test_ticket"
+      label="生产 DDL 须关联测试工单"
+      getValueFromEvent={(checked: boolean) => checked ? 1 : 0}
+      getValueProps={(value) => ({ checked: value !== 0 })}
+      extra="关闭后，普通生产 DDL 不显示「关联测试工单」。已提交的工单不受影响。"
+    >
+      <Switch />
+    </Form.Item>
+  )
+}
+
+export function tenantEditFields(t: Tenant) {
   return {
     name: t.name,
     status: t.status,
@@ -74,7 +89,18 @@ function tenantEditFields(t: Tenant) {
     description: t.description,
     admin_user_ids: t.admin_user_ids || [],
     ddl_require_service: t.ddl_require_service ? 1 : 0,
+    ddl_require_test_ticket: t.ddl_require_test_ticket === 0 ? 0 : 1,
   }
+}
+
+export function tenantChanges(current: Tenant, values: Record<string, any>) {
+  const original = tenantEditFields(current)
+  const changed = Object.entries(original).some(([key, value]) => JSON.stringify(values[key]) !== JSON.stringify(value))
+  const fields = { ...values }
+  for (const key of ['admin_user_ids', 'ddl_require_service', 'ddl_require_test_ticket'] as const) {
+    if (JSON.stringify(fields[key]) === JSON.stringify(original[key])) delete fields[key]
+  }
+  return { changed, fields }
 }
 
 function isSystemTenant(t: Tenant) {
@@ -242,6 +268,7 @@ function TenantPanel() {
     try {
       const { data } = await api.get('/tenants')
       setList(data.data || [])
+      return (data.data || []) as Tenant[]
     } finally {
       setLoading(false)
     }
@@ -267,11 +294,15 @@ function TenantPanel() {
 
   async function onCreate() {
     const v = await form.validateFields()
-    await api.post('/tenants', v)
-    message.success('已创建')
+    const { data } = await api.post('/tenants', v)
     setCreateOpen(false)
     form.resetFields()
-    load()
+    const saved = (await load()).find(t => t.id === data.data?.id)
+    if (v.ddl_require_test_ticket === 0 && saved?.ddl_require_test_ticket !== 0) {
+      message.warning('租户已创建，未确认关闭测试工单关联要求，请刷新核对。')
+      return
+    }
+    message.success('已创建')
   }
 
   async function openMembers(t: Tenant) {
@@ -333,12 +364,11 @@ function TenantPanel() {
     if (!current || savingEdit) return
     const request = templateRequest.current
     const epoch = getAuthEpoch()
-    const v = await editForm.validateFields()
+    const values = await editForm.validateFields()
     if (request !== templateRequest.current || epoch !== getAuthEpoch()) return
     // 只改模版时不要回写旧资料，尤其不能恢复已被撤销的管理员角色。
-    const original = tenantEditFields(current)
-    const profileChanged = Object.entries(original).some(([key, value]) => JSON.stringify(v[key]) !== JSON.stringify(value))
-    if (JSON.stringify(v.admin_user_ids || []) === JSON.stringify(original.admin_user_ids)) delete v.admin_user_ids
+    const { changed: profileChanged, fields: v } = tenantChanges(current, values)
+    const policyChanged = v.ddl_require_test_ticket !== undefined
     const previous = current.approver_template_by_type || {}
     const bindingChanged = tenantTemplateId !== (current.approver_template_id || '') ||
       [...Object.keys(previous), ...Object.keys(tenantTemplateByType)].some(key => previous[key] !== tenantTemplateByType[key])
@@ -352,14 +382,25 @@ function TenantPanel() {
           await api.put(`/tenants/${current.id}/approver-template`, binding, { silent: true })
         } catch (e: any) {
           message.error(`${profileChanged ? '租户资料已保存，' : ''}审核人模版未保存。${e.response?.data?.message || '请刷新后重试。'}`)
-          if (request === templateRequest.current && [403, 409].includes(e.response?.status)) setEditOpen(false)
+          if (request === templateRequest.current && (policyChanged || [403, 409].includes(e.response?.status))) setEditOpen(false)
           void load()
           return
         }
       }
-      message.success('已更新')
       if (request === templateRequest.current) setEditOpen(false)
-      void load()
+      const saved = (await load()).find(t => t.id === current.id)
+      if (policyChanged && saved?.ddl_require_test_ticket !== v.ddl_require_test_ticket) {
+        message.warning('测试工单关联要求与提交值不一致，请刷新核对。')
+        return
+      }
+      message.success('已更新')
+    } catch {
+      // The request interceptor shows the error. A profile save may already
+      // have committed before a later admin update or refresh failed.
+      if (policyChanged && request === templateRequest.current && epoch === getAuthEpoch()) {
+        setEditOpen(false)
+        void load()
+      }
     } finally {
       setSavingEdit(false)
     }
@@ -776,8 +817,8 @@ function TenantPanel() {
         ]}
       />
 
-      <Modal title="新建租户" open={createOpen} onOk={onCreate} onCancel={() => setCreateOpen(false)} destroyOnClose>
-        <Form form={form} layout="vertical">
+      <Modal title="新建租户" open={createOpen} onOk={onCreate} onCancel={() => { form.resetFields(); setCreateOpen(false) }} destroyOnClose>
+        <Form form={form} layout="vertical" initialValues={{ ddl_require_test_ticket: 1 }}>
           <Form.Item name="code" label="编码" rules={[{ required: true }]}>
             <Input placeholder="如 bu-a" />
           </Form.Item>
@@ -823,6 +864,7 @@ function TenantPanel() {
           >
             <Switch />
           </Form.Item>
+          <TestTicketSwitch />
           <Form.Item
             name="admin_user_id"
             label="首位租户管理员"
@@ -937,6 +979,7 @@ function TenantPanel() {
           >
             <Switch />
           </Form.Item>
+          <TestTicketSwitch />
           <Form.Item
             name="admin_user_ids"
             label="租户管理员"

@@ -52,17 +52,18 @@ export default function DdlServiceHistory({ request, view, selection, selectedTi
   }
   const hint = recommend ? result?.ticket : undefined
   const ticket = search && open ? result?.ticket : undefined
-  const replacing = selection !== ticket?.service_id && selectedTickets.some((id) => id !== ticket?.id)
+  const linkTicket = view.require_test_ticket !== false
+  const replacing = linkTicket && selection !== ticket?.service_id && selectedTickets.some((id) => id !== ticket?.id)
   return (
     <>
       {hint && <Alert type="info" message={`测试工单 ${hint.no} 的 SQL 有匹配，建议选择「${hint.service_name}」`}
         action={<Button size="small" onClick={() => apply(splitServiceIds(hint.service_id))}>使用推荐服务</Button>} />}
       <Button type="link" style={{ padding: 0 }} onClick={() => toggle(true)}>按测试工单号查找服务</Button>
       <Modal open={open} title="按测试工单号查找服务" onCancel={() => toggle(false)}
-        okText="使用该服务并关联工单" cancelText="取消" okButtonProps={{ disabled: !ticket }}
+        okText={linkTicket ? '使用该服务并关联工单' : '使用该服务'} cancelText="取消" okButtonProps={{ disabled: !ticket }}
         onOk={() => {
           if (!ticket || getAuthEpoch() !== epoch) return
-          apply(splitServiceIds(ticket.service_id), ticket.id)
+          apply(splitServiceIds(ticket.service_id), linkTicket ? ticket.id : undefined)
           toggle(false)
         }}>
         <Space direction="vertical" style={{ width: '100%' }}>
@@ -77,7 +78,7 @@ export default function DdlServiceHistory({ request, view, selection, selectedTi
               <div>已成功执行 · {ticket.at}</div>
               <div>服务 · {ticket.service_name}</div>
               {replacing && <Alert type="warning" message="将替换已选服务和测试工单，保留生产 SQL" />}
-              <div>关联后将重新校验生产 SQL，仍需满足提交条件。</div>
+              {linkTicket && <div>关联后将重新校验生产 SQL，仍需满足提交条件。</div>}
             </div>
           )}
         </Space>
