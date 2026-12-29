@@ -14,6 +14,7 @@ import (
 
 	"auto-dba/internal/config"
 	"auto-dba/internal/handler"
+	"auto-dba/internal/hostlog"
 	"auto-dba/internal/middleware"
 	"auto-dba/internal/store"
 	"auto-dba/internal/terminal"
@@ -143,12 +144,20 @@ func hostWithoutDefaultPort(hostport string) string {
 	return strings.ToLower(strings.Trim(hostport, "[]"))
 }
 
+// Use an isolated PAT gate: the normal machine gate captures response bodies.
+func registerHostLogs(e *gin.Engine, d Deps) {
+	if d.ClientAccess != nil && d.Auth != nil && d.Auth.Store != nil && d.ClientAccess.Store == d.Auth.Store {
+		e.POST(hostlog.Route, handler.NewLogHandler(d.Auth.Store).Query)
+	}
+}
+
 func Init(e *gin.Engine, d Deps) {
 	e.Use(browserCORS())
 
 	e.GET("/healthz", func(c *gin.Context) { c.JSON(http.StatusOK, gin.H{"status": "ok"}) })
 	e.GET("/readyz", func(c *gin.Context) { c.JSON(http.StatusOK, gin.H{"status": "ready"}) })
 
+	registerHostLogs(e, d)
 	api := e.Group("/api/v1")
 	if d.Ticket != nil {
 		gates := api.Group("/gates")
@@ -286,6 +295,7 @@ func Init(e *gin.Engine, d Deps) {
 		ca.GET("/me", d.ClientAccess.MyStatus)
 		if d.Ticket != nil {
 			ca.GET("/apply-options", requireURN(store.URNClientApply), d.Ticket.ClientApplyOptions)
+			ca.POST("/host-log-preview", requireURN(store.URNClientApply), d.Ticket.HostLogPreview)
 			ca.POST("/apply", requireURN(store.URNClientApply), d.Ticket.SubmitClientApply)
 		}
 		ca.GET("/pats", d.ClientAccess.ListMyPATs)

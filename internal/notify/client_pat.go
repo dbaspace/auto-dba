@@ -156,6 +156,9 @@ const clientMCPTemplate = `{
 }`
 
 func clientPATMessage(no, raw, expiresAt string) (title, body string) {
+	if strings.HasPrefix(raw, store.HostLogPrefix) {
+		return "主机日志只读授权 " + no, fmt.Sprintf("工单号　%s\n个人访问令牌\n%s\n到期时间　%s\n仅限获批主机日志查询，须另行绑定日志源。请勿转发或用于普通客户端查询。", no, raw, expiresAt)
+	}
 	title = "客户端访问已开通 " + no
 	body = fmt.Sprintf(`工单号　%s
 令牌名称　客户端访问申请-%s

@@ -74,6 +74,10 @@ func (h *ClientAccessHandler) CreateGrant(c *gin.Context) {
 		expires = time.Now().UTC().Add(time.Duration(req.Days) * 24 * time.Hour).Format(time.RFC3339)
 	}
 	tid := strings.TrimSpace(req.TenantID)
+	if store.RequestsHostLog(req.Scopes) && (tid == "" || req.Scopes != store.ClientScopeHostLog) {
+		c.JSON(400, gin.H{"message": "日志专用授权必须明确指定租户和单一范围"})
+		return
+	}
 	if tid == "" {
 		if ts, _ := h.Store.ListUserTenants(uid); len(ts) > 0 {
 			tid = ts[0].ID
@@ -158,6 +162,7 @@ func (h *ClientAccessHandler) MyStatus(c *gin.Context) {
 }
 
 type createPATReq struct {
+	GrantID    string `json:"host_log_grant_id,omitempty"`
 	Name       string `json:"name"`
 	ClientType string `json:"client_type"`
 	Scopes     string `json:"scopes"` // 可选；默认跟随授权；credential 须全局开关
@@ -222,7 +227,19 @@ func pageClientPATs(rows []store.ClientPAT, page, pageSize int) ([]store.ClientP
 
 func (h *ClientAccessHandler) CreateMyPAT(c *gin.Context) {
 	uid := middleware.UserID(c)
-	g, err := h.Store.ActiveClientAccessGrantForUser(uid)
+	var req createPATReq
+	bindErr := c.ShouldBindJSON(&req)
+	var g *store.ClientAccessGrant
+	var err error
+	if req.GrantID != "" || store.RequestsHostLog(req.Scopes) {
+		if bindErr != nil || req.GrantID == "" || req.Scopes != store.ClientScopeHostLog {
+			c.JSON(400, gin.H{"message": "日志专用令牌须指定独立范围和授权"})
+			return
+		}
+		g, err = h.Store.HostLogGrant(c.Request.Context(), req.GrantID, uid, middleware.TenantID(c))
+	} else {
+		g, err = h.Store.ActiveClientAccessGrantForUser(uid)
+	}
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"message": err.Error()})
 		return
@@ -231,10 +248,8 @@ func (h *ClientAccessHandler) CreateMyPAT(c *gin.Context) {
 		c.JSON(http.StatusForbidden, gin.H{"message": "未开通本地 AI/CLI/MCP 访问授权，请联系管理员"})
 		return
 	}
-	var req createPATReq
-	_ = c.ShouldBindJSON(&req)
 	expires := store.ClampNewPATExpiry(req.ExpiresAt, req.Days, time.Now().UTC())
-	raw, prefix, err := store.GenerateClientPATRaw()
+	raw, prefix, err := store.GenerateScopedPAT(g.Scopes)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"message": err.Error()})
 		return
@@ -247,8 +262,12 @@ func (h *ClientAccessHandler) CreateMyPAT(c *gin.Context) {
 	if s := strings.TrimSpace(req.Scopes); s != "" {
 		scopes = s
 	}
-	if g.FromClientApplication() {
+	if g.FromClientApplication() || g.Scopes == store.ClientScopeHostLog {
 		scopes = store.ClientScopeQuery
+		if g.Scopes == store.ClientScopeHostLog {
+			scopes = g.Scopes
+			c.Header("Cache-Control", "no-store")
+		}
 		if end, err := time.Parse(time.RFC3339, g.ExpiresAt); err == nil {
 			if until, _ := time.Parse(time.RFC3339, expires); until.After(end) {
 				expires = g.ExpiresAt

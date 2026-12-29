@@ -7,6 +7,7 @@ import (
 	"sync"
 	"time"
 
+	"auto-dba/internal/hostlog"
 	"github.com/gin-gonic/gin"
 )
 
@@ -97,6 +98,17 @@ func isTerminalWSPath(path string) bool {
 func accessLogger() gin.HandlerFunc {
 	th := newAccessLogThrottle()
 	return func(c *gin.Context) {
+		if route := strings.TrimSuffix(c.Request.URL.Path, "/"); route == hostlog.Route || route == hostlog.PreviewRoute {
+			// Never render raw URL, client headers, query or panic data here.
+			c.Header("Cache-Control", "no-store")
+			defer func() {
+				if recover() != nil {
+					c.AbortWithStatus(503)
+				}
+			}()
+			c.Next()
+			return
+		}
 		start := time.Now()
 		path := c.Request.URL.Path
 		raw := c.Request.URL.RawQuery

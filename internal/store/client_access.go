@@ -25,7 +25,9 @@ const (
 	ClientAccessStatusActive  = "active"
 	ClientAccessStatusRevoked = "revoked"
 
-	ClientScopeQuery = "query"
+	ClientScopeQuery   = "query"
+	ClientScopeHostLog = "host_log.read"
+	HostLogPrefix      = PATPrefix + "log_"
 	// ClientScopeCredential 见 harden.go；须 AllowCredentialScope 才写入
 
 	PATPrefix = "adba_pat_"
@@ -422,6 +424,9 @@ func (d *DB) CreateClientAccessGrant(it *ClientAccessGrant) error {
 	if it == nil || strings.TrimSpace(it.UserID) == "" {
 		return errors.New("user_id required")
 	}
+	if bindingGrant(it.ID) {
+		return errors.New("附加授权仅可通过审批建立")
+	}
 	if it.ID == "" {
 		it.ID = uuid.NewString()
 	}
@@ -430,7 +435,13 @@ func (d *DB) CreateClientAccessGrant(it *ClientAccessGrant) error {
 		it.CreatedAt = now
 	}
 	it.UpdatedAt = now
-	it.Scopes = d.NormalizeClientScopesLive(it.Scopes)
+	if RequestsHostLog(it.Scopes) {
+		if it.Scopes != ClientScopeHostLog || strings.TrimSpace(it.TenantID) == "" || it.AllowedTenants != "" || !validLogExpiry(it.ExpiresAt, time.Now()) {
+			return errors.New("日志专用授权须指定租户和有效期，不可混用其他授权")
+		}
+	} else {
+		it.Scopes = d.NormalizeClientScopesLive(it.Scopes)
+	}
 	it.Status = ClientAccessStatusActive
 	it.TenantID = strings.TrimSpace(it.TenantID)
 	it.ExpiresAt = strings.TrimSpace(it.ExpiresAt)
@@ -481,6 +492,9 @@ func (d *DB) UpdateClientAccessGrantSettings(id, raw string, concurrency, timeou
 	if cur == nil || cur.Status != ClientAccessStatusActive {
 		return errors.New("授权不存在或已吊销")
 	}
+	if cur.Scopes == ClientScopeHostLog {
+		return errors.New("日志授权变更须重新核准并单独签发")
+	}
 	normalized, err := clientaccess.NormalizeSourceCIDRs(raw)
 	if err != nil {
 		return err
@@ -525,6 +539,9 @@ func (d *DB) RevokeClientAccessGrant(id, by string) error {
 		ClientAccessStatusRevoked, now, id)
 	if err != nil {
 		return err
+	}
+	if bindingGrant(id) {
+		return nil
 	}
 	_, err = d.Exec(`UPDATE tbl_client_pats SET revoked_at=? WHERE grant_id=? AND (revoked_at IS NULL OR TRIM(revoked_at)='')`, now, id)
 	return err
@@ -607,7 +624,7 @@ func (d *DB) activeClientAccessGrantForUser(userID string, manualOnly bool) (*Cl
 		if err := rows.Scan(&it.ID, &it.UserID, &it.TenantID, &it.Scopes, &it.ExpiresAt, &it.CreatedBy, &it.Status, &it.Remark, &it.SourceCIDRs, &it.QueryConcurrency, &it.QueryTimeoutSec, &it.AllowedTenants, &it.CreatedAt, &it.UpdatedAt); err != nil {
 			return nil, err
 		}
-		if (!manualOnly || !it.FromClientApplication()) && !grantExpired(it.ExpiresAt) {
+		if !bindingGrant(it.ID) && !ScopeHas(it.Scopes, ClientScopeHostLog) && (!manualOnly || !it.FromClientApplication()) && !grantExpired(it.ExpiresAt) {
 			return &it, nil
 		}
 	}
@@ -648,6 +665,9 @@ func (d *DB) CreateClientPAT(it *ClientPAT, rawToken string) error {
 	if it == nil || strings.TrimSpace(it.UserID) == "" || strings.TrimSpace(it.GrantID) == "" {
 		return errors.New("user_id and grant_id required")
 	}
+	if bindingGrant(it.GrantID) {
+		return errors.New("日志附加授权不可签发令牌")
+	}
 	if strings.TrimSpace(rawToken) == "" {
 		return errors.New("token required")
 	}
@@ -656,7 +676,13 @@ func (d *DB) CreateClientPAT(it *ClientPAT, rawToken string) error {
 	}
 	now := time.Now().UTC().Format(time.RFC3339)
 	it.CreatedAt = now
-	it.Scopes = d.NormalizeClientScopesLive(it.Scopes)
+	if RequestsHostLog(it.Scopes) || strings.HasPrefix(rawToken, HostLogPrefix) {
+		if it.Scopes != ClientScopeHostLog || !strings.HasPrefix(rawToken, HostLogPrefix) || !validLogExpiry(it.ExpiresAt, time.Now()) {
+			return errors.New("日志令牌范围或有效期无效")
+		}
+	} else {
+		it.Scopes = d.NormalizeClientScopesLive(it.Scopes)
+	}
 	it.ClientType = strings.ToLower(strings.TrimSpace(it.ClientType))
 	if it.ClientType == "" {
 		it.ClientType = "machine"
@@ -669,6 +695,9 @@ func (d *DB) CreateClientPAT(it *ClientPAT, rawToken string) error {
 }
 
 func insertClientPAT(exec func(string, ...any) (sql.Result, error), it *ClientPAT, rawToken string) error {
+	if bindingGrant(it.GrantID) {
+		return errors.New("日志附加授权不可签发令牌")
+	}
 	it.TokenHash = HashClientPAT(rawToken)
 	if it.TokenPrefix == "" {
 		p := rawToken
@@ -734,6 +763,10 @@ func (d *DB) RevokeClientPAT(id, userID string) error {
 // LookupValidClientPAT 按明文令牌查找未吊销、未过期且授权仍有效的 PAT。
 func (d *DB) LookupValidClientPAT(raw string) (*ClientPAT, *ClientAccessGrant, *User, error) {
 	raw = strings.TrimSpace(raw)
+	// 专用令牌不能进入普通路由，尤其不能被工单兼容逻辑改写为 query。
+	if strings.HasPrefix(raw, HostLogPrefix) {
+		return nil, nil, nil, nil
+	}
 	if !strings.HasPrefix(raw, PATPrefix) {
 		return nil, nil, nil, nil
 	}
@@ -759,7 +792,7 @@ func (d *DB) LookupValidClientPAT(raw string) (*ClientPAT, *ClientAccessGrant, *
 	if err != nil {
 		return nil, nil, nil, err
 	}
-	if g == nil || g.UserID != it.UserID || g.Status != ClientAccessStatusActive || grantExpired(g.ExpiresAt) {
+	if g == nil || bindingGrant(g.ID) || ScopeHas(it.Scopes, ClientScopeHostLog) || ScopeHas(g.Scopes, ClientScopeHostLog) || g.UserID != it.UserID || g.Status != ClientAccessStatusActive || grantExpired(g.ExpiresAt) {
 		return nil, nil, nil, errors.New("access grant inactive")
 	}
 	u, err := d.GetUserByID(it.UserID)

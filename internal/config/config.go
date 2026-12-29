@@ -13,7 +13,11 @@ import (
 	"auto-dba/internal/secret"
 )
 
+type HostLogsConfig struct {
+	PolicyFile string `yaml:"policy_file"`
+}
 type Config struct {
+	HostLogs   HostLogsConfig     `yaml:"host_logs"`
 	Nacos      NacosConfig        `yaml:"nacos"`
 	App        AppConfig          `yaml:"app"`
 	HTTP       HTTPConfig         `yaml:"http"`

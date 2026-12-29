@@ -8,6 +8,8 @@ import (
 	"reflect"
 	"strings"
 	"time"
+
+	"auto-dba/internal/hostlog"
 )
 
 const (
@@ -25,12 +27,14 @@ type ClientDeliveryAttempt struct {
 }
 
 type ClientApplyResult struct {
-	GrantID   string                  `json:"grant_id"`
-	TokenID   string                  `json:"token_id"`
-	IssuedAt  string                  `json:"issued_at"`
-	ExpiresAt string                  `json:"expires_at"`
-	Delivery  string                  `json:"delivery"`
-	Attempts  []ClientDeliveryAttempt `json:"attempts,omitempty"`
+	Mode       string                  `json:"mode,omitempty"`
+	LogGrantID string                  `json:"log_grant_id,omitempty"`
+	GrantID    string                  `json:"grant_id"`
+	TokenID    string                  `json:"token_id"`
+	IssuedAt   string                  `json:"issued_at,omitempty"`
+	ExpiresAt  string                  `json:"expires_at"`
+	Delivery   string                  `json:"delivery,omitempty"`
+	Attempts   []ClientDeliveryAttempt `json:"attempts,omitempty"`
 }
 
 const ErrClientReviewChanged = ClientApplyError("工单状态或审核级别已变化，请刷新后重试")
@@ -39,23 +43,24 @@ const ErrClientReviewForbidden = ClientApplyError("当前账号已无审批权�
 
 // 与审批流同一事务写入，详情接口只返回流程上的实际操作人，不暴露内部账号 ID。
 type ClientReviewAudit struct {
-	ActorID       string `json:"actor_id"`
-	Actor         string `json:"actor"`
-	AssignedID    string `json:"assigned_id"`
-	Assigned      string `json:"assigned"`
-	Source        string `json:"source"`
-	WorkingTenant string `json:"working_tenant"`
-	IssueTenant   string `json:"issue_tenant"`
-	Impersonating bool   `json:"impersonating"`
-	Stage         int    `json:"stage"`
-	Action        string `json:"action"`
-	At            string `json:"at"`
-	Reason        string `json:"reason,omitempty"`
+	ResourceVersion string `json:"resource_version,omitempty"`
+	ActorID         string `json:"actor_id"`
+	Actor           string `json:"actor"`
+	AssignedID      string `json:"assigned_id"`
+	Assigned        string `json:"assigned"`
+	Source          string `json:"source"`
+	WorkingTenant   string `json:"working_tenant"`
+	IssueTenant     string `json:"issue_tenant"`
+	Impersonating   bool   `json:"impersonating"`
+	Stage           int    `json:"stage"`
+	Action          string `json:"action"`
+	At              string `json:"at"`
+	Reason          string `json:"reason,omitempty"`
 }
 
 // SaveClientReview 对比锁定行和原始快照，避免同一人连续两级时重复推进。
 // 仅首次终审事务提交成功才把明文交给调用者，所有回滚和重放均返回空串。
-func (d *DB) SaveClientReview(ctx context.Context, it *Issue, actor TicketReviewActor, next *ApprovalFlow, reason string) (ClientApplyResult, string, error) {
+func (d *DB) SaveClientReview(ctx context.Context, it *Issue, actor TicketReviewActor, next *ApprovalFlow, reason string, policy ...LogPolicyReader) (ClientApplyResult, string, error) {
 	var result ClientApplyResult
 	var raw string
 	a, old, err := ParseClientApplication(it)
@@ -101,6 +106,9 @@ func (d *DB) SaveClientReview(ctx context.Context, it *Issue, actor TicketReview
 			return ErrClientReviewForbidden
 		}
 		source := "designated"
+		if a.Binding != nil && actor.Impersonating {
+			return ErrClientReviewForbidden
+		}
 		if !designated {
 			role := lookupReviewRole(ctx, tx, actor)
 			if !role.CanReviewClient(actor, a.UserID, it.Submitter) {
@@ -109,7 +117,7 @@ func (d *DB) SaveClientReview(ctx context.Context, it *Issue, actor TicketReview
 			source = string(role)
 		}
 		if status == StatusExecuted {
-			if err := checkClientEligibility(ctx, tx, it, a); err != nil {
+			if err := checkClientEligibility(ctx, tx, it, a, policy); err != nil {
 				return err
 			}
 		}
@@ -118,13 +126,20 @@ func (d *DB) SaveClientReview(ctx context.Context, it *Issue, actor TicketReview
 		a.ReviewedAt[idx] = at
 		a.Reviews = append(a.Reviews, ClientReviewAudit{ActorID: actor.UserID, Actor: actor.Username, AssignedID: a.ReviewerIDs[idx], Assigned: it.AssignedTo, Source: source,
 			WorkingTenant: actor.TenantID, IssueTenant: it.TenantID, Impersonating: actor.Impersonating, Stage: idx, Action: action, At: at, Reason: reason})
+		if a.Binding != nil {
+			a.Reviews[len(a.Reviews)-1].ResourceVersion = a.Binding.ResourceVersion
+		}
 		data, err := json.Marshal(a)
 		if err != nil {
 			return err
 		}
 		exec := ""
 		if status == StatusExecuted {
-			result, raw, err = d.issueClientGrant(ctx, tx, it, a, actor.Username, now)
+			if a.Binding != nil {
+				result, err = issueLogBinding(ctx, tx, it, a, actor.Username, now)
+			} else {
+				result, raw, err = d.issueClientGrant(ctx, tx, it, a, actor.Username, now)
+			}
 			if err != nil {
 				return err
 			}
@@ -152,7 +167,13 @@ func (d *DB) SaveClientReview(ctx context.Context, it *Issue, actor TicketReview
 
 func (d *DB) issueClientGrant(ctx context.Context, tx *sql.Tx, it *Issue, a *ClientApplication, reviewer string, now time.Time) (ClientApplyResult, string, error) {
 	var zero ClientApplyResult
+	if a.Version != 1 || a.Binding != nil || a.Mode != "" {
+		return zero, "", ErrClientReviewChanged
+	}
 	defaults, custom, err := ClientApplySettings(a.CustomSources)
+	if a.Defaults.Scopes == ClientScopeHostLog {
+		defaults.Scopes = ClientScopeHostLog
+	}
 	if err != nil || custom != a.CustomSources || defaults.Sources != a.Defaults.Sources || defaults.Scopes != a.Defaults.Scopes {
 		return zero, "", ClientApplyError("授权默认设置已变更，请重新申请")
 	}
@@ -163,7 +184,7 @@ func (d *DB) issueClientGrant(ctx context.Context, tx *sql.Tx, it *Issue, a *Cli
 	if err := insertClientGrant(ctx, tx, g); err != nil {
 		return zero, "", err
 	}
-	raw, prefix, err := GenerateClientPATRaw()
+	raw, prefix, err := GenerateScopedPAT(g.Scopes)
 	if err != nil {
 		return zero, "", err
 	}
@@ -175,7 +196,7 @@ func (d *DB) issueClientGrant(ctx context.Context, tx *sql.Tx, it *Issue, a *Cli
 	return ClientApplyResult{GrantID: g.ID, TokenID: pat.ID, IssuedAt: at, ExpiresAt: expires, Delivery: ClientDeliveryPending}, raw, nil
 }
 
-// ClientApplyStatus 只查本单的授权和自动令牌，不以同用户其它授权或手工补签的令牌替代。
+// ClientApplyStatus 按本单记录的授权与令牌核对。附加授权失效不改变原令牌状态。
 func (d *DB) ClientApplyStatus(ctx context.Context, uid string, result ClientApplyResult) (string, string, error) {
 	var gs, ge, pr, pe string
 	err := d.QueryRowContext(ctx, `SELECT g.status,g.expires_at,p.revoked_at,p.expires_at FROM tbl_client_access_grants g
@@ -190,6 +211,19 @@ func (d *DB) ClientApplyStatus(ctx context.Context, uid string, result ClientApp
 	if gs != ClientAccessStatusActive && ps == "active" {
 		ps = "inactive"
 	}
+	if result.Mode == hostlog.BindMode {
+		if !bindingGrant(result.LogGrantID) {
+			return "", "", ErrLogForbidden
+		}
+		err = d.QueryRowContext(ctx, `SELECT status,expires_at FROM tbl_client_access_grants WHERE id=? AND user_id=? AND scopes=?`,
+			result.LogGrantID, uid, ClientScopeHostLog).Scan(&gs, &ge)
+		if err != nil {
+			return "", "", err
+		}
+		if gs == ClientAccessStatusActive && grantExpired(ge) {
+			gs = "expired"
+		}
+	}
 	return gs, ps, nil
 }
 
@@ -202,7 +236,7 @@ func (d *DB) FinishClientDelivery(ctx context.Context, id, state string, attempt
 		}
 		var a ClientApplication
 		var r ClientApplyResult
-		if json.Unmarshal([]byte(snapshot), &a) != nil || a.UserID == "" || json.Unmarshal([]byte(previous), &r) != nil || r.TokenID != "client-pat-"+id || r.GrantID != clientGrantPrefix+id {
+		if json.Unmarshal([]byte(snapshot), &a) != nil || a.Binding != nil || a.Mode != "" || a.UserID == "" || json.Unmarshal([]byte(previous), &r) != nil || r.Mode != "" || r.LogGrantID != "" || r.TokenID != "client-pat-"+id || r.GrantID != clientGrantPrefix+id {
 			return errors.New("自动签发记录异常")
 		}
 		if r.Delivery == ClientDeliverySent || r.Delivery == ClientDeliveryFailed {

@@ -17,6 +17,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"auto-dba/internal/hostlog"
 )
 
 // Backup Agent / 平台 Agent：部署在可直连数据库的跳板机，白名单执行备份与 Redis RDB / HA 环境检查。
@@ -47,9 +49,31 @@ type jobState struct {
 }
 
 func main() {
+	logConfig := flag.String("log-read-config", "", "独立只读日志服务配置（仅 Linux 非特权进程）")
 	flag.Parse()
+	logMode := false
+	flag.Visit(func(f *flag.Flag) {
+		if f.Name == "log-read-config" {
+			logMode = true
+		}
+	})
+	if logMode {
+		if flag.NFlag() != 1 || flag.NArg() != 0 || *logConfig == "" {
+			log.Fatal("日志只读模式禁止其他参数")
+		}
+		if err := hostlog.Serve(*logConfig); err != nil {
+			log.Fatal("日志只读服务不可用")
+		}
+		return
+	}
 	requireAuthFlags("platform-agent")
 	_ = os.MkdirAll(*workdir, 0o750)
+	mux := legacyMux()
+	log.Printf("platform-agent listen=%s workdir=%s conf-root=%s dry-run=%v", *listen, *workdir, *confRoot, *dryRun)
+	serveAgent("platform-agent", *listen, mux, 0) // 0：允许 RDB 长流
+}
+
+func legacyMux() *http.ServeMux {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/healthz", withAuth(handleHealth))
 	mux.HandleFunc("/v1/capabilities", withAuth(handleCapabilities))
@@ -91,8 +115,7 @@ func main() {
 	mux.HandleFunc("/v1/restore/logical", withAuth(handleLogicalRestore))
 	mux.HandleFunc("/v1/restore/physical", withAuth(handlePhysicalRestore))
 	mux.HandleFunc("/v1/restore/pitr", withAuth(handlePITRRestore))
-	log.Printf("platform-agent listen=%s workdir=%s conf-root=%s dry-run=%v", *listen, *workdir, *confRoot, *dryRun)
-	serveAgent("platform-agent", *listen, mux, 0) // 0：允许 RDB 长流
+	return mux
 }
 
 func requireAuthFlags(agentName string) {
@@ -120,7 +143,6 @@ func serveAgent(name, addr string, handler http.Handler, writeTimeout time.Durat
 	log.Printf("%s http.Server timeouts: readHeader=10s read=60s write=%v idle=120s", name, writeTimeout)
 	log.Fatal(srv.ListenAndServe())
 }
-
 
 const (
 	jobTTL  = 2 * time.Hour

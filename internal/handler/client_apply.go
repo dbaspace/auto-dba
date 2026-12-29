@@ -16,11 +16,13 @@ import (
 )
 
 type clientApplyRequest struct {
-	Days          int      `json:"days"`
-	Reason        string   `json:"reason"`
-	Preview       string   `json:"preview_version"`
-	Assignees     []string `json:"approval_assignees"`
-	CustomSources string   `json:"custom_source_cidrs"`
+	HostLog         bool     `json:"host_log,omitempty"`
+	ConfirmDelivery bool     `json:"confirm_personal_delivery,omitempty"`
+	Days            int      `json:"days"`
+	Reason          string   `json:"reason"`
+	Preview         string   `json:"preview_version"`
+	Assignees       []string `json:"approval_assignees"`
+	CustomSources   string   `json:"custom_source_cidrs"`
 }
 
 type clientApplyOptions struct {
@@ -65,7 +67,7 @@ func clientBrowser(c *gin.Context) bool {
 	return !middleware.IsPATAuth(c) && !middleware.IsImpersonating(c) && middleware.UserID(c) != "" && middleware.Username(c) != ""
 }
 
-func (h *TicketHandler) prepareClientApply(c *gin.Context, o *clientApplyOptions) error {
+func (h *TicketHandler) prepareClientApply(c *gin.Context, o *clientApplyOptions, logOnly bool) error {
 	uid, tid := middleware.UserID(c), middleware.TenantID(c)
 	ctx := c.Request.Context()
 	if !clientBrowser(c) {
@@ -84,7 +86,10 @@ func (h *TicketHandler) prepareClientApply(c *gin.Context, o *clientApplyOptions
 	if o.Defaults, err = store.ClientDefaults(); err != nil {
 		return err
 	}
-	o.existing, err = h.Store.ClientApplyGrants(ctx, uid)
+	if logOnly {
+		o.Defaults.Scopes = store.ClientScopeHostLog
+	}
+	o.existing, err = h.Store.ClientApplyGrantsFor(ctx, uid, logOnly)
 	if err != nil {
 		return errors.New("授权状态读取失败，请稍后重试")
 	}
@@ -92,7 +97,7 @@ func (h *TicketHandler) prepareClientApply(c *gin.Context, o *clientApplyOptions
 	if len(o.existing) == 1 {
 		o.CurrentExpiresAt = o.existing[0].ExpiresAt
 	}
-	pending, err := h.Store.PendingClientApply(ctx, uid)
+	pending, err := h.Store.PendingClientApplyFor(ctx, uid, logOnly)
 	if err != nil {
 		return errors.New("待审工单读取失败，请稍后重试")
 	}
@@ -169,7 +174,8 @@ func (o *clientApplyOptions) resolveReviewers(applicant *store.User, tpl *store.
 
 func (h *TicketHandler) ClientApplyOptions(c *gin.Context) {
 	var o clientApplyOptions
-	if err := h.prepareClientApply(c, &o); err != nil {
+	logOnly := c.Query("host_log") == "true"
+	if err := h.prepareClientApply(c, &o, logOnly); err != nil {
 		o.Blocked = err.Error()
 	}
 	// 兼容旧页面的固定人选校验。新申请页无需读取流程字段。
@@ -180,7 +186,7 @@ func (h *TicketHandler) ClientApplyOptions(c *gin.Context) {
 	// 读取失败时返回 null，避免把未知的令牌状态当成零或阻止申请。
 	if o.ExistingGrantCount == 0 {
 		o.ActivePATCount = new(int)
-	} else if n, err := h.Store.ClientApplyActivePATCount(c.Request.Context(), middleware.UserID(c)); err == nil {
+	} else if n, err := h.Store.ClientApplyCountFor(c.Request.Context(), middleware.UserID(c), logOnly); err == nil {
 		o.ActivePATCount = &n
 	}
 	c.Header("Cache-Control", "private, no-store")
@@ -227,12 +233,21 @@ func decodeClientRequest(c *gin.Context, v any) error {
 
 func (h *TicketHandler) SubmitClientApply(c *gin.Context) {
 	var req clientApplyRequest
-	if err := decodeClientRequest(c, &req); err != nil {
+	binding, err := decodeApplication(c, &req)
+	if err != nil {
 		c.JSON(400, gin.H{"message": err.Error()})
 		return
 	}
+	if binding != nil {
+		h.submitLogBinding(c, binding)
+		return
+	}
+	if req.HostLog && !req.ConfirmDelivery {
+		c.JSON(400, gin.H{"message": "日志令牌仅通过预览中已获授权的本人渠道交付，请先确认"})
+		return
+	}
 	var o clientApplyOptions
-	if err := h.prepareClientApply(c, &o); err != nil {
+	if err := h.prepareClientApply(c, &o, req.HostLog); err != nil {
 		c.JSON(409, gin.H{"message": err.Error()})
 		return
 	}
@@ -246,6 +261,7 @@ func (h *TicketHandler) SubmitClientApply(c *gin.Context) {
 		c.JSON(400, gin.H{"message": store.ClientApplyMessage(err)})
 		return
 	}
+	settings.Scopes = o.Defaults.Scopes
 	it := &store.Issue{TenantID: middleware.TenantID(c), Submitter: o.Username, AssignedTo: f.Stages[0].Assignee}
 	a := &store.ClientApplication{Version: 1, UserID: middleware.UserID(c), Days: req.Days, Reason: strings.TrimSpace(req.Reason), Defaults: settings, CustomSources: custom,
 		ReviewerIDs: ids, ReviewedAt: make([]string, len(ids)), Recipients: o.recipients, ExistingGrants: o.existing}
@@ -291,6 +307,9 @@ func clientVisibleIssue(c *gin.Context, it *store.Issue) *store.Issue {
 }
 
 func (h *TicketHandler) canReviewClient(c *gin.Context, it *store.Issue, a *store.ClientApplication) bool {
+	if a.Binding != nil && !bindingBrowser(c) {
+		return false
+	}
 	_, assigned, _ := clientActor(c, it)
 	return assigned || middleware.TicketReviewRole(c, h.Store).CanReviewClient(middleware.ReviewActor(c), a.UserID, it.Submitter)
 }
@@ -308,6 +327,17 @@ func (h *TicketHandler) clientApplyDetail(c *gin.Context, it *store.Issue) {
 		"existing_grant_count": len(a.ExistingGrants)}
 	if middleware.IsImpersonating(c) && !reviewer {
 		view["read_only"] = true
+	}
+	if a.Binding != nil {
+		c.Header("Cache-Control", "private, no-store")
+		view["mode"], view["policy_ref"], view["token_id"] = a.Mode, a.Binding.Ref, a.Binding.Token
+		if pending && bindingBrowser(c) && (owner || reviewer) {
+			if resource, ok := h.bindingReviewScope(c, it, a); ok {
+				view["resource"], view["resource_version"] = resource, a.Binding.ResourceVersion
+			} else {
+				view["resource_unavailable"] = true
+			}
+		}
 	}
 	if a.AdminSelfReview {
 		self := make([]bool, len(a.ReviewerIDs))
@@ -330,14 +360,18 @@ func (h *TicketHandler) clientApplyDetail(c *gin.Context, it *store.Issue) {
 			view["grant_status"], view["token_status"], view["result"] = gs, ps, r
 		}
 	}
+	if a.Binding != nil {
+		it.ExecuteResult = ""
+	}
 	it.Exec = view
 	c.JSON(200, gin.H{"data": it, "can_approve": pending && reviewer, "can_transfer": false, "can_stop": false})
 }
 
 func (h *TicketHandler) reviewClientApply(c *gin.Context, it *store.Issue, reject bool) {
 	var req struct {
-		Stage  *int   `json:"expected_stage"`
-		Reason string `json:"reason"`
+		Stage   *int            `json:"expected_stage"`
+		Version json.RawMessage `json:"expected_resource_version"`
+		Reason  string          `json:"reason"`
 	}
 	if decodeClientRequest(c, &req) != nil || req.Stage == nil {
 		c.JSON(400, gin.H{"message": "请刷新并确认当前审核级别"})
@@ -348,14 +382,33 @@ func (h *TicketHandler) reviewClientApply(c *gin.Context, it *store.Issue, rejec
 		c.JSON(409, gin.H{"message": store.ErrClientReviewChanged.Error()})
 		return
 	}
+	if a.Binding == nil && req.Version != nil {
+		c.JSON(400, gin.H{"message": "请刷新并确认当前审核级别"})
+		return
+	}
 	if !h.canReviewClient(c, it, a) {
 		c.JSON(403, gin.H{"message": store.ErrClientReviewForbidden.Error()})
 		return
+	}
+	if a.Binding != nil && !reject {
+		var version string
+		if json.Unmarshal(req.Version, &version) != nil || version != a.Binding.ResourceVersion {
+			c.JSON(409, gin.H{"message": "请在支持日志授权的客户端核对资源范围并确认资源版本，审批不会签发令牌"})
+			return
+		}
+		if _, ok := h.bindingReviewScope(c, it, a); !ok {
+			c.JSON(409, gin.H{"message": errBindingUnavailable.Error()})
+			return
+		}
 	}
 	actor := middleware.ReviewActor(c)
 	var reason, passed, next string
 	if reject {
 		reason = strings.TrimSpace(req.Reason)
+		if a.Binding != nil && strings.Contains(reason, store.PATPrefix) {
+			c.JSON(400, gin.H{"message": "驳回原因不得包含凭证"})
+			return
+		}
 		if reason == "" || utf8.RuneCountInString(reason) > 1000 {
 			c.JSON(400, gin.H{"message": "请填写驳回原因（最多 1000 字）"})
 			return
@@ -368,7 +421,7 @@ func (h *TicketHandler) reviewClientApply(c *gin.Context, it *store.Issue, rejec
 			c.JSON(409, gin.H{"message": err.Error()})
 			return
 		}
-		if !advanced {
+		if !advanced && a.Binding == nil {
 			u, err := h.clientApplicant(a.UserID, it.Submitter, it.TenantID)
 			if err != nil {
 				c.JSON(409, gin.H{"message": err.Error()})
@@ -384,7 +437,7 @@ func (h *TicketHandler) reviewClientApply(c *gin.Context, it *store.Issue, rejec
 			}
 		}
 	}
-	result, raw, err := h.Store.SaveClientReview(c.Request.Context(), it, actor, f, reason)
+	result, raw, err := h.Store.SaveClientReview(c.Request.Context(), it, actor, f, reason, readLogPolicy)
 	if errors.Is(err, store.ErrClientReviewForbidden) {
 		c.JSON(403, gin.H{"message": err.Error()})
 		return
@@ -396,6 +449,11 @@ func (h *TicketHandler) reviewClientApply(c *gin.Context, it *store.Issue, rejec
 	it.SQLContent = ""
 	it.ApprovalFlow, _ = store.EncodeApprovalFlow(f)
 	it.AssignedTo = f.Stages[f.Current].Assignee
+	if result.LogGrantID != "" {
+		c.Header("Cache-Control", "private, no-store")
+		c.JSON(200, gin.H{"data": result, "approval": it.ID, "message": "日志授权已批准，待管理员关联已审核的策略"})
+		return
+	}
 	if result.GrantID != "" {
 		if raw != "" {
 			go notify.DeliverClientPAT(h.Store, h.Secret, it.ID, it.TicketNo, a.UserID, it.Submitter, a.Recipients, result, raw)

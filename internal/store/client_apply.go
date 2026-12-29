@@ -90,6 +90,8 @@ func ValidClientReviewer(uid, username, reviewerID, reviewer string, allowSelf b
 }
 
 type ClientApplication struct {
+	Mode            string              `json:"mode,omitempty"`
+	Binding         *LogBindingSnapshot `json:"binding,omitempty"`
 	Version         int                 `json:"version"`
 	UserID          string              `json:"user_id"`
 	Days            int                 `json:"days"`
@@ -112,7 +114,7 @@ func ParseClientApplication(it *Issue) (*ClientApplication, *ApprovalFlow, error
 	}
 	f := ParseApprovalFlow(it.ApprovalFlow)
 	if it.IssueType != IssueTypeClientAccessApply || json.Unmarshal([]byte(it.SQLContent), &a) != nil ||
-		a.Version != 1 || a.UserID == "" || a.Days < 1 || a.Days > 90 ||
+		!a.validBinding(it) || a.UserID == "" || a.Days < 1 || a.Days > 90 ||
 		f == nil || f.Current < 0 || f.Current >= len(f.Stages) ||
 		len(f.Stages) != len(a.ReviewerIDs) || len(a.ReviewedAt) != len(f.Stages) ||
 		f.Stages[f.Current].Assignee != it.AssignedTo {
@@ -257,10 +259,12 @@ func ClientPreviewVersion(parts ...any) string {
 	return fmt.Sprintf("%x", sha256.Sum256(data))
 }
 
-func pendingClientApply(ctx context.Context, q clientQuery, uid, except string) (*Issue, error) {
+func pendingClientApply(ctx context.Context, q clientQuery, uid, except string, logOnly bool) (*Issue, error) {
 	rows, err := q.QueryContext(ctx, `SELECT ticket_no,tenant_id FROM tbl_issues
  WHERE issue_type=$1 AND status='pending' AND id<>$2
- AND CASE WHEN issue_type=$1 THEN sql_content::jsonb->>'user_id' END=$3 LIMIT 1`, IssueTypeClientAccessApply, except, uid)
+ AND CASE WHEN issue_type=$1 THEN sql_content::jsonb->>'user_id' END=$3
+ AND COALESCE(CASE WHEN issue_type=$1 THEN sql_content::jsonb->>'mode' END,'')<>'bind_host_log'
+ AND (COALESCE(CASE WHEN issue_type=$1 THEN sql_content::jsonb->'defaults'->>'scopes' END,'')='host_log.read')=$4 LIMIT 1`, IssueTypeClientAccessApply, except, uid, logOnly)
 	if err != nil {
 		return nil, err
 	}
@@ -276,7 +280,7 @@ func pendingClientApply(ctx context.Context, q clientQuery, uid, except string) 
 }
 
 func (d *DB) PendingClientApply(ctx context.Context, uid string) (*Issue, error) {
-	return pendingClientApply(ctx, d, uid, "")
+	return pendingClientApply(ctx, d, uid, "", false)
 }
 
 func lockClientAccount(ctx context.Context, tx *sql.Tx, uid, username string) error {
@@ -297,10 +301,17 @@ type ClientApplyGrantSnapshot struct {
 }
 
 func (d *DB) ClientApplyGrants(ctx context.Context, uid string) ([]ClientApplyGrantSnapshot, error) {
-	return clientApplyGrants(ctx, d, uid, false)
+	return clientApplyGrants(ctx, d, uid, false, false)
 }
 
-func clientApplyGrants(ctx context.Context, q clientQuery, uid string, lock bool) ([]ClientApplyGrantSnapshot, error) {
+func (d *DB) ClientApplyGrantsFor(ctx context.Context, uid string, logOnly bool) ([]ClientApplyGrantSnapshot, error) {
+	return clientApplyGrants(ctx, d, uid, false, logOnly)
+}
+func (d *DB) PendingClientApplyFor(ctx context.Context, uid string, logOnly bool) (*Issue, error) {
+	return pendingClientApply(ctx, d, uid, "", logOnly)
+}
+
+func clientApplyGrants(ctx context.Context, q clientQuery, uid string, lock, logOnly bool) ([]ClientApplyGrantSnapshot, error) {
 	stmt := `SELECT id,expires_at,updated_at,source_cidrs,query_concurrency,query_timeout_sec,COALESCE(allowed_tenant_ids,''),scopes,tenant_id
  FROM tbl_client_access_grants WHERE user_id=$1 AND status='active' ORDER BY created_at DESC,id`
 	if lock {
@@ -317,7 +328,7 @@ func clientApplyGrants(ctx context.Context, q clientQuery, uid string, lock bool
 		if err := rows.Scan(&g.ID, &g.ExpiresAt, &g.UpdatedAt, &g.SourceCIDRs, &g.QueryConcurrency, &g.QueryTimeoutSec, &g.AllowedTenants, &g.Scopes, &g.TenantID); err != nil {
 			return nil, err
 		}
-		if !grantExpired(g.ExpiresAt) {
+		if !bindingGrant(g.ID) && (g.Scopes == ClientScopeHostLog) == logOnly && !grantExpired(g.ExpiresAt) {
 			grants = append(grants, ClientApplyGrantSnapshot{
 				Fingerprint: ClientPreviewVersion(g.ID, g.UpdatedAt, g.SourceCIDRs, g.QueryConcurrency, g.QueryTimeoutSec, g.AllowedTenants, g.Scopes, g.TenantID),
 				ExpiresAt:   g.ExpiresAt,
@@ -330,9 +341,16 @@ func clientApplyGrants(ctx context.Context, q clientQuery, uid string, lock bool
 // ClientApplyActivePATCount 只统计本人的令牌，不沿用管理员可查看所有令牌的列表范围。
 // 与令牌校验一致，令牌和绑定授权必须同时有效。
 func (d *DB) ClientApplyActivePATCount(ctx context.Context, uid string) (int, error) {
+	return d.ClientApplyCountFor(ctx, uid, false)
+}
+func (d *DB) ClientApplyCountFor(ctx context.Context, uid string, logOnly bool) (int, error) {
+	scopeFilter := " AND g.scopes <> 'host_log.read'"
+	if logOnly {
+		scopeFilter = " AND g.scopes = 'host_log.read'"
+	}
 	rows, err := d.QueryContext(ctx, `SELECT COALESCE(p.revoked_at,''),p.expires_at,g.expires_at
  FROM tbl_client_pats p JOIN tbl_client_access_grants g ON g.id=p.grant_id AND g.user_id=p.user_id
- WHERE p.user_id=? AND g.status=?`, uid, ClientAccessStatusActive)
+ WHERE p.user_id=? AND g.status=?`+scopeFilter, uid, ClientAccessStatusActive)
 	if err != nil {
 		return 0, err
 	}
@@ -355,7 +373,7 @@ func (d *DB) ClientApplyActivePATCount(ctx context.Context, uid string) (int, er
 }
 
 // 在用户锁内复核开关、成员、角色权限和跨租户冲突，手工开通也持有同一把锁。
-func checkClientEligibility(ctx context.Context, tx *sql.Tx, it *Issue, a *ClientApplication) error {
+func checkClientEligibility(ctx context.Context, tx *sql.Tx, it *Issue, a *ClientApplication, policy []LogPolicyReader) error {
 	uid := a.UserID
 	if err := lockClientUser(ctx, tx, uid); err != nil {
 		return err
@@ -401,14 +419,17 @@ func checkClientEligibility(ctx context.Context, tx *sql.Tx, it *Issue, a *Clien
 	if !allowed {
 		return ClientApplyError("申请人已无客户端访问申请权限")
 	}
-	pending, err := pendingClientApply(ctx, tx, uid, it.ID)
+	if a.Binding != nil {
+		return checkLogApplication(ctx, tx, it, a, policy)
+	}
+	pending, err := pendingClientApply(ctx, tx, uid, it.ID, a.Defaults.Scopes == ClientScopeHostLog)
 	if err != nil {
 		return err
 	}
 	if pending != nil {
 		return ClientApplyError("已有待审申请 " + pending.TicketNo)
 	}
-	current, err := clientApplyGrants(ctx, tx, uid, true)
+	current, err := clientApplyGrants(ctx, tx, uid, true, a.Defaults.Scopes == ClientScopeHostLog)
 	if err != nil {
 		return err
 	}
@@ -425,7 +446,7 @@ func checkClientEligibility(ctx context.Context, tx *sql.Tx, it *Issue, a *Clien
 	return nil
 }
 
-func (d *DB) CreateClientApplication(ctx context.Context, it *Issue, a *ClientApplication, f *ApprovalFlow, tpl *ApproverTemplate) error {
+func (d *DB) CreateClientApplication(ctx context.Context, it *Issue, a *ClientApplication, f *ApprovalFlow, tpl *ApproverTemplate, policy ...LogPolicyReader) error {
 	if err := d.CheckTicketSubmitAllowed(it.Submitter); err != nil {
 		return err
 	}
@@ -434,6 +455,11 @@ func (d *DB) CreateClientApplication(ctx context.Context, it *Issue, a *ClientAp
 	it.ID = uuid.NewString()
 	it.TicketNo = "T" + strings.ReplaceAll(uuid.NewString(), "-", "")[:12]
 	it.IssueType, it.Status, it.Description = IssueTypeClientAccessApply, StatusPending, "客户端访问申请"
+	if a.Binding != nil {
+		it.Description = "已有令牌附加主机日志只读授权"
+	} else if a.Defaults.Scopes == ClientScopeHostLog {
+		it.Description = "客户端访问申请（仅主机日志只读）"
+	}
 	it.CreatedAt = time.Now().UTC().Format(time.RFC3339)
 	it.UpdatedAt = it.CreatedAt
 	flow, err := EncodeApprovalFlow(f)
@@ -470,7 +496,7 @@ func (d *DB) CreateClientApplication(ctx context.Context, it *Issue, a *ClientAp
 		if bound != tpl.ClientBindingID || !reflect.DeepEqual(cur, tpl) || cur.ID != f.TemplateID || len(cur.Stages) != len(f.Stages) {
 			return ClientApplyError("审核人模版已变更，请刷新后重新确认")
 		}
-		if err := checkClientEligibility(ctx, tx, it, a); err != nil {
+		if err := checkClientEligibility(ctx, tx, it, a, policy); err != nil {
 			return err
 		}
 		for i, s := range f.Stages {
