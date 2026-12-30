@@ -343,20 +343,18 @@ func (h *TicketHandler) dqlComplianceStages(custom []store.ApproverStage, extra 
 
 func compliancePresent(stages []store.ApproverStage) (dba, sec bool) {
 	for _, st := range stages {
-		lower := strings.ToLower(st.Title)
-		hasD := strings.Contains(lower, "dba")
-		hasS := strings.Contains(st.Title, "安全")
-		if hasD && hasS {
-			continue
-		}
-		if hasD {
-			dba = true
-		}
-		if hasS {
-			sec = true
-		}
+		hasDBA, hasSecurity := complianceStage(st.Title)
+		dba = dba || hasDBA
+		sec = sec || hasSecurity
 	}
 	return
+}
+
+// 模板补关和历史快照读取使用同一口径，混合标题不代表任一合规关。
+func complianceStage(title string) (dba, security bool) {
+	hasDBA := strings.Contains(strings.ToLower(title), "dba")
+	hasSecurity := strings.Contains(title, "安全")
+	return hasDBA && !hasSecurity, hasSecurity && !hasDBA
 }
 
 func canonicalName(name string, list []string) string {

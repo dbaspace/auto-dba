@@ -14,6 +14,7 @@ import CollapsibleSqlBlock from '../../components/CollapsibleSqlBlock'
 import DqlDataPreview from './DqlDataPreview'
 import DdlExecImpact from './DdlExecImpact'
 import { formatTicketTime } from './ticketTime'
+import { dqlFlowStatus, isDqlFlowOnly, parseTicketFlow, ticketSnapshotSteps } from './ticketFlow'
 import { normalizeExecHost } from './ddlExecGroups'
 import { currentExecLine, ddlProgressView, finishedInstanceIDs } from './execProgress'
 import DnsChangeDiff, { payloadRows } from '../dns/DnsChangeDiff'
@@ -27,22 +28,6 @@ import SqlVersionPanel from './SqlVersionPanel'
 import './TicketDetail.css'
 
 const SQL_TYPES = new Set(['ddl', 'dml'])
-
-function parseTicketFlow(raw: unknown): {
-  current: number
-  rejected_title?: string
-  rejected_by?: string
-  stages: { title: string; approvers: string[]; assignee: string; approved_by: string }[]
-} | null {
-  if (!raw || typeof raw !== 'string') return null
-  try {
-    const flow = JSON.parse(raw)
-    if (!flow || !Array.isArray(flow.stages) || !flow.stages.length) return null
-    return flow
-  } catch {
-    return null
-  }
-}
 
 function DqlFlowNotice({ extra }: { extra: any }) {
   if (!extra) return null
@@ -491,6 +476,9 @@ export default function TicketDetail() {
   const [transferLoading, setTransferLoading] = useState(false)
   const [transferLoadFailed, setTransferLoadFailed] = useState(false)
   const envFetchedRef = useRef<Set<string>>(new Set())
+  const detailRevision = useRef(0)
+  const reloading = useRef(false)
+  const flowOnly = isDqlFlowOnly(item)
 
   // 使用 ref 存放最新 item，供导出等异步逻辑读取，避免闭包过期
   const itemRef = useRef<any>(null)
@@ -580,6 +568,12 @@ export default function TicketDetail() {
   const applyFields = useMemo<ApplyField[]>(() => {
     const it = item
     if (!it) return []
+    if (isDqlFlowOnly(it)) {
+      return [
+        { key: 'status', label: '工单状态', value: dqlFlowStatus(it.status) },
+        { key: 'scope', label: '查看范围', value: '仅可查看本单审批流' },
+      ]
+    }
     if (it.issue_type === 'dml') {
       const domain = String(it.domain || inst?.domain_name || '').trim()
       const name = String(inst?.name || '').trim()
@@ -1025,6 +1019,21 @@ export default function TicketDetail() {
     if (ki === pi) return 'active'
     return 'wait'
   }
+  const snapshotSteps = useMemo(
+    () => item?.issue_type === 'client_access_apply' ? null : ticketSnapshotSteps(item),
+    [item],
+  )
+  const legacySteps = (dqlApprovalSteps.length ? dqlApprovalSteps : [{
+    key: 'assignee', title: '指定人员审批', user: String(item?.assigned_to || ''), approvedBy: '',
+  }]).map(step => ({
+    ...step,
+    rejectedBy: '',
+    state: isDQL ? dqlStepState(step.key) : (
+      item?.status === 'pending' ? 'active' : item?.status === 'rejected' || item?.status === 'canceled' ? 'danger' : 'done'
+    ),
+  }))
+  const approvalCards = snapshotSteps ?? legacySteps
+  const workflowSteps = flowOnly ? approvalCards : legacySteps
   const isFlashback = useMemo(() => item?.issue_type === 'flashback', [item])
   const flashbackTaskID = useMemo(() => {
     const m = String(item?.sql_content || '').match(/^flashback\s+([0-9a-fA-F-]{36})/i)
@@ -1165,7 +1174,7 @@ export default function TicketDetail() {
   }, [ddlStopChoices])
 
   const neededInstanceIds = useMemo(() => {
-    if (item?.issue_type === 'resource_apply' || item?.issue_type === 'dns_change') return [] as string[]
+    if (isDqlFlowOnly(item) || item?.issue_type === 'resource_apply' || item?.issue_type === 'dns_change') return [] as string[]
     const set = new Set<string>()
     const primary = String(item?.instance_id || '').trim()
     if (primary) set.add(primary)
@@ -1256,6 +1265,11 @@ export default function TicketDetail() {
 
   const wfExecSub = useMemo(() => {
     const s = item?.status
+    if (isDqlFlowOnly(item)) {
+      if (s === 'pending') return '未开始'
+      if (s === 'rejected' || s === 'canceled') return '不执行'
+      return dqlFlowStatus(s)
+    }
     if (s === 'executed') return isDQL ? '文件就绪' : execSkipped ? '已跳过连库' : '已执行'
     if (s === 'failed') return isDQL ? (dqlExtra?.export_error ? '导出失败' : '执行失败') : '执行失败'
     if (s === 'stopped') return '已终止'
@@ -1296,37 +1310,74 @@ export default function TicketDetail() {
     return '暂无数据，执行后获取'
   }, [item])
 
+  function clearDetailAccess() {
+    setInst(null)
+    setNotifyAudits(null)
+    setCanApproveFlag(false)
+    setCanStop(false)
+    setCanTransferFlag(false)
+    setComment('')
+    setFmtVisible(false)
+    setTransferOpen(false)
+    setTransferTo(undefined)
+    setApproverOptions([])
+    setEnvByInstanceId({})
+    setEnvByHost({})
+    setAccessDomains([])
+    envFetchedRef.current.clear()
+  }
+
+  function applyDetail(data: any, polling: boolean) {
+    const next = data.data
+    setItem(next ? { ...next, ddl_match: data.ddl_match, ddl_original_services: data.ddl_original_services } : null)
+    if (isDqlFlowOnly(next)) {
+      if (!polling || !isDqlFlowOnly(itemRef.current)) clearDetailAccess()
+      return
+    }
+    if (!polling || isDqlFlowOnly(itemRef.current)) {
+      setNotifyAudits(Array.isArray(data.notify_audits) ? data.notify_audits : [])
+    }
+    setCanApproveFlag(data.can_approve === true)
+    if (!polling || typeof data.can_stop === 'boolean') setCanStop(Boolean(data.can_stop))
+    if (!polling || typeof data.can_transfer === 'boolean') setCanTransferFlag(Boolean(data.can_transfer))
+  }
+
   async function load() {
+    const revision = ++detailRevision.current
+    const epoch = getAuthEpoch()
+    const current = () => detailRevision.current === revision && getAuthEpoch() === epoch
+    reloading.current = true
     setLoading(true)
     setLoadError('')
     try {
       const { data } = await api.get('/tickets/' + params.id, { silent: true })
-      setItem(data.data ? {...data.data, ddl_match:data.ddl_match, ddl_original_services:data.ddl_original_services} : null)
-      setNotifyAudits(Array.isArray(data.notify_audits) ? data.notify_audits : [])
-      setCanApproveFlag(data.can_approve === true)
-      setCanStop(Boolean(data.can_stop))
-      setCanTransferFlag(Boolean(data.can_transfer))
+      if (!current()) return
+      applyDetail(data, false)
+      if (isDqlFlowOnly(data.data)) return
       setInst(null)
       setEnvByInstanceId({})
       envFetchedRef.current = new Set()
       if (data.data?.instance_id) {
         try {
           const instRes = await api.get('/instances/' + data.data.instance_id, { silent: true })
-          setInst(instRes.data.data || null)
+          if (current()) setInst(instRes.data.data || null)
         } catch {
           /* keep empty */
         }
       }
     } catch (err: any) {
+      if (!current()) return
       setItem(null)
-      setCanApproveFlag(false)
-      setNotifyAudits(null)
+      clearDetailAccess()
       const status = err?.response?.status
       const msg = err?.response?.data?.message || err?.message || '加载失败'
       const unavailable = impersonating ? '工单不存在或当前租户模式下无权查看' : '工单不存在或已删除'
       setLoadError(status === 404 ? unavailable : msg)
     } finally {
-      setLoading(false)
+      if (revision === detailRevision.current) {
+        reloading.current = false
+        setLoading(false)
+      }
     }
   }
 
@@ -1505,6 +1556,7 @@ export default function TicketDetail() {
   }
 
   async function act(kind: string) {
+    if (!itemRef.current || isDqlFlowOnly(itemRef.current)) return
     setActing(true)
     try {
       const it = itemRef.current
@@ -1619,6 +1671,7 @@ export default function TicketDetail() {
     if (!detailTabActive) return
     setCanApproveFlag(false)
     void load()
+    return () => { detailRevision.current++ }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [detailTabActive, params.id])
 
@@ -1628,28 +1681,34 @@ export default function TicketDetail() {
     if (!detailLive || !detailTabActive || !params.id) return
     let timer = 0
     let stopped = false
+    let polling = false
     const stillLive = (status: unknown) =>
       status === 'pending' || status === 'approved' || status === 'running'
     const tick = async () => {
+      // 审批后的重载优先，旧轮询不得恢复完整详情或覆盖新的权限。
+      if (polling || reloading.current) return
+      polling = true
+      const revision = detailRevision.current
+      const epoch = getAuthEpoch()
+      const current = () => !stopped && revision === detailRevision.current && epoch === getAuthEpoch()
       try {
         const { data } = await api.get('/tickets/' + params.id, { silent: true })
-        if (stopped) return
+        if (!current()) return
         const next = data.data
         if (!next) return
-        setItem({...next,ddl_match:data.ddl_match, ddl_original_services:data.ddl_original_services})
-        setCanApproveFlag(data.can_approve === true)
-        if (typeof data.can_stop === 'boolean') setCanStop(data.can_stop)
-        if (typeof data.can_transfer === 'boolean') setCanTransferFlag(data.can_transfer)
+        applyDetail(data, true)
         if (!stillLive(next.status) && !waitingForDelivery(next)) {
           window.clearInterval(timer)
           timer = 0
         }
       } catch (err: any) {
-        if (!stopped && [401, 403, 404].includes(err.response?.status)) {
-          setCanApproveFlag(false)
+        if (current() && [401, 403, 404].includes(err.response?.status)) {
+          clearDetailAccess()
           setItem(null)
           setLoadError('工单不存在或已无权查看')
         }
+      } finally {
+        polling = false
       }
     }
     const start = (immediate: boolean) => {
@@ -1834,7 +1893,7 @@ export default function TicketDetail() {
                 <div className="meta-label">工作流名称：</div>
                 <div className="meta-value">{workflowName}</div>
               </div>
-              <Button type="primary" size="small" disabled={!canCancel} onClick={() => act('cancel')}>
+              <Button type="primary" size="small" disabled={flowOnly || !canCancel} onClick={() => act('cancel')}>
                 取消流程
               </Button>
             </div>
@@ -1855,47 +1914,23 @@ export default function TicketDetail() {
               </div>
             </div>
 
-            <SqlVersionPanel
-              issueId={item.id}
-              issueType={item.issue_type}
-              status={item.status}
-              submitter={item.submitter_name || ''}
-              me={String(me.username || '')}
-              sql={item.sql_content || ''}
-              onRevised={() => window.location.reload()}
-            />
+            {!flowOnly && (
+              <SqlVersionPanel
+                issueId={item.id}
+                issueType={item.issue_type}
+                status={item.status}
+                submitter={item.submitter_name || ''}
+                me={String(me.username || '')}
+                sql={item.sql_content || ''}
+                onRevised={() => window.location.reload()}
+              />
+            )}
             <div className="meta-label">执行流程</div>
-            {item.issue_type === 'dql' && item.approval_flow ? (
+            {!flowOnly && item.issue_type === 'dql' && item.approval_flow ? (
               <DqlFlowNotice extra={dqlExtra} />
             ) : null}
-            {(() => {
-              const snapshot = parseTicketFlow(item.approval_flow)
-              const steps = snapshot
-                ? snapshot.stages.map((stage, index) => ({
-                    key: 'flow-' + index,
-                    title: stage.title || '审批',
-                    user: stage.assignee || '',
-                    approvedBy: stage.approved_by || '',
-                    rejectedBy: snapshot.rejected_title === stage.title ? snapshot.rejected_by || '' : '',
-                    index,
-                  }))
-                : (dqlApprovalSteps.length > 0
-                    ? dqlApprovalSteps.map((step, index) => ({ ...step, rejectedBy: '', index }))
-                    : [{
-                    key: 'assignee',
-                    title: '指定人员审批',
-                    user: String(item.assigned_to || ''),
-                    approvedBy: '',
-                    rejectedBy: '',
-                    index: 0,
-                  }])
-              return steps.map((step) => {
-              const current = snapshot ? Number(snapshot.current || 0) : 0
-              const state = snapshot
-                ? (step.rejectedBy ? 'danger' : item.status === 'approved' || step.index < current || step.approvedBy ? 'done' : step.index === current && item.status === 'pending' ? 'active' : 'wait')
-                : isDQL ? dqlStepState(step.key) : (
-                item.status === 'pending' ? 'active' : item.status === 'rejected' || item.status === 'canceled' ? 'danger' : 'done'
-              )
+            {approvalCards.map((step) => {
+              const { state } = step
               const cardClass =
                 state === 'active' ? 'is-active' : state === 'danger' ? 'is-danger' : state === 'done' ? 'is-done' : 'is-wait'
               const isCurrent = state === 'active' && item.status === 'pending'
@@ -1914,7 +1949,7 @@ export default function TicketDetail() {
                 <div key={step.key} className={`flow-card ${cardClass}`}>
                   <div className="flow-card-head">{step.title}</div>
                   <div className="flow-card-body">
-                    {isCurrent ? (
+                    {isCurrent && !flowOnly ? (
                       <>
                         <div className="approver-line">
                           审批人员：{item.assigned_to || step.user || '-'}
@@ -1972,10 +2007,13 @@ export default function TicketDetail() {
                           ) : state === 'done' ? (
                             <span className="status-text success">已通过</span>
                           ) : (
-                            <span className="status-text muted">待审批</span>
+                            <span className="status-text muted">{flowOnly && state === 'wait' ? '未开始' : '待审批'}</span>
                           )}
                         </div>
                         {proxy ? <div className="user-sub">{proxyApprovalText(proxy)}</div> : null}
+                        {flowOnly && acted && acted !== designated.toLowerCase() && (
+                          <div className="user-sub">指定审批人：{designated}</div>
+                        )}
                         {state === 'danger' && item.reject_reason && (
                           <div className="remark-text">附言：{item.reject_reason}</div>
                         )}
@@ -1984,9 +2022,9 @@ export default function TicketDetail() {
                   </div>
                 </div>
               )
-            })})()}
+            })}
 
-            {showExecCard && (
+            {showExecCard && !flowOnly && (
               <div className={`flow-card ${execCardClass}`}>
                 <div className="flow-card-head">执行操作</div>
                 {isFlashback ? (
@@ -2268,15 +2306,8 @@ export default function TicketDetail() {
 
             <div className="wf-title">工作流</div>
             <div className="wf-graph">
-              {(dqlApprovalSteps.length > 0 ? dqlApprovalSteps : [{
-                key: 'assignee',
-                title: '指定人员审批',
-                user: '',
-                approvedBy: '',
-              }]).map((step, idx, arr) => {
-                const state = isDQL ? dqlStepState(step.key) : (
-                  item.status === 'pending' ? 'active' : item.status === 'rejected' || item.status === 'canceled' ? 'danger' : 'done'
-                )
+              {workflowSteps.map((step, idx, arr) => {
+                const { state } = step
                 const nodeClass =
                   state === 'active' ? 'is-current' : state === 'danger' ? 'is-fail' : state === 'done' ? 'is-ok' : 'is-idle'
                 const designated = String(step.user || (!isDQL ? item.assigned_to : '') || '')

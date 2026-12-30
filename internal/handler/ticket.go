@@ -1474,9 +1474,16 @@ func (h *TicketHandler) fillTicketListFields(ctx context.Context, list []store.I
 }
 
 func (h *TicketHandler) GetDetail(c *gin.Context) {
-	it, err := h.loadReviewIssue(c, c.Param("id"), clientVisibleDetail)
+	var flowOnly gin.H
+	it, err := h.loadReviewIssue(c, c.Param("id"), clientVisibleDetail, func(raw *store.Issue) {
+		flowOnly = dqlSecurityFlowDetail(c, raw)
+	})
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"message": err.Error()})
+		return
+	}
+	if flowOnly != nil {
+		c.JSON(http.StatusOK, flowOnly)
 		return
 	}
 	if it == nil {
@@ -1583,7 +1590,7 @@ func saveIssueReview(c *gin.Context, db *store.DB, before, next *store.Issue, st
 }
 
 func (h *TicketHandler) Approve(c *gin.Context) {
-	it, err := h.loadReviewIssue(c, c.Param("id"), clientVisibleIssue)
+	it, err := h.loadReviewIssue(c, c.Param("id"), clientVisibleIssue, nil)
 	if err != nil || it == nil {
 		c.JSON(http.StatusNotFound, gin.H{"message": "工单不存在"})
 		return
@@ -1742,7 +1749,7 @@ func (h *TicketHandler) Approve(c *gin.Context) {
 }
 
 func (h *TicketHandler) Reject(c *gin.Context) {
-	it, err := h.loadReviewIssue(c, c.Param("id"), clientVisibleIssue)
+	it, err := h.loadReviewIssue(c, c.Param("id"), clientVisibleIssue, nil)
 	if err != nil || it == nil {
 		c.JSON(http.StatusNotFound, gin.H{"message": "工单不存在"})
 		return
@@ -3114,7 +3121,9 @@ func (h *TicketHandler) canReviewTicket(c *gin.Context, it *store.Issue) bool {
 	return middleware.TicketReviewRole(c, h.Store) == store.ReviewBuiltinAdmin || h.actorCanApproveIssue(c, it)
 }
 
-func (h *TicketHandler) loadReviewIssue(c *gin.Context, id string, visible func(*gin.Context, *store.Issue) *store.Issue) (*store.Issue, error) {
+type clientIssueFilter func(*gin.Context, *store.Issue) *store.Issue
+
+func (h *TicketHandler) loadReviewIssue(c *gin.Context, id string, visible clientIssueFilter, onHidden func(*store.Issue)) (*store.Issue, error) {
 	role := middleware.TicketReviewRole(c, h.Store)
 	if role == store.ReviewBuiltinAdmin || middleware.ClientReviewOnly(c) {
 		it, err := h.Store.GetIssue(id)
@@ -3129,7 +3138,7 @@ func (h *TicketHandler) loadReviewIssue(c *gin.Context, id string, visible func(
 	if role.CanViewClients() {
 		visible = func(_ *gin.Context, it *store.Issue) *store.Issue { return it }
 	}
-	return h.loadIssueWithClientVisibility(c, id, visible)
+	return h.loadIssueWithClientVisibility(c, id, visible, onHidden)
 }
 
 func (h *TicketHandler) actorCanApproveIssue(c *gin.Context, it *store.Issue) bool {
@@ -3210,10 +3219,10 @@ func (h *TicketHandler) actorCanExecuteIssue(c *gin.Context, it *store.Issue) bo
 
 // loadIssueForActor 本租可见；异租额外允许：提交人/指定审批人；平台资源申请另允许平台管理员/白名单。
 func (h *TicketHandler) loadIssueForActor(c *gin.Context, id string) (*store.Issue, error) {
-	return h.loadIssueWithClientVisibility(c, id, clientVisibleIssue)
+	return h.loadIssueWithClientVisibility(c, id, clientVisibleIssue, nil)
 }
 
-func (h *TicketHandler) loadIssueWithClientVisibility(c *gin.Context, id string, visible func(*gin.Context, *store.Issue) *store.Issue) (*store.Issue, error) {
+func (h *TicketHandler) loadIssueWithClientVisibility(c *gin.Context, id string, visible clientIssueFilter, onHidden func(*store.Issue)) (*store.Issue, error) {
 	tid := effectiveListTenantID(h.Store, c)
 	it, err := h.Store.GetIssueInTenant(id, tid)
 	if err != nil {
@@ -3250,6 +3259,10 @@ func (h *TicketHandler) loadIssueWithClientVisibility(c *gin.Context, id string,
 	}
 	if store.IsCloudIssueType(raw.IssueType) && h.cloudChangeReviewer(c) {
 		return raw, nil
+	}
+	// 仅详情可从同一份快照提取只读信息。这里仍不返回可用于操作的工单。
+	if onHidden != nil {
+		onHidden(raw)
 	}
 	return nil, nil
 }
