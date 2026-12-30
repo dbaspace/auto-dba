@@ -34,6 +34,7 @@ type clientApplyOptions struct {
 	Destinations       []string                  `json:"destinations,omitempty"`
 	Preview            string                    `json:"preview_version,omitempty"`
 	Blocked            string                    `json:"blocked,omitempty"`
+	BlockedCode        string                    `json:"blocked_code,omitempty"`
 	ActivePATCount     *int                      `json:"active_pat_count"`
 	ExistingGrantCount int                       `json:"existing_grant_count,omitempty"`
 	CurrentExpiresAt   string                    `json:"current_expires_at,omitempty"`
@@ -113,14 +114,10 @@ func (h *TicketHandler) prepareClientApply(c *gin.Context, o *clientApplyOptions
 	}
 	tpl, err := h.Store.ClientApplyTemplate(ctx, tid)
 	if err != nil {
-		var validation store.ClientApplyError
-		if errors.As(err, &validation) {
-			return clientTemplateError
-		}
-		return errors.New("审核配置读取失败，请稍后重试")
+		return o.reviewError(tid, err, logOnly)
 	}
 	if err := o.resolveReviewers(u, tpl, h.Store.GetUserByUsername); err != nil {
-		return err
+		return o.reviewError(tid, err, logOnly)
 	}
 	o.Destinations, o.recipients, err = notify.ClientPATDestinations(h.Store, h.Secret, u, nil)
 	if err != nil {
@@ -144,27 +141,32 @@ func (o *clientApplyOptions) resolveReviewers(applicant *store.User, tpl *store.
 	// 同一账号可连续承担多个级别，单次预览内复用同一份账号状态。
 	users := make(map[string]*store.User)
 	stages := make([]store.ApproverStage, 0, len(tpl.Stages))
-	for _, s := range tpl.Stages {
+	for i, s := range tpl.Stages {
 		stage := store.ApproverStage{Title: s.Title}
-		for _, candidate := range store.ExpandApproverNames(s.Approvers) {
+		candidates := store.ExpandApproverNames(s.Approvers)
+		failure := reviewerFailure{templateID: tpl.ID, source: tpl.Scope, stage: i + 1, total: len(candidates)}
+		if tpl.IsGlobal() && tpl.ClientBindingID != "" {
+			failure.source = "legacy_global"
+		}
+		for _, candidate := range candidates {
 			reviewer, ok := users[candidate]
 			if !ok {
 				var err error
 				reviewer, err = lookup(candidate)
 				if err != nil {
-					return errors.New("审核配置读取失败，请稍后重试")
+					failure.readFailed = true
+					return &failure
 				}
 				users[candidate] = reviewer
 			}
-			if reviewer == nil || reviewer.IsLoginBlocked() ||
-				!store.ValidClientReviewer(applicant.ID, applicant.Username, reviewer.ID, reviewer.Username, true) {
+			if !failure.eligible(applicant, reviewer) {
 				continue
 			}
 			stage.Approvers = append(stage.Approvers, reviewer.Username)
 			ids[reviewer.Username] = reviewer.ID
 		}
 		if len(stage.Approvers) == 0 {
-			return clientTemplateError
+			return &failure
 		}
 		stages = append(stages, stage)
 	}
@@ -266,7 +268,12 @@ func (h *TicketHandler) SubmitClientApply(c *gin.Context) {
 	a := &store.ClientApplication{Version: 1, UserID: middleware.UserID(c), Days: req.Days, Reason: strings.TrimSpace(req.Reason), Defaults: settings, CustomSources: custom,
 		ReviewerIDs: ids, ReviewedAt: make([]string, len(ids)), Recipients: o.recipients, ExistingGrants: o.existing}
 	if err := h.Store.CreateClientApplication(c.Request.Context(), it, a, f, o.template); err != nil {
-		c.JSON(409, gin.H{"message": store.ClientApplyMessage(err)})
+		var templateErr *store.ClientTemplateError
+		message := store.ClientApplyMessage(err)
+		if !req.HostLog && errors.As(err, &templateErr) {
+			message = o.reviewError(it.TenantID, err, false).Error()
+		}
+		c.JSON(409, gin.H{"message": message})
 		return
 	}
 	it.SQLContent = ""

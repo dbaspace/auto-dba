@@ -3,7 +3,7 @@ import { Alert, Card, Spin, message } from 'antd'
 import api from '../../api/request'
 import { useAppSelector } from '../../store'
 import ClientAccessForm from './ClientAccessForm'
-import type { ClientDraft, ClientOptions, ClientRequest } from './clientApplication'
+import { clientFailureMessage, type ClientDraft, type ClientOptions, type ClientRequest } from './clientApplication'
 import { notifyClientTicketChange } from './useTicketRefresh'
 
 const initialDraft: ClientDraft = { days: 90, reason: '', customSources: '' }
@@ -28,12 +28,12 @@ export default function ClientAccessApplyPage() {
       const { data } = await api.get('/client-access/apply-options', { silent: true, signal })
       if (signal.aborted) return
       const next: ClientOptions = data?.data
-      if (!next?.blocked && !next?.preview_version) throw new Error()
+      if (!next?.blocked && !next?.blocked_code && !next?.preview_version) throw new Error()
       setError('')
       setOptions(next)
     } catch (e: any) {
       if (signal.aborted) return
-      const hint = e.response?.data?.message || '申请状态读取失败，请稍后切回页面重试。'
+      const hint = clientFailureMessage(e.response?.data?.message) || '申请状态读取失败，请稍后切回页面重试。'
       setError(hint)
       // 已取得回执时保留单号和提交限制，未知结果也不能使用旧版本重发。
       setOptions((prev) => prev && {
@@ -60,7 +60,7 @@ export default function ClientAccessApplyPage() {
   }, [active])
 
   async function submit(request: ClientRequest) {
-    if (!active || posting.current || options?.blocked) return
+    if (!active || posting.current || options?.blocked || options?.blocked_code) return
     preview.current?.abort()
     const controller = new AbortController()
     posting.current = controller
@@ -77,7 +77,7 @@ export default function ClientAccessApplyPage() {
       notifyClientTicketChange('submitted')
     } catch (e: any) {
       if (controller.signal.aborted) return
-      message.error(e.response?.data?.message || '未确认提交结果，请在工单列表查看。')
+      message.error(clientFailureMessage(e.response?.data?.message) || '未确认提交结果，请在工单列表查看。')
       setOptions((prev) => prev && { ...prev, blocked: '正在核对申请状态…' })
     } finally {
       if (!controller.signal.aborted) {

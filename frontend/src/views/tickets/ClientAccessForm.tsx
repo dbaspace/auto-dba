@@ -1,7 +1,7 @@
 import { useState } from 'react'
 import { Alert, Button, Form, Input, InputNumber, Space, Tag, Typography, theme } from 'antd'
 import { ApartmentOutlined, MailOutlined, MessageOutlined, SafetyCertificateOutlined, UserOutlined } from '@ant-design/icons'
-import { clientApplication, sourceError, sourceList, type ClientDraft, type ClientOptions, type ClientRequest } from './clientApplication'
+import { clientApplication, clientBlockMessage, sourceError, sourceList, type ClientDraft, type ClientOptions, type ClientRequest } from './clientApplication'
 import './ClientAccessForm.css'
 
 export default function ClientAccessForm({ options, draft, onChange, submitting, onSubmit }: {
@@ -15,10 +15,7 @@ export default function ClientAccessForm({ options, draft, onChange, submitting,
   const { days, reason, customSources } = draft
   const { defaults, destinations, active_pat_count: count } = options
   const [touched, setTouched] = useState(false)
-  const blocked = !options.preview_version && options.blocked?.startsWith('已有有效授权')
-    ? '当前服务版本还不支持已有授权的用户再次申请，请联系管理员更新后端服务。'
-    : /审核人模版|没有可用审核人|全局模版/.test(options.blocked || '')
-      ? '审核配置不完整，请联系平台管理员。' : options.blocked
+  const blocked = clientBlockMessage(options)
   const request = clientApplication(options, reason, days, customSources)
   const invalidSource = sourceError(customSources)
   const base = sourceList(defaults?.source_cidrs)

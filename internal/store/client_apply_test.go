@@ -72,10 +72,22 @@ func TestClientApplyTemplate(t *testing.T) {
 		if (err == nil) != (n == 1) || n == 1 && (tpl.ID != "tpl" || len(tpl.Stages) != 1) {
 			t.Fatal(n, err)
 		}
+		if n != 1 {
+			var problem *ClientTemplateError
+			if !errors.As(err, &problem) || problem.Source != "global" || errors.Is(err, ClientGlobalMissing) != (n == 0) ||
+				problem.Reason != map[int]string{0: "global_missing", 2: "global_duplicate"}[n] {
+				t.Fatal(n, err)
+			}
+		}
 	}
 }
 
 func TestClientApplyTenantTemplate(t *testing.T) {
+	failures := map[string]string{
+		"foreign": "wrong_scope", "wrong type": "wrong_type", "missing": "template_missing", "empty stages": "empty_stages",
+		"invalid stages": "empty_stages", "damaged": "binding_decode", "null": "binding_decode", "stale global": "stale_global",
+		"read error": "template_read",
+	}
 	for _, tc := range []struct {
 		name, binding, owner, kind, want string
 	}{
@@ -84,6 +96,8 @@ func TestClientApplyTenantTemplate(t *testing.T) {
 		{"wrong type", "local", "A", IssueTypeCloudApply, ""},
 		{"missing", "gone", "", "", ""},
 		{"empty stages", "empty", "A", IssueTypeClientAccessApply, ""},
+		{"invalid stages", "unreadable", "A", IssueTypeClientAccessApply, ""},
+		{"read error", "failed", "A", IssueTypeClientAccessApply, ""},
 		{"damaged", "bad-json", "", "", ""},
 		{"null", "null", "", "", ""},
 		{"inherited", "", "", "", "tpl"},
@@ -117,6 +131,9 @@ func TestClientApplyTenantTemplate(t *testing.T) {
 				if tc.binding == "gone" {
 					return &ticketRows{width: 11}, nil
 				}
+				if tc.binding == "failed" {
+					return nil, errors.New("private driver details")
+				}
 				row := clientTemplateRow()
 				row[0], row[7] = tc.binding, tc.kind
 				if tc.owner != "" {
@@ -125,11 +142,79 @@ func TestClientApplyTenantTemplate(t *testing.T) {
 				if tc.binding == "empty" {
 					row[3] = "[]"
 				}
+				if tc.binding == "unreadable" {
+					row[3] = "["
+				}
 				return &ticketRows{11, [][]driver.Value{row}}, nil
 			})
 			tpl, err := db.ClientApplyTemplate(t.Context(), "A")
 			if (tc.want == "") != (err != nil) || err == nil && (tpl.ID != tc.want || tpl.ClientBindingID != tc.binding) {
 				t.Fatal(tpl, err)
+			}
+			if err != nil {
+				var problem *ClientTemplateError
+				var validation ClientApplyError
+				readFailure := tc.name == "read error" || tc.name == "damaged" || tc.name == "null"
+				if !errors.As(err, &problem) || problem.Reason != failures[tc.name] || errors.As(err, &validation) == readFailure ||
+					strings.Contains(err.Error(), "private") || (tc.binding == "gone" && problem.TemplateID != "") {
+					t.Fatal("wrong classification", err)
+				}
+			}
+		})
+	}
+}
+
+func TestClientApplyReviewChangedAtCreate(t *testing.T) {
+	for _, tc := range []string{"disabled", "missing", "empty", "read"} {
+		t.Run(tc, func(t *testing.T) {
+			it, flow := clientTestIssue(t)
+			app, _, err := ParseClientApplication(it)
+			if err != nil {
+				t.Fatal(err)
+			}
+			m := clientRecorder(t, it, "")
+			other := m.query
+			m.query = func(q string, a []driver.NamedValue) (driver.Rows, error) {
+				if strings.Contains(q, "FROM tbl_approver_templates") {
+					row := clientTemplateRow()
+					if strings.Contains(q, "FOR SHARE") {
+						switch tc {
+						case "missing":
+							return &ticketRows{width: 11}, nil
+						case "empty":
+							row[3] = "[]"
+						case "read":
+							return nil, errors.New("private read failure")
+						}
+					}
+					return &ticketRows{11, [][]driver.Value{row}}, nil
+				}
+				if strings.Contains(q, "FROM tbl_tenants WHERE id=") {
+					return &ticketRows{1, [][]driver.Value{{"{}"}}}, nil
+				}
+				if tc == "disabled" && strings.Contains(q, "FROM tbl_users") && a[0].Value == "r" {
+					return &ticketRows{4, [][]driver.Value{{1, 0, "", ""}}}, nil
+				}
+				return other(q, a)
+			}
+			db := m.store(t)
+			tpl, err := db.ClientApplyTemplate(t.Context(), "A")
+			if err != nil {
+				t.Fatal(err)
+			}
+			err = db.CreateClientApplication(t.Context(), it, app, flow, tpl)
+			if err == nil || m.committed || !m.rolledBack || strings.Contains(strings.Join(m.writes, " "), "INSERT INTO tbl_issues") {
+				t.Fatal("unexpected creation", err, m.writes)
+			}
+			if tc == "disabled" {
+				if !strings.Contains(ClientApplyMessage(err), "审核人已变更") {
+					t.Fatal(err)
+				}
+				return
+			}
+			var problem *ClientTemplateError
+			if !errors.As(err, &problem) || problem.Reason != map[string]string{"missing": "global_missing", "empty": "empty_stages", "read": "global_read"}[tc] {
+				t.Fatal(err)
 			}
 		})
 	}

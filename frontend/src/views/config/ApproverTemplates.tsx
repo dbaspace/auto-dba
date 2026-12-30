@@ -4,7 +4,7 @@ import type { ColumnsType } from 'antd/es/table'
 import ResponsiveTable from '../../components/ResponsiveTable'
 import api from '../../api/request'
 import { useAppSelector } from '../../store'
-import { TemplateScopeField, templatePolicy, type TemplateScope, type ScopedTemplate } from './ApproverTemplateScope'
+import { clientApplyTemplateHint, TemplateScopeField, templatePolicy, type TemplateScope, type ScopedTemplate } from './ApproverTemplateScope'
 import { APPROVER_TEMPLATE_TYPES, TENANT_ONLY_TEMPLATE_TYPES, approverTemplateTypeLabel } from '../../utils/approvalFlow'
 
 interface Stage {
@@ -302,9 +302,7 @@ function TenantTemplates({ tenantName }: { tenantName: string }) {
         </div>
         <div style={{ marginBottom: 8, padding: 8, background: '#f8fafc', borderRadius: 6 }}>
           {clientApply
-            ? scope === 'global'
-              ? '未绑定租户模版的客户端访问申请使用此全局模版。请从第一级开始配置审核人，修改只影响新申请。'
-              : '请从第一级开始配置审核人。在「租户管理」中绑定后，优先使用本模版。修改只影响本租户的新申请。'
+            ? clientApplyTemplateHint(scope)
             : editing?.issue_type === 'client_access_apply' && scope === 'global'
             ? '更改适用工单后，未绑定租户模版的租户将暂停受理新的客户端访问申请。已提交工单仍按原流程审批。'
             : tenantOnly

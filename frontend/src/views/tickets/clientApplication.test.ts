@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest'
 import { createElement } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { pathAllowed } from '../../constants/routes'
-import { clientApplication, waitingForDelivery, type ClientOptions } from './clientApplication'
+import { clientApplication, clientFailureMessage, waitingForDelivery, type ClientOptions } from './clientApplication'
 import ClientAccessTicket from './ClientAccessTicket'
 import ClientAccessForm from './ClientAccessForm'
 
@@ -95,6 +95,9 @@ describe('客户端访问申请', () => {
     expect(clientApplication({ ...options, destinations: [] }, '查询', 1)).toBeNull()
   })
   it('hides incomplete approval configuration and keeps a concise blocking reason', () => {
+    expect(clientFailureMessage('「一级审批」没有可用审核人，请联系平台管理员')).toBe('审核配置不完整，请联系平台管理员。')
+    expect(clientFailureMessage('审核人模版已变更，请刷新后重新确认')).toContain('刷新后重新确认')
+    expect(clientFailureMessage('您不能审核自己的申请，请联系管理员在同一级补充其他审核人。')).toContain('同一级')
     const html = renderToStaticMarkup(createElement(ClientAccessForm, {
       options: { ...options, blocked: '「dba」没有可用审核人，请联系平台管理员' },
       draft: { reason: '查询', days: 10, customSources: '' }, submitting: false, onChange: () => {}, onSubmit: () => {},
@@ -102,6 +105,31 @@ describe('客户端访问申请', () => {
     expect(html).toContain('审核配置不完整')
     expect(html).not.toMatch(/dba|reviewer|全局审核|ant-alert-warning/)
     expect(html).toMatch(/<button[^>]+disabled/)
+  })
+  it.each([
+    ['review_self_only', '您不能审核自己的申请，请联系管理员在同一级补充其他审核人'],
+    ['review_unavailable', '当前审核人员不可用'],
+    ['review_not_configured', '当前租户尚未配置可用的审核流程'],
+    ['review_invalid', '请联系平台管理员检查模版绑定和审核级别'],
+    ['review_read_failed', '审核配置读取失败，请稍后重试'],
+    ['future_code', '审核配置不完整'],
+  ])('only renders the safe hint for %s and blocks stale previews', (blocked_code, hint) => {
+    const draft = { reason: '查询数据库', days: 90, customSources: '192.0.2.8' }
+    const render = (opts: ClientOptions) => renderToStaticMarkup(createElement(ClientAccessForm, {
+      options: opts, draft, submitting: false, onChange: () => {}, onSubmit: () => {},
+    }))
+    for (const blocked of ['「一级审批」没有可用审核人，ai-supply', undefined]) {
+      const opts = { ...options, blocked_code, blocked }
+      const html = render(opts)
+      expect(html).toContain(hint)
+      expect(html).not.toMatch(/一级审批|ai-supply|全局审核|reviewer|负责人|审批流程/)
+      expect(html).toMatch(/<button[^>]+disabled/)
+      expect(clientApplication(opts, draft.reason, draft.days)).toBeNull()
+    }
+    const html = render(options)
+    expect(html).toContain(draft.reason)
+    expect(html).toContain(draft.customSources)
+    expect(html).not.toMatch(/<button[^>]+disabled/)
   })
   it('previews added and fixed addresses while posting only the optional user input', () => {
     const customSources = ' 192.0.2.7，2001:db8::/32\n192.0.2.7 '

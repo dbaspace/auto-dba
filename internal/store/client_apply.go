@@ -145,33 +145,54 @@ type clientQuery interface {
 	QueryContext(context.Context, string, ...any) (*sql.Rows, error)
 }
 
-func globalClientTemplate(ctx context.Context, q clientQuery, lock bool) (*ApproverTemplate, error) {
+// ClientTemplateError 保留失败位置。客户端只接收经过映射的提示，原业务错误仍供旧调用方识别。
+type ClientTemplateError struct {
+	Source, TemplateID, Reason string
+	cause                      error
+}
+
+func (e *ClientTemplateError) Error() string { return ClientApplyMessage(e.cause) }
+func (e *ClientTemplateError) Unwrap() error { return e.cause }
+
+const ClientGlobalMissing = ClientApplyError("尚未配置「客户端访问申请」全局审核人模版，请联系平台管理员")
+
+func globalClientTemplate(ctx context.Context, q clientQuery, bound string, lock bool) (*ApproverTemplate, error) {
+	source := "global"
+	if bound != "" {
+		source = "legacy_global"
+	}
+	failure := func(reason string, err error) error {
+		return &ClientTemplateError{source, bound, reason, err}
+	}
 	stmt := approverTemplateSelect + ` WHERE t.scope='global' AND t.tenant_id='' AND t.issue_type=$1 LIMIT 2`
 	if lock {
 		stmt += " FOR SHARE"
 	}
 	rows, err := q.QueryContext(ctx, stmt, IssueTypeClientAccessApply)
 	if err != nil {
-		return nil, err
+		return nil, failure("global_read", err)
 	}
 	defer rows.Close()
 	if !rows.Next() {
 		if rows.Err() != nil {
-			return nil, rows.Err()
+			return nil, failure("global_read", rows.Err())
 		}
-		return nil, ClientApplyError("尚未配置「客户端访问申请」全局审核人模版，请联系平台管理员")
+		return nil, failure("global_missing", ClientGlobalMissing)
 	}
 	t, err := scanApproverTemplate(rows)
 	if err != nil {
-		return nil, err
+		return nil, failure("global_read", err)
 	}
 	if rows.Next() {
-		return nil, ClientApplyError("存在多份「客户端访问申请」全局模版，请联系平台管理员")
+		return nil, failure("global_duplicate", ClientApplyError("存在多份「客户端访问申请」全局模版，请联系平台管理员"))
+	}
+	if err := rows.Err(); err != nil {
+		return nil, failure("global_read", err)
 	}
 	if len(t.Stages) == 0 {
-		return nil, ClientApplyError("客户端访问申请全局模版没有审核级别")
+		return nil, &ClientTemplateError{source, t.ID, "empty_stages", ClientApplyError("客户端访问申请全局模版没有审核级别")}
 	}
-	return t, rows.Err()
+	return t, nil
 }
 
 // 普通工单的宽松解析会把损坏的绑定视作未配置。客户端申请只能在明确未绑定时使用默认流程。
@@ -208,38 +229,54 @@ func readClientBinding(ctx context.Context, q clientTemplateQuery, tenantID stri
 	}
 	var raw string
 	if err := q.QueryRowContext(ctx, stmt, tenantID).Scan(&raw); err != nil {
-		return "", err
+		return "", &ClientTemplateError{Source: "binding", Reason: "binding_read", cause: err}
 	}
-	return clientBindingID(raw)
+	id, err := clientBindingID(raw)
+	if err != nil {
+		return "", &ClientTemplateError{Source: "binding", Reason: "binding_decode", cause: err}
+	}
+	return id, nil
 }
 
 func resolveClientTemplate(ctx context.Context, q clientTemplateQuery, tenantID, bound string, lock bool) (*ApproverTemplate, error) {
 	if bound == "" {
-		return globalClientTemplate(ctx, q, lock)
+		return globalClientTemplate(ctx, q, bound, lock)
 	}
 	stmt := approverTemplateSelect + " WHERE t.id=$1"
 	if lock {
 		stmt += " FOR SHARE"
 	}
 	t, err := scanApproverTemplate(q.QueryRowContext(ctx, stmt, bound))
-	if err != nil && !errors.Is(err, sql.ErrNoRows) {
-		return nil, err
+	// 找不到模版时，损坏的绑定字段可能是任意文本，只允许合法模版 ID 进入诊断记录。
+	logID := bound
+	if t == nil && uuid.Validate(bound) != nil {
+		logID = ""
 	}
-	const invalid = ClientApplyError("审核配置不完整，请联系管理员")
-	if t == nil || t.ID != bound || t.IssueType != IssueTypeClientAccessApply || len(t.Stages) == 0 {
-		return nil, invalid
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return nil, &ClientTemplateError{"binding", logID, "template_read", err}
+	}
+	invalid := func(reason string) error {
+		return &ClientTemplateError{"binding", logID, reason, ClientApplyError("审核配置不完整，请联系管理员")}
+	}
+	switch {
+	case t == nil || t.ID != bound:
+		return nil, invalid("template_missing")
+	case t.IssueType != IssueTypeClientAccessApply:
+		return nil, invalid("wrong_type")
+	case len(t.Stages) == 0:
+		return nil, invalid("empty_stages")
 	}
 	if t.IsGlobal() {
 		// 旧数据可能直接引用全局模版。仅兼容仍指向唯一默认模版的引用。
-		t, err = globalClientTemplate(ctx, q, lock)
+		t, err = globalClientTemplate(ctx, q, bound, lock)
 		if err != nil {
 			return nil, err
 		}
 		if t.ID != bound {
-			return nil, invalid
+			return nil, invalid("stale_global")
 		}
 	} else if t.Scope != ApproverScopeTenant || t.TenantID != tenantID {
-		return nil, invalid
+		return nil, invalid("wrong_scope")
 	}
 	t.ClientBindingID = bound
 	return t, nil

@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest'
 import { createElement } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { APPROVER_TEMPLATE_TYPES, RESOURCE_APPROVER_TEMPLATE_TYPES, TENANT_ONLY_TEMPLATE_TYPES, approverTemplateTypeLabel } from '../../utils/approvalFlow'
-import { TemplateScopeField, templatePolicy } from './ApproverTemplateScope'
+import { clientApplyTemplateHint, TemplateScopeField, templatePolicy } from './ApproverTemplateScope'
 import { ApproverTemplateFields, toTemplateOptions, bindingsFromTemplateIds, boundTemplateIds, templateOptionLabel, tenantBindingPayload, tenantTemplateOptions, type ApproverTemplateOption } from './ApproverTemplateBinds'
 
 const templates: ApproverTemplateOption[] = [
@@ -102,6 +102,13 @@ describe('新建和编辑弹窗中的应用范围', () => {
 })
 
 describe('客户端访问申请模版', () => {
+  it('在全局和租户模版说明中提示同级备用人选，保留各自的生效范围', () => {
+    expect(clientApplyTemplateHint('tenant')).toContain('修改只影响本租户的新申请')
+    expect(clientApplyTemplateHint('global')).toContain('未绑定租户模版的客户端访问申请使用此全局模版')
+    for (const scope of ['global', 'tenant'] as const) {
+      expect(clientApplyTemplateHint(scope)).toContain('请在同一级增加其他可用审核人')
+    }
+  })
   const kind = 'client_access_apply'
 
   it('新建、编辑和筛选共用一个选项，库、实例和批量操作排除此类型', () => {

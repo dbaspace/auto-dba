@@ -55,6 +55,7 @@ import { currentFavoriteOwner, markFavoriteKnown } from './localFavorites'
 import { useQueryFavorites } from './useQueryFavorites'
 import { queryHistoryKey, queryWorkspaceKey, readQueryWorkspace, writeQueryWorkspace } from './querySession'
 import { sqlToExecute } from './sqlToExecute'
+import { applyQuerySelection, queryEditorText, type QueryEditorSelection } from './queryEditorSelection'
 import DbTypeIcon from '../../components/DbTypeIcon'
 import { QueryFontSize, useQueryFontSize } from './QueryFontSize'
 import SqlEditor from '../../components/SqlEditor'
@@ -512,15 +513,13 @@ function QueryWorkspace({ userId, tenantId }: { userId: string; tenantId: string
   useLayoutEffect(() => suggest.onScroll(), [fontSize.size])
   const clickSelectionRef = useRef<{ start: number; end: number; text: string; sql: string; key: string } | null>(null)
   const runPointerDownRef = useRef(false)
-  const selectionRestoreRef = useRef<{ start: number; end: number; sql: string } | null>(null)
-  const collapseSelectionRef = useRef(false)
+  const pendingSelection = useRef<QueryEditorSelection | null>(null)
   const revealDbRef = useRef('')
   const pendingRevealRef = useRef(false)
   const filterKwSeenRef = useRef('')
   const treeBoxRef = useRef<HTMLDivElement>(null)
   const treeRef = useRef<any>(null)
   const [treeHeight, setTreeHeight] = useState(0)
-  const [selectionEpoch, setSelectionEpoch] = useState(0)
   const tabPointerRef = useRef<{ key: string; x: number; y: number; dragging: boolean; pointerId: number } | null>(null)
   const tabDraggedRef = useRef(false)
   const lastTabClickRef = useRef<{ key: string; at: number } | null>(null)
@@ -616,6 +615,7 @@ function QueryWorkspace({ userId, tenantId }: { userId: string; tenantId: string
   }, [location.state])
 
   const current = visibleTabs.find(t => t.key === activeKey) || null
+  const editorText = useMemo(() => queryEditorText(current?.sql || ''), [current?.sql])
   const visibleHistory = useMemo(() => history.filter(allowed), [history, allowed])
   useLayoutEffect(() => {
     suggest.close()
@@ -628,26 +628,9 @@ function QueryWorkspace({ userId, tenantId }: { userId: string; tenantId: string
   const resultPage = Math.max(current?.resultPage || 1, 1)
 
   useLayoutEffect(() => {
-    const el = sqlBoxRef.current
-    if (!el) return
-    if (collapseSelectionRef.current) {
-      if (el.value !== (current?.sql || '')) return
-      collapseSelectionRef.current = false
-      const pos = el.value.length
-      el.setSelectionRange(pos, pos)
-      return
-    }
-    const saved = selectionRestoreRef.current
-    if (!saved) return
-    if (saved.start < 0 || saved.end > el.value.length || el.value !== saved.sql) return
-    const active = document.activeElement as HTMLElement | null
-    if (active && active !== el && active !== document.body) {
-      const tag = active.tagName
-      if (tag === 'INPUT' || tag === 'TEXTAREA' || active.isContentEditable) return
-    }
-    el.focus()
-    el.setSelectionRange(saved.start, saved.end)
-  }, [selectionEpoch, current?.sql, current?.key])
+    // 仅在载入或发起运行后的首次布局定位。即使目标已变，也不能留到草稿回传时重试。
+    applyQuerySelection(pendingSelection, pageActive ? sqlBoxRef.current : null, activeKey, queryAbortRef.current)
+  })
 
   const dbTypeOf = useCallback((db: any) => normalizeType(instMap[db.instance_id]?.db_type), [instMap])
   const dbEnv = useCallback((db: any) => resolveDbEnv(db, instMap[db.instance_id]) || '未分组', [instMap])
@@ -1272,8 +1255,9 @@ function QueryWorkspace({ userId, tenantId }: { userId: string; tenantId: string
     // 页面跳转不会保证 React 执行卸载清理，刷新前同步保存尚未提交的输入。
     function saveBeforeReload(event: Event) {
       const sql = sqlBoxRef.current?.value
-      if (event.type === 'pagehide' && !tabs.some(t => t.key === activeKey && sql != null && sql !== t.sql)) return
-      const list = tabs.map(t => t.key === activeKey && sql != null ? { ...t, sql } : t)
+      const changed = sql != null && sql !== editorText
+      if (event.type === 'pagehide' && !changed) return
+      const list = changed ? tabs.map(t => t.key === activeKey ? { ...t, sql } : t) : tabs
       if (!persist(list)) event.preventDefault()
     }
     window.addEventListener('keeplus:before-chunk-reload', saveBeforeReload)
@@ -1286,7 +1270,7 @@ function QueryWorkspace({ userId, tenantId }: { userId: string; tenantId: string
         persist(tabs.map(t => t.key === live.key ? { ...t, sql: live.sql } : t))
       }
     }
-  }, [tabs, activeKey, leftWidth, editorHeight, histWidth, requestedKey, userId, tenantId])
+  }, [tabs, activeKey, editorText, leftWidth, editorHeight, histWidth, requestedKey, userId, tenantId])
 
   function updateCurrent(patch: Partial<TabItem>) {
     if (Object.prototype.hasOwnProperty.call(patch, 'sql')) setSqlEpoch((n) => n + 1)
@@ -1564,6 +1548,7 @@ function QueryWorkspace({ userId, tenantId }: { userId: string; tenantId: string
   }
 
   function onSqlKey(e: React.KeyboardEvent<HTMLTextAreaElement>) {
+    pendingSelection.current = null
     if (favorites.view) return
     if (suggest.onKeyDown(e)) return
     if ((e.ctrlKey || e.metaKey) && !e.altKey && e.key.toLowerCase() === 'z' && !e.nativeEvent.isComposing) {
@@ -1638,18 +1623,6 @@ function QueryWorkspace({ userId, tenantId }: { userId: string; tenantId: string
     return { start: el.selectionStart, end: el.selectionEnd, text }
   }
 
-  function rememberSelectionRestore(picked: { start: number; end: number }, sql: string) {
-    selectionRestoreRef.current = { start: picked.start, end: picked.end, sql }
-    setSelectionEpoch((n) => n + 1)
-  }
-
-  function armCollapseSelection() {
-    clickSelectionRef.current = null
-    selectionRestoreRef.current = null
-    collapseSelectionRef.current = true
-    setSelectionEpoch((n) => n + 1)
-  }
-
   async function runSQL(tab: TabItem | null = current, opt: { onlySelection?: boolean; fromClick?: boolean } = {}) {
     if (tab && tab.key === activeKey) {
       flushSqlRef.current?.()
@@ -1684,15 +1657,15 @@ function QueryWorkspace({ userId, tenantId }: { userId: string; tenantId: string
       message.warning('请先输入 SQL')
       return
     }
-    if (picked) rememberSelectionRestore(picked, tab.sql)
-    else selectionRestoreRef.current = null
     queryAbortRef.current?.abort()
     const ac = new AbortController()
     queryAbortRef.current = ac
+    pendingSelection.current = picked
+      ? { kind: 'run', key: tab.key, sql: tab.sql, request: ac, start: picked.start, end: picked.end }
+      : null
     const clientRequestID = newClientRequestID()
     const started = Date.now()
     setRunning(true)
-    if (picked) setSelectionEpoch((n) => n + 1)
     setTabs((list) => list.map((t) => (t.key === tab.key ? { ...t, error: '' } : t)))
     try {
       const { data } = await api.post(
@@ -1728,9 +1701,10 @@ function QueryWorkspace({ userId, tenantId }: { userId: string; tenantId: string
       const errMsg = err.response?.data?.message || err.message || '查询失败'
       setTabs((list) => list.map((t) => (t.key === tab.key ? { ...t, result: null, results: undefined, error: errMsg, resultKeyword: '', resultPage: 1 } : t)))
     } finally {
-      if (queryAbortRef.current === ac) queryAbortRef.current = null
-      setRunning(false)
-      if (picked) setSelectionEpoch((n) => n + 1)
+      if (queryAbortRef.current === ac) {
+        queryAbortRef.current = null
+        setRunning(false)
+      }
     }
   }
 
@@ -1981,7 +1955,7 @@ function QueryWorkspace({ userId, tenantId }: { userId: string; tenantId: string
   }
 
   function openOrSwitchDB(db: any, sql: string, favId = '', favVersion = '') {
-    armCollapseSelection()
+    clickSelectionRef.current = null
     flushSqlRef.current?.()
     const exist = visibleTabs.find((t) => t.dbId === db.id && !t.table)
     const cleared = {
@@ -2000,9 +1974,9 @@ function QueryWorkspace({ userId, tenantId }: { userId: string; tenantId: string
       setSqlEpoch((n) => n + 1)
       setTabs((list) => list.map((t) => (t.key === exist.key ? { ...t, ...cleared } : t)))
       selectTab(exist.key)
-      return
     }
-    openDB(db, { sql, favId, favVersion })
+    const target = exist ?? openDB(db, { sql, favId, favVersion })
+    pendingSelection.current = { kind: 'load', key: target.key, sql: queryEditorText(sql) }
   }
 
   function applyHistory(item: HistItem) {
@@ -2206,7 +2180,8 @@ function QueryWorkspace({ userId, tenantId }: { userId: string; tenantId: string
   }
 
   suggestEnv.current = {
-    sql: (sqlLiveRef.current?.key === activeKey ? sqlLiveRef.current.sql : current?.sql) || '',
+    sql: sqlLiveRef.current?.key === activeKey && sqlLiveRef.current.sql !== current?.sql
+      ? queryEditorText(sqlLiveRef.current.sql) : editorText,
     dbId: current?.dbId || '',
     dbName: current?.dbName || '',
     dbType: current?.dbType || '',
@@ -2519,12 +2494,13 @@ function QueryWorkspace({ userId, tenantId }: { userId: string; tenantId: string
                     flushRef={flushSqlRef}
                     deferCommit
                     syncKey={`${activeKey}:${sqlEpoch}`}
-                    value={current?.sql || ''}
+                    value={editorText}
                     className="sql-box-hl"
                     spellCheck={false}
                     minRows={8}
                     placeholder="输入 SQL，Ctrl / ⌘ + Enter 运行；有选中时只执行选中。Ctrl+A 全选，Esc 取消选中。Ctrl / ⌘ + / 注释，Ctrl / ⌘ + Shift + / 取消注释"
                     onDraft={(v) => {
+                      pendingSelection.current = null
                       sqlLiveRef.current = { key: activeKey, sql: v }
                       suggestEnv.current.sql = v
                       suggest.onInput()
@@ -2535,7 +2511,10 @@ function QueryWorkspace({ userId, tenantId }: { userId: string; tenantId: string
                     onKeyUp={(e) => {
                       if (['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(e.key)) suggest.onInput()
                     }}
-                    onClick={() => suggest.onInput()}
+                    onClick={() => {
+                      pendingSelection.current = null
+                      suggest.onInput()
+                    }}
                     onScroll={() => suggest.onScroll()}
                   />
                   {suggest.open ? createPortal(

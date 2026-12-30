@@ -2,6 +2,13 @@ import { Select } from 'antd'
 
 export type TemplateScope = 'tenant' | 'global'
 
+export function clientApplyTemplateHint(scope: TemplateScope) {
+  const usage = scope === 'global'
+    ? '未绑定租户模版的客户端访问申请使用此全局模版。请从第一级开始配置审核人，修改只影响新申请。'
+    : '请从第一级开始配置审核人。在「租户管理」中绑定后，优先使用本模版。修改只影响本租户的新申请。'
+  return usage + '普通审核人本人也需要申请时，请在同一级增加其他可用审核人。'
+}
+
 export interface ScopedTemplate {
   scope?: TemplateScope
   global_usage?: {

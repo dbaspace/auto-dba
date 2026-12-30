@@ -1,7 +1,10 @@
 package handler
 
 import (
+	"bytes"
 	"encoding/json"
+	"errors"
+	"log"
 	"net/http/httptest"
 	"strings"
 	"testing"
@@ -70,6 +73,114 @@ func TestClientApplyReviewerOrder(t *testing.T) {
 	o := clientApplyOptions{}
 	if err := o.resolveReviewers(other, tpl, lookup); err == nil || len(o.Stages) > 0 || strings.Contains(err.Error(), "dba") {
 		t.Fatal("ordinary admin role allowed self-review or exposed partial flow")
+	}
+}
+
+func TestClientApplySupplyChain(t *testing.T) {
+	users := map[string]*store.User{}
+	for _, name := range []string{"chenjiachi", "daiyong", "zhanghui", "backup", "other"} {
+		users[name] = &store.User{ID: "id-" + name, Username: name}
+	}
+	users["locked"] = &store.User{ID: "l", Username: "locked", FailedLoginCount: store.MaxFailedLogins}
+	users["disabled"] = &store.User{ID: "d", Username: "disabled", LoginDisabled: true}
+	users["recreated"] = &store.User{ID: "new", Username: "DAIYONG"}
+	lookup := func(name string) (*store.User, error) {
+		if name == "broken" {
+			return nil, errors.New("sensitive lookup detail")
+		}
+		return users[name], nil
+	}
+	var logs bytes.Buffer
+	writer := log.Writer()
+	log.SetOutput(&logs)
+	t.Cleanup(func() { log.SetOutput(writer) })
+	for _, tc := range []struct {
+		name, applicant, second, code, detail string
+	}{
+		{"only self", "daiyong", "daiyong", "review_self_only", "stage=2 total=1 self=1"},
+		{"extra level", "daiyong", "daiyong", "review_self_only", "stage=2 total=1 self=1"},
+		{"locked backup", "daiyong", "daiyong,locked", "review_self_only", "self=1 missing=0 disabled=0 locked=1"},
+		{"none active", "daiyong", "gone,disabled,locked,recreated", "review_unavailable", "self=0 missing=1 disabled=1 locked=1 invalid=1"},
+		{"read error", "daiyong", "daiyong,broken", "review_read_failed", "stage=2 total=2"},
+		{"first node", "chenjiachi", "daiyong", "review_self_only", "stage=1 total=1 self=1"},
+		{"last node", "zhanghui", "daiyong", "review_self_only", "stage=3 total=1 self=1"},
+		{"same level", "daiyong", "daiyong,backup", "", "backup"},
+		{"original priority", "other", "daiyong,backup", "", "daiyong"},
+		{"single reviewer", "other", "daiyong", "", "daiyong"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			logs.Reset()
+			tpl := &store.ApproverTemplate{ID: "local", Scope: "tenant", TenantID: "supply", Name: "ai-supply", Stages: []store.ApproverStage{
+				{Title: "DBA", Approvers: []string{"chenjiachi"}},
+				{Title: "一级审批", Approvers: []string{tc.second}},
+				{Title: "部门领导", Approvers: []string{"zhanghui"}},
+			}}
+			if tc.name == "extra level" {
+				tpl.Stages = append(tpl.Stages, store.ApproverStage{Title: "额外审核", Approvers: []string{"backup"}})
+			}
+			var o clientApplyOptions
+			err := o.resolveReviewers(users[tc.applicant], tpl, lookup)
+			req := clientApplyRequest{Reason: "查询数据库", Days: 90, Preview: "version"}
+			if tc.code == "" {
+				if err != nil {
+					t.Fatal(err)
+				}
+				o.Preview = req.Preview
+				f, ids, err := o.selection(req)
+				if err != nil || len(f.Stages) != 3 || f.Stages[0].Assignee != "chenjiachi" || f.Stages[1].Assignee != tc.detail || f.Stages[2].Assignee != "zhanghui" || ids[1] != users[tc.detail].ID {
+					t.Fatal(f, ids, err)
+				}
+				return
+			}
+			if err == nil {
+				t.Fatal("accepted incomplete flow")
+			}
+			var host clientApplyOptions
+			legacy := host.reviewError("supply", err, true)
+			if host.BlockedCode != "" || legacy.Error() != err.Error() || (tc.code != "review_read_failed" && legacy.Error() != clientTemplateError.Error()) {
+				t.Fatal("host log error contract changed", legacy)
+			}
+			o.Blocked = o.reviewError("supply", err, false).Error()
+			if o.BlockedCode != tc.code || o.Preview != "" || len(o.Stages) != 0 || o.template != nil || !strings.Contains(logs.String(), tc.detail) {
+				t.Fatal(o, logs.String())
+			}
+			if f, _, err := o.selection(req); err == nil || f != nil {
+				t.Fatal("stale request accepted")
+			}
+			b, err := json.Marshal(o)
+			if err != nil || !strings.Contains(string(b), `"blocked_code":"`+tc.code+`"`) || strings.Contains(string(b), "stage=") {
+				t.Fatal(string(b), err)
+			}
+			for _, secret := range []string{"ai-supply", "一级审批", "chenjiachi", "daiyong", "zhanghui", "sensitive lookup detail"} {
+				if strings.Contains(string(b)+logs.String(), secret) {
+					t.Fatal("leaked private reviewer data")
+				}
+			}
+		})
+	}
+}
+
+func TestClientApplyReviewMessages(t *testing.T) {
+	for _, tc := range []struct {
+		err        error
+		code, hint string
+	}{
+		{store.ClientGlobalMissing, "review_not_configured", "当前租户尚未配置"},
+		{store.ClientApplyError("private template info"), "review_invalid", "审核配置无效"},
+		{errors.New("private database info"), "review_read_failed", "审核配置读取失败"},
+	} {
+		var o, host clientApplyOptions
+		err := o.reviewError("t", tc.err, false)
+		if o.BlockedCode != tc.code || !strings.Contains(err.Error(), tc.hint) || strings.Contains(err.Error(), "private") {
+			t.Fatal(err, o.BlockedCode)
+		}
+		want := clientTemplateError.Error()
+		if tc.code == "review_read_failed" {
+			want = reviewReadMessage
+		}
+		if old := host.reviewError("t", tc.err, true); old.Error() != want || host.BlockedCode != "" {
+			t.Fatal(old)
+		}
 	}
 }
 
